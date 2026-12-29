@@ -1,0 +1,107 @@
+// Hardware of a normal PC. Importing this gives blueprints only: nothing here
+// can touch the machine until a kernel hands over the address.
+
+// Serial port, usually machine @ 0x3F8
+#Serial(port) {
+    data   -> @0
+    status <- @5
+}
+
+// Text screen of 80 x 25 cells, machine @ 0xB8000. A cell is color * 256 + letter.
+// Both rows of registers are the same memory: one to write, one to read.
+#Vga(memory) {
+    show:u16[2000] -> @0
+    seen:u16[2000] <- @0
+}
+
+// The blinking cursor, machine @ 0x3D4
+#Cursor(port) {
+    pick  -> @0
+    value -> @1
+}
+
+// Writes letters one after another. '\n' starts a line, '\b' takes one back, '\f' clears.
+#Screen(vga, cursor) {
+    +at:u16 = 0
+    +color:u16 = 0x0700
+
+    <- c:u8  $stack:128 {
+        ? c == '\n' { at / 80 * 80 + 80 -> at }
+        ! ? c == '\f' {
+            *i : 2000 { color | ' ' -> vga.show[i] }
+            0 -> at
+        }
+        ! ? c == '\b' {
+            ? at > 0 {
+                at - 1 -> at
+                color | ' ' -> vga.show[at]
+            }
+        }
+        ! {
+            color | c -> vga.show[at]
+            at + 1 -> at
+        }
+        // Full: everything moves up one line.
+        ? at >= 2000 {
+            *i : 1920 { vga.seen[i + 80] -> vga.show[i] }
+            *i : 80 { color | ' ' -> vga.show[1920 + i] }
+            1920 -> at
+        }
+        14 -> cursor.pick
+        (at >> 8) -> u8 -> cursor.value
+        15 -> cursor.pick
+        at -> u8 -> cursor.value
+    }
+}
+
+// Keyboard, machine @ 0x60
+#Keyboard(port) {
+    code    <- @0
+    status  <- @4
+    command -> @4
+}
+
+// Date and time chip, machine @ 0x70
+#Clock(port) {
+    pick  -> @0
+    value <- @1
+}
+
+// The chip counts 7 as 0x07 and 42 as 0x42
+decimal <- b:u8 = (b >> 4) * 10 + (b & 15)
+
+// Beats about 18 times a second, machine @ 0x40. Ask at least that often:
+// it answers true once every `every` beats.
+#Timer(port) {
+    count   <- @0
+    start   -> @0
+    command -> @3
+    +last:u16 = 0
+    +beats:u64 = 0
+    0x34 -> command
+    0 -> start
+    0 -> start
+
+    <- every:u64 -> now:bool {
+        0 -> command
+        +low:u16 = count
+        +high:u16 = count
+        +left = high << 8 | low
+        false -> now
+        // It counts down, so a bigger number means it started over.
+        ? left > last {
+            beats + 1 -> beats
+            ? beats >= every {
+                0 -> beats
+                true -> now
+            }
+        }
+        left -> last
+    }
+}
+
+// Key numbers to letters, only for numbers below 58. 0 means the key has no letter.
+english <- code:u8 = "\0\01234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 \0\0\0\0\0\0"[code & 63]
+english_shift <- code:u8 = "\0\0!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 \0\0\0\0\0\0"[code & 63]
+german <- code:u8 = "\0\01234567890\0'\b\tqwertzuiop\0+\n\0asdfghjkl\0\0^\0#yxcvbnm,.-\0*\0 \0\0\0\0\0\0"[code & 63]
+german_shift <- code:u8 = "\0\0!\"\0$%&/()=?`\b\tQWERTZUIOP\0*\n\0ASDFGHJKL\0\0\0\0'YXCVBNM;:_\0*\0 \0\0\0\0\0\0"[code & 63]

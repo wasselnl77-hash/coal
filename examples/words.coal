@@ -1,0 +1,28 @@
+// Arrays, picking from text, answers and characters in a Linux program.
+#Out(file) <- text { text -> file }
+
+#Longest() {
+    +best:u64 = 0
+    <- text -> length:u64 {
+        ? text.length > best { text.length -> best }
+        best -> length
+    }
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +longest = Longest()
+    +word = "coal burns hot"
+    +back:u8[14] = 0
+    *i : 14 { word[13 - i] -> back[i] }
+    back[0..14] ~> out
+    ? word[0..4] == "coal" and word[5] == 'b' { "\nyes\n" ~> out }
+    +a = "abc" -> longest
+    +b = "a" -> longest
+    ? a == 3 and b == 3 { "three\n" ~> out }
+    <~ out
+
+    // On purpose: the last round reaches past the end and has to be stopped.
+    *i : 15 { 'x' -> back[i] }
+    "never printed\n" -> out
+}

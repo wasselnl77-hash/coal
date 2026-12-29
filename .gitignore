@@ -8,6 +8,7 @@ compiler/coal
 *.elf
 *.parts/
 examples/bundle
+examples/words
 bench/work/
 bench/race/*_coal
 bench/race/*_c

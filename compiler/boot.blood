@@ -79,7 +79,7 @@ SECTIONS {
   .rodata : { *(.rodata .rodata.*) } :ro
   . = ALIGN(4096);
   .data : { *(.data .data.*) } :data
-  .bss : { *(.bss .bss.*) *(COMMON) . = ALIGN(4096); __pt_start = .; . += 0x3000; . += 0x4000; __stack_top = .; } :data
+  .bss : { *(.bss .bss.*) *(COMMON) . = ALIGN(4096); __pt_start = .; . += 0x3000; . += 0x4000; __stack_top = .; __image_end = .; } :data
   /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note.GNU-stack) *(.stack_sizes) *(.llvm_addrsig) }
 }
 "#

@@ -1,6 +1,6 @@
 # Coal
 
-Status: draft 3, 2026-12-29. The compiler in `compiler/` (written in Blood 0.0.26) builds part of this,
+Status: draft 4, 2026-12-29. The compiler in `compiler/` (written in Blood 0.0.26) builds part of this,
 see "What the compiler can do".
 Files end in `.coal`, the command is `coal`. Points marked **(new)** were filled in while writing this and are not agreed yet.
 
@@ -29,7 +29,7 @@ C; `~>` bundles kernel crossings; the whole program is compiled at once.
 | 1 | Hello kernel boots in QEMU and prints | done |
 | 2 | Broken promises (`$stack`, `$heap`, "create it first") don't compile | `$stack` and "create it first" done, `$heap` needs a heap first |
 | 3 | `~>` clearly beats `->`, first benchmarks against C | done, see below and `bench/RESULTS.md` |
-| 4 | Mini OS: keyboard, screen, shell, several programs in 4 MB of RAM | open |
+| 4 | Mini OS: keyboard, screen, shell, several programs in 4 MB of RAM | keyboard, screen, shell and Snake run in 40 KB (`os/`), several programs at once are open |
 | 5 | Boots on real hardware from a USB stick | open |
 
 First results (2026-12-29, median of 15 runs):
@@ -57,9 +57,11 @@ So "faster than C" holds for starting up and for bundled output against normal C
 | `<-` | comes in (messages, readable registers, imports) |
 | `=>` | hand a place over for good |
 | `*b : list { }` | for each `b` in `list` |
+| `* { }` | forever |
+| `x[i]`, `x[a..b]` | one item, a piece |
 | `? x { }` | if |
 | `?? x` | wait until |
-| `!` | otherwise: the `?` was false, or the send failed |
+| `!` | otherwise: the `?` was false, or the send failed. `! ? x { }` asks the next question |
 | `=` | is defined as |
 | `:` | belongs to (a name to its type, list or value) |
 | `@` | address |
@@ -111,6 +113,21 @@ What stands outside `<-` runs once, at creation. The `<-` block runs for every m
 `#Screen(serial) <- text { }` is the short form for a place with just one such block.
 What a place remembers is private to it. Only registers can be used from outside.
 
+## Several of one kind (new)
+
+```
++line:u8[70] = 0
+key -> line[used]
+? line[0..5] == "echo " { line[5..used] -> print }
+```
+
+- An array has a fixed size and starts filled with one value. `u8` arrays can be used as text.
+- `x[a..b]` starts at `a` and stops before `b`. `text.length` counts bytes.
+- Registers can lie in a row: `show:u16[2000] -> @0`. The same memory can have a second name to read.
+- Reaching past the end doesn't compile where the compiler can see it. Everywhere else the program stops and
+  says file and line: a Linux program ends with status 1, a kernel writes to the serial port and halts.
+- `'a'` is the number of that character. Known escapes: `\n \t \b \f \0 \" \' \\`.
+
 ## Answers (new)
 
 A place names what goes out. Sending to that name is the answer:
@@ -124,6 +141,9 @@ A place names what goes out. Sending to that name is the answer:
 ```
 +x = 21 -> doubler
 ```
+
+Every path has to answer, and whoever asks has to use the answer. `true -> alive` can come first as the
+normal case, the last answer counts.
 
 ## Calculations
 
@@ -177,6 +197,8 @@ A place fails with the word `fail`. A failure nobody catches goes back to whoeve
 - Imports bring blueprints and calculations, never access.
 - Imports cannot add symbols.
 - What is not used adds zero bytes.
+- `<- dev { ... }` looks for `dev.coal` next to the file first, then in `lib/`. **(new)**
+- Two files can use the same names without getting in each other's way. **(new)**
 
 Planned modules: `cpu`, `mem`, `dev`, `text` first, then `data`, `task`, `fs`, `net`, `test`, `linux`, `c`.
 
@@ -220,12 +242,11 @@ smallest one is 1.5 KB.
 
 ## What the compiler can do
 
-Works: blueprints, `+`, `-`, `->`, `~>`, `<~`, `<-`, kernels and Linux programs, writing to files, loops
-over text and up to a number, `?`, `!` after `?`, `??`, `!!`, registers on
-ports and in memory, remembered variables, calculations, `$stack`, u8 to u64, bool, text.
+Everything above except: `=>`, imports from the internet, `fail` and catching it, places inside places and
+groups like `Program[500]`. Those are refused with "not built yet". Also missing: negative numbers, dividing by a
+variable, answers that are text.
 
-Refused with "not built yet": `=>`, imports, places that answer, `fail` and catching it,
-places inside places. Also missing: groups like `Program[500]`, negative numbers, dividing by a variable.
+`machine.size` is the memory a whole kernel occupies, stack and page tables included.
 
 - `$stack` counts everything the place calls, with return addresses, measured on the finished machine
   code. Without a limit of its own, a place still counts toward the kernel's 16384 bytes.
@@ -237,5 +258,6 @@ places inside places. Also missing: groups like `Program[500]`, negative numbers
 
 
 - Can `=>` build a circle (A sends to B, B sends to A)? That would deadlock, so it must be refused.
+- Waiting keeps a CPU core busy, because nothing can sleep without interrupts.
 - What an interrupt may do while the place it sends to is busy.
 - Name and file extension.

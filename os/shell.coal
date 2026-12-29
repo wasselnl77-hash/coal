@@ -1,0 +1,78 @@
+// Reads letters, runs commands.
+<- dev { Screen, Keyboard, Clock, decimal }
+<- text { Print, Number }
+<- snake { Snake }
+
+// QEMU's off switch, machine @ 0x604. Real computers need more than this.
+#Power(port) {
+    off:u16 -> @0
+}
+
+#Shell(screen, print, number, clock, keyboard, power, snake, size:u64) {
+    +line:u8[70] = 0
+    +used:u64 = 0
+    +playing = false
+
+    <- key:u8 {
+        ? playing {
+            key -> snake -> playing
+            ? not playing { "\fgame over\n\n> " -> print }
+        }
+        ! ? key == '\b' {
+            ? used > 0 {
+                used - 1 -> used
+                '\b' -> screen
+            }
+        }
+        ! ? key == '\n' {
+            '\n' -> screen
+            +all = line[0..used]
+
+            ? all == "help" {
+                "help         this list\n" -> print
+                "clear        empty the screen\n" -> print
+                "echo TEXT    say something back\n" -> print
+                "mem          memory this system uses\n" -> print
+                "time         what the clock says\n" -> print
+                "snake        play, steer with w a s d\n" -> print
+                "reboot, off  leave\n" -> print
+                "F1 switches between German and English keys\n" -> print
+            }
+            ! ? all == "clear" { '\f' -> screen }
+            ! ? used >= 5 and line[0..5] == "echo " {
+                line[5..used] -> print
+                '\n' -> screen
+            }
+            ! ? all == "mem" {
+                "the whole system uses " -> print
+                (size + 1023) / 1024 -> number
+                " KB, and it will never take more\n" -> print
+            }
+            ! ? all == "time" {
+                4 -> clock.pick
+                +hour = clock.value -> decimal
+                2 -> clock.pick
+                +minute = clock.value -> decimal
+                hour -> number
+                ? minute < 10 { ":0" -> print } ! { ":" -> print }
+                minute -> number
+                '\n' -> screen
+            }
+            ! ? all == "snake" { 1 -> snake -> playing }
+            ! ? all == "off" { 0x2000 -> power.off }
+            ! ? all == "reboot" { 0xFE -> keyboard.command }
+            ! ? used > 0 {
+                "I don't know " -> print
+                all -> print
+                ", try help\n" -> print
+            }
+            0 -> used
+            ? not playing { "> " -> print }
+        }
+        ! ? key >= ' ' and used < 70 {
+            key -> line[used]
+            used + 1 -> used
+            key -> screen
+        }
+    }
+}

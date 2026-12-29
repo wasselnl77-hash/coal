@@ -1,0 +1,146 @@
+/// Several files, one program: finds modules, joins their trees and keeps every name apart.
+namespace coal
+
+/// One source file. `module` is "" for the file the program starts in.
+pub struct Source {
+    pub module: str
+    pub path: str
+    pub text: str
+    /// Where its positions start; files follow each other with a gap of one.
+    pub base: u64
+}
+
+pub struct Spot {
+    pub path: str
+    pub line: u64
+    pub column: u64
+    pub text: str
+}
+
+/// Which file, line and column a position means.
+pub fn locate(sources: Vec<Source>, pos: u64) -> Spot {
+    let k: u64 = 0
+    for i in 0..sources.len() { if sources[i].base <= pos { k = i } }
+    let src: view str = sources[k].text
+    let at = if pos - sources[k].base < src.len() { pos - sources[k].base } else { src.len() }
+    let line: u64 = 1
+    let from: u64 = 0
+    for i in 0..at {
+        if src.byte(i) == '\n' {
+            line += 1
+            from = i + 1
+        }
+    }
+    let to = from
+    while to < src.len() && src.byte(to) != '\n' { to += 1 }
+    Spot { path: sources[k].path.clone(), line, column: at - from + 1, text: src[from..to].clone() }
+}
+
+/// `path:line:column: message` with the line and a marker under it.
+pub fn explain(sources: Vec<Source>, b: Bad) -> str {
+    let s = locate(sources, b.pos)
+    let mark = ""
+    for i in 1..s.column { mark.push(if i <= s.text.len() && s.text.byte(i - 1) == '\t' { "\t" } else { " " }) }
+    "${s.path}:${s.line}:${s.column}: ${b.msg}\n    ${s.text}\n    $mark^\n"
+}
+
+priv const OWN_WORDS: [str; 7] = ["text", "bool", "port", "memory", "file", "machine", "linux"]
+
+priv fn own_word(name: str) -> bool {
+    for w in OWN_WORDS { if w == name { return true } }
+    type_bits(name) != 0
+}
+
+priv fn full_name(module: str, name: str) -> str { if module == "" { name.clone() } else { "$module.$name" } }
+
+/// What a bare name in one file means in the whole program.
+priv struct Known {
+    names: Map<str, str>
+}
+
+priv fn Known.fix(k: Known, mut p: Param) {
+    if p.ty != "" {
+        if k.names.lookup(p.ty) is .Some(full) { p.ty = full }
+        return
+    }
+    if own_word(p.name) { return }
+    for short in k.names.keys_view() {
+        if same_lowered(short, p.name) { p.ty = k.names.lookup(short) ?? "" }
+    }
+}
+
+priv fn has_name(a: Ast, name: str) -> bool {
+    for b in a.blueprints { if b.name == name { return true } }
+    for c in a.calcs { if c.name == name { return true } }
+    false
+}
+
+/// Joins the parsed files. An imported blueprint is called `module.Name` from here on.
+pub fn join(sources: Vec<Source>, move asts: Vec<Ast>) -> Ast fails { Bad } {
+    let known: Vec<Known> = []
+    for i in 0..asts.len() {
+        let names: Map<str, str> = Map.new()
+        for b in asts[i].blueprints { names.insert(b.name.clone(), full_name(sources[i].module, b.name)) }
+        for c in asts[i].calcs { names.insert(c.name.clone(), full_name(sources[i].module, c.name)) }
+        for imp in asts[i].imports {
+            let from: Option<u64> = .None
+            for j in 1..asts.len() { if sources[j].module == imp.module { from = .Some(j) } }
+            let .Some(j) = from else { fail Bad { pos: imp.pos, msg: "there is no module called ${imp.module}" } }
+            for n in imp.names {
+                if !has_name(asts[j], n.0) { fail Bad { pos: n.1, msg: "${imp.module} has no ${n.0}" } }
+                if names.contains(n.0) { fail Bad { pos: n.1, msg: "${n.0} already means something in this file" } }
+                names.insert(n.0.clone(), full_name(imp.module, n.0))
+            }
+        }
+        known.push(Known { names })
+    }
+    let out = Ast { nodes: [], blueprints: [], calcs: [], imports: [] }
+    let i: u64 = 0
+    for a in move asts {
+        let shift = out.nodes.len()
+        for n in move a.nodes {
+            let m = n
+            for k in 0..m.kids.len() { m.kids[k] += shift }
+            if m.kind is .Make | .Apply | .Send && m.extra == "" {
+                if known[i].names.lookup(m.text) is .Some(full) { m.text = full }
+            }
+            if m.kind is .Create && m.extra != "" {
+                if known[i].names.lookup(m.extra) is .Some(full) { m.extra = full }
+            }
+            out.nodes.push(move m)
+        }
+        for b in move a.blueprints {
+            let c = b
+            c.name = full_name(sources[i].module, c.name)
+            for k in 0..c.needs.len() { known[i].fix(mut c.needs[k]) }
+            if c.input is .Some(p) {
+                let q = p.clone()
+                known[i].fix(mut q)
+                c.input = .Some(q)
+            }
+            for k in 0..c.init.len() { c.init[k] += shift }
+            c.body += shift
+            out.blueprints.push(move c)
+        }
+        for c in move a.calcs {
+            let d = c
+            d.name = full_name(sources[i].module, d.name)
+            d.body += shift
+            out.calcs.push(move d)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Compiles files that are already read; the first one is where the program starts.
+pub fn compile_all(sources: Vec<Source>) -> Program fails { Bad } {
+    let asts: Vec<Ast> = []
+    for s in sources { asts.push(parse(s.text, s.base)?) }
+    generate(join(sources, move asts)?, sources)?
+}
+
+/// Compiles a program that is a single text.
+pub fn compile(src: str) -> Program fails { Bad } {
+    compile_all([Source { module: "", path: "program.coal", text: src.clone(), base: 0 }])?
+}

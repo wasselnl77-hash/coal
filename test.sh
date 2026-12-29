@@ -10,6 +10,14 @@ expect hello "hello from our own language" "$(compiler/coal run examples/hello.c
 expect numbers $'abc\n5\n42\n126' "$(compiler/coal run examples/numbers.coal 2>/dev/null)"
 expect bundle "1 2 a message bigger than the queue 3 now xxxxxx" "$(compiler/coal run examples/bundle.coal 2>/dev/null)"
 expect "bundled kernel" $'soon\nnow' "$(compiler/coal run examples/soon.coal 2>/dev/null)"
+out=$(compiler/coal run examples/words.coal 2>/tmp/coal-words.$$); code=$?
+expect words $'toh snrub laoc\nyes\nthree' "$out"
+{ [ $code = 1 ] && grep -q 'words.coal:26: this reaches past the end' /tmp/coal-words.$$; } && echo "ok   reaching past the end is stopped" || { echo "FAIL past the end"; bad=1; }
+rm -f /tmp/coal-words.$$
+k=$(mktemp -d); printf '#Kernel(machine) {\n    +a:u8[4] = 0\n    *i : 9 { 1 -> a[i] }\n    !!\n}\n' > "$k/past.coal"
+case "$(compiler/coal run "$k/past.coal" 2>/dev/null)" in *"past.coal:3: this reaches past the end"*) echo "ok   a kernel stops there too";; *) echo "FAIL kernel past the end"; bad=1;; esac
+rm -r "$k"
+compiler/coal build os/main.coal && python3 os/test.py || bad=1
 t=$(mktemp -d); trap 'rm -r "$t"' EXIT
 sed 's/\$stack:128/$stack:4/' examples/hello.coal > "$t/tight.coal"
 case "$(compiler/coal build "$t/tight.coal" 2>&1)" in *"limit is 4"*) echo "ok   stack limit refused";; *) echo "FAIL stack limit"; bad=1;; esac

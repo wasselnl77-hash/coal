@@ -1,0 +1,21 @@
+// Writing whole texts and numbers on a screen.
+<- dev { Screen }
+
+#Print(screen) <- text {
+    *b : text { b -> screen }
+}
+
+// A number as people write it.
+#Number(screen) <- n:u64 {
+    +digits:u8[20] = '0'
+    +rest = n
+    *i : 20 {
+        (rest % 10 + '0') -> u8 -> digits[19 - i]
+        rest / 10 -> rest
+    }
+    +started = false
+    *i : 20 {
+        ? digits[i] != '0' or i == 19 { true -> started }
+        ? started { digits[i] -> screen }
+    }
+}
