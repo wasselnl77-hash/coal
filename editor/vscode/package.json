@@ -1,0 +1,21 @@
+{
+  "name": "coal",
+  "displayName": "Coal",
+  "description": "Colors, mistakes while you save, and tidying up for the Coal language",
+  "version": "0.2.0",
+  "publisher": "coal",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:coal"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [{ "id": "coal", "aliases": ["Coal"], "extensions": [".coal"], "configuration": "./language-configuration.json" }],
+    "grammars": [{ "language": "coal", "scopeName": "source.coal", "path": "./syntaxes/coal.tmLanguage.json" }],
+    "configuration": {
+      "title": "Coal",
+      "properties": {
+        "coal.command": { "type": "array", "items": { "type": "string" }, "default": ["coal"], "description": "How to start coal. In a Flatpak editor: [\"flatpak-spawn\", \"--host\", \"coal\"]" }
+      }
+    }
+  }
+}

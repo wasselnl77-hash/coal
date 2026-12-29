@@ -22,6 +22,8 @@ for f in tests/language lib/num lib/text lib/data lib/io lib/hash os/shell; do
 done
 compiler/coal build os/main.coal 2>/dev/null && python3 os/test.py || bad=1
 compiler/coal image os/main.coal 2>/dev/null && out=$(python3 os/test.py "$PWD/os/main.img") && echo "ok   the same from a bare disk" || { echo "FAIL disk image"; echo "$out"; bad=1; }
+python3 tests/docs.py && echo "ok   documentation" || bad=1
+python3 tests/numbers.py 200 $RANDOM && echo "ok   random calculations" || bad=1
 python3 tests/fuzz.py 400 $RANDOM && echo "ok   damaged programs" || bad=1
 t=$(mktemp -d); trap 'rm -r "$t"' EXIT
 sed 's/\$stack:128/$stack:4/' examples/hello.coal > "$t/tight.coal"
@@ -36,5 +38,8 @@ compiler/coal build examples/bundle.coal -o "$t/bundle" 2>/dev/null; "$t/bundle"
 head -c 300000 /dev/urandom > "$t/a"; compiler/coal build examples/copy.coal -o "$t/copy" 2>/dev/null; "$t/copy" "$t/a" "$t/b" && cmp "$t/a" "$t/b" && echo "ok   copying a file" || { echo "FAIL copy"; bad=1; }
 expect "reading what is typed" $'HALLO\nDU' "$(printf 'hallo\ndu\n' | compiler/coal run examples/shout.coal)"
 (cd "$t" && coal new one 2>/dev/null && [ "$(coal run one/main.coal)" = $'hello from one\n42' ] && coal new two kernel 2>/dev/null && coal build two/main.coal 2>/dev/null) && echo "ok   new projects" || { echo "FAIL new projects"; bad=1; }
+out=$(yes 0 | head -3 | cat - <(seq 1 100) | compiler/coal run examples/guess.coal 2>/dev/null) && case "$out" in *"Correct!"*) echo "ok   guessing game";; *) false;; esac || { echo "FAIL guessing game"; bad=1; }
+./install.sh --prefix "$t/prefix" > /dev/null && (cd "$t" && env -i PATH=/usr/bin:/bin prefix/bin/coal new three 2>/dev/null && [ "$(env -i PATH=/usr/bin:/bin prefix/bin/coal run three/main.coal)" = $'hello from three\n42' ]) &&
+    ./install.sh --prefix "$t/prefix" --remove > /dev/null && [ ! -e "$t/prefix/share/coal" ] && echo "ok   installing and removing" || { echo "FAIL installer"; bad=1; }
 for f in lib/*.coal os/*.coal examples/*.coal tests/*.coal; do cp "$f" "$t/fmt.coal"; coal fmt "$t/fmt.coal" 2>/dev/null; cmp -s "$f" "$t/fmt.coal" || { echo "FAIL $f is not tidy"; bad=1; }; done
 exit $bad

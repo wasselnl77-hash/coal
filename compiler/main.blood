@@ -52,9 +52,18 @@ const NEW_KERNEL: str = r#"<- dev { Vga, Cursor, Window, Keyboard, english }
 @derive(Show)
 pub struct ToolFailed { pub tool: str, pub text: str }
 
-fn tool(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, ToolFailed } {
+/// The folder Coal lives in: its library is in `lib`, its tools may be in `toolchain/bin`.
+fn home() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    std.path.parent(std.path.parent(me) ?? ".") ?? "."
+}
+
+fn tool(argv: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed } {
     let name = argv[0].clone()
-    let cmd = std.sys.argv_command(argv)
+    let all = argv.clone()
+    let own = std.path.join(home()?, "toolchain/bin/$name")
+    if std.sys.Fs.exists(own)? { all[0] = own }
+    let cmd = std.sys.argv_command(all)
     // `argv_command` throws standard output away unless told otherwise.
     cmd.stdout = .Capture
     let out = std.sys.Process.run_status(cmd) catch {
@@ -66,7 +75,7 @@ fn tool(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError
 
 /// Checks every `$stack` limit of the object file at `obj`.
 fn prove(p: Program, obj: str) -> Map<str, u64>
-    needs { std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
     let frames = read_frames(tool(["llvm-readobj", "--stack-sizes", obj.clone()])?)
     trust(frames, p)?
     let seen: Map<str, u64> = Map.new()
@@ -226,9 +235,7 @@ fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
         for i in 1..args.len() { files.push(args[i].clone()) }
         return tidy(files)?
     }
-    let me = std.sys.Process.self_path()?
-    let home = std.path.parent(std.path.parent(me) ?? ".") ?? "."
-    read_all(file, std.path.join(home, "lib"), mut sources)?
+    read_all(file, std.path.join(home()?, "lib"), mut sources)?
     let p = compile_all(sources, verb == "test")?
     if verb == "ir" {
         std.sys.Stdio.write_out(p.ir)?

@@ -1,0 +1,368 @@
+# Learning Coal
+
+Every program on this page is run by `test.sh`, so what you read here works.
+
+## Start
+
+```
+./install.sh           # once
+coal new hello
+coal run hello/main.coal
+```
+
+| Command | What it does |
+|---|---|
+| `coal run FILE` | builds and runs it, a kernel runs in QEMU |
+| `coal open FILE` | boots a kernel in a window you can type in |
+| `coal test FILE` | runs the tests inside the file |
+| `coal check FILE` | only looks for mistakes |
+| `coal build FILE` | makes a program, or a kernel |
+| `coal image FILE` | makes a bootable disk image with the kernel |
+| `coal fmt FILE` | tidies up the indentation |
+
+## Sending
+
+In Coal you don't call functions. You create a place, and then you send things to it.
+
+```coal
+#Out(file) <- text { text -> file }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    "hello\n" -> out
+}
+```
+```text
+hello
+```
+
+- `#Out` is a blueprint. `(file)` is what a place needs to be created.
+- `<- text { ... }` is what happens when a text comes in.
+- `+out = Out(linux @ 1)` creates the place. `linux @ 1` is the terminal.
+- `->` sends, and waits until it is done.
+
+`#Out` can only write to the file it was handed. Nothing in Coal can reach something it wasn't given, so the few
+lines in `#Main` tell you what the whole program can touch.
+
+You don't have to write `Out` yourself, the library has one:
+
+```coal
+<- io { Out }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    "6 * 7 = " -> out
+    6 * 7 -> out.number
+    -> out.line
+}
+```
+```text
+6 * 7 = 42
+```
+
+## Remembering
+
+`+x = 5` creates something that holds a value. There is no `x = 6`: changing it is sending, too.
+
+```coal
+<- io { Out }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +x = 5
+    x + 1 -> x
+    x -> out.number
+    -> out.line
+}
+```
+```text
+6
+```
+
+A number without a type is a `u64`. The others are `u8 u16 u32` and `i8 i16 i32 i64`, which can be below zero:
+`+x:i32 = -5`. Small numbers grow into bigger ones by themselves. Going back is something you say: `x -> u8`.
+
+## Asking and repeating
+
+```coal
+<- io { Out }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    *i : 1..6 {
+        ? i == 3 { next }
+        ? i == 5 { leave }
+        i -> out.number
+        (i % 2 == 0 ? " even\n" ! " odd\n") -> out
+    }
+}
+```
+```text
+1 odd
+2 even
+4 even
+```
+
+`?` asks, `!` is otherwise. `*i : 6` counts 0 to 5, `*i : 1..6` counts 1 to 5, `*b : "text"` goes through the letters,
+`* x < 10 { }` repeats while something is true and `* { }` forever.
+
+## Calculations
+
+A calculation gets values, answers one, and touches nothing.
+
+```coal
+<- io { Out }
+
+max <- (a:u64, b:u64) = a > b ? a ! b
+
+sum_to <- n:u64 -> r:u64 {
+    +sum = 0
+    *i : n + 1 { sum + i -> sum }
+    sum -> r
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    (3, 9) -> max -> out.number
+    -> out.line
+    100 -> sum_to -> out.number
+    -> out.line
+}
+```
+```text
+9
+5050
+```
+
+## Places with several doors
+
+```coal
+<- io { Out }
+
+#Account {
+    +money:u64 = 0
+
+    <- amount:u64 { money + amount -> money }
+
+    take <- amount:u64 {
+        ? amount > money { fail "there is not enough money" }
+        money - amount -> money
+    }
+
+    left -> n:u64 { money -> n }
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +account = Account()
+    100 -> account
+    30 -> account.take
+    account.left -> out.number
+    -> out.line
+}
+```
+```text
+70
+```
+
+The door without a name is the main one. `left -> n:u64` is a door that answers without getting anything. `money`
+belongs to the place, nobody else can see it.
+
+## When something goes wrong
+
+`fail` stops and says why. Behind `!` you say what happens then.
+
+```coal
+<- io { Out }
+<- num { number }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    ("12x" -> number ! 0) -> out.number
+    -> out.line
+
+    +n = "99999999999999999999" -> number ! why {
+        why -> out
+        -> out.line
+        !!
+    }
+    n -> out.number
+}
+```
+```text
+0
+this number is too big
+```
+
+If nobody catches a failure, the program ends with the file, the line and the reason. A kernel has nobody above it,
+so there it doesn't compile until you say what should happen.
+
+## Lists and text
+
+```coal
+<- io { Out }
+
+days = ["mon", "tue", "wed"]
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    *d : days {
+        d[0..2] -> out
+        " " -> out
+    }
+    +line:u8[8] = '.'
+    "abc" -> line[2..]
+    line[0..8] -> out
+    -> out.line
+}
+```
+```text
+mo tu we ..abc...
+```
+
+`x[a..b]` starts at `a` and stops before `b`. Reaching past the end never touches other memory: it doesn't compile
+where the compiler can see it, and everywhere else the program stops and says where.
+
+## Things of any size, and many of one kind
+
+```coal
+<- io { Out }
+
+#Stack[size] {
+    +items:u64[size] = 0
+    +used:u64 = 0
+    <- x:u64 {
+        ? used == size { fail "the stack is full" }
+        x -> items[used]
+        used + 1 -> used
+    }
+    count -> n:u64 { used -> n }
+}
+
+#Player(out, number:u64) {
+    greet <- {
+        "player " -> out
+        number -> out.number
+        -> out.line
+    }
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +stack = Stack[2]()
+    1 -> stack
+    2 -> stack
+    3 -> stack ! why {
+        why -> out
+        -> out.line
+    }
+
+    +players:Player[10]
+    *i : 3 { Player(out, i + 1) -> players }
+    -players[1]
+    *p : players { -> p.greet }
+}
+```
+```text
+the stack is full
+player 1
+player 3
+```
+
+`Player[10]` is a group with room for ten. It never takes more memory than that, and an eleventh one fails.
+
+## Fast output
+
+`~>` sends soon: many messages travel together. `<~` waits until all of them have arrived, and the program doesn't
+compile if you forget it.
+
+```coal
+<- io { Out }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    *i : 3 { "fast\n" ~> out }
+    <~ out
+}
+```
+```text
+fast
+fast
+fast
+```
+
+## Tests
+
+Tests live next to the code. `coal test FILE` runs them.
+
+```coal
+double <- x:u64 = x * 2
+
+test "double" {
+    must (21 -> double) == 42
+}
+```
+
+## A kernel
+
+`#Kernel` instead of `#Main`, and there is no Linux below it any more.
+
+```coal
+<- dev { Vga, Cursor, Window, Keyboard, Letters }
+
+#Kernel(machine) {
+    +vga = Vga(machine @ 0xB8000)
+    +cursor = Cursor(machine @ 0x3D4)
+    +window = Window(vga, 0, 0, 80, 25)
+    +keyboard = Keyboard(machine @ 0x60)
+    +letters = Letters()
+
+    "\fThis is all there is. Type something.\n" -> window.text
+    * {
+        ?? keyboard.status & 1
+        +letter = keyboard.code -> letters
+        ? letter >= ' ' or letter == '\n' { letter -> window }
+        window.place -> cursor
+    }
+}
+```
+
+`?? x` waits until something is true, and the processor sleeps meanwhile. `coal open FILE` boots it in a window.
+A device you write yourself is only its registers:
+
+```coal
+#Serial(port) {
+    data   -> @0
+    status <- @5
+    <- text {
+        *b : text {
+            ?? status & 0x20
+            b -> data
+        }
+    }
+}
+
+#Kernel(machine) {
+    +serial = Serial(machine @ 0x3F8)
+    "hello from the serial port\n" -> serial
+    !!
+}
+```
+```text
+hello from the serial port
+```
+
+`os/` is a whole system built like this.
+
+## The library
+
+| Module | What is in it |
+|---|---|
+| `io` | `Out`, `Lines`, `Pieces`: writing, reading line by line or in big pieces |
+| `num` | `max min abs between gcd power root ones is_prime`, `number signed hex` from text, `Decimal Hex` to text |
+| `text` | `trim word after_word part find contains starts ends compare upper lower`, and `Line` to build a text |
+| `data` | `List Queue Map Texts Bits`, all with a fixed size |
+| `hash` | `Quick`, `Crc32`, `Sha256` |
+| `dev` | `Serial Vga Cursor Window Keyboard Letters Calendar Pci` for kernels |
+
+The files in `lib/` are short and have their tests at the end, which are also examples.

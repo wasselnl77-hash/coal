@@ -53,7 +53,7 @@ halt:
 }
 
 @coal.trap.memory = private constant [52 x i8] c"the processor stopped: this memory does not exist  \0A"
-@coal.trap.other = private constant [52 x i8] c"the processor stopped: it refused an instruction   \0A"
+@coal.trap.other = private constant [52 x i8] c"the processor stopped: it reported a fault         \0A"
 
 define void @coal.trap(i64 %which) noinline cold ATTRS {
   %memory = icmp eq i64 %which, 14

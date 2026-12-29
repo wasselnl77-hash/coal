@@ -1,0 +1,23 @@
+{
+  "name": "Coal",
+  "scopeName": "source.coal",
+  "patterns": [
+    { "name": "comment.line.double-slash.coal", "match": "//.*$" },
+    { "name": "string.quoted.double.coal", "begin": "\"", "end": "\"|$", "patterns": [{ "name": "constant.character.escape.coal", "match": "\\\\." }] },
+    { "name": "constant.character.coal", "match": "'(\\\\.|[^'\\\\])'" },
+    { "match": "(#)([A-Z]\\w*)", "captures": { "1": { "name": "keyword.operator.blueprint.coal" }, "2": { "name": "entity.name.type.coal" } } },
+    { "match": "^(\\s*)(\\+)(\\w+)", "captures": { "2": { "name": "keyword.operator.create.coal" }, "3": { "name": "variable.other.definition.coal" } } },
+    { "match": "^(\\s*)([*])(\\s*\\w+)(?=\\s*:)", "captures": { "2": { "name": "keyword.control.loop.coal" }, "3": { "name": "variable.other.definition.coal" } } },
+    { "name": "keyword.other.limit.coal", "match": "\\$(stack|heap|queue)\\b" },
+    { "name": "keyword.control.coal", "match": "\\b(leave|next|done|fail|must|test)\\b(?=\\s*($|\\}|\"|[A-Za-z0-9(-]))" },
+    { "name": "keyword.operator.logical.coal", "match": "\\b(and|or|not)\\b" },
+    { "name": "constant.language.coal", "match": "\\b(true|false)\\b" },
+    { "name": "support.type.coal", "match": "\\b(u8|u16|u32|u64|i8|i16|i32|i64|bool|text|port|memory|file|clock|random|machine|linux)\\b" },
+    { "name": "constant.numeric.coal", "match": "\\b(0x[0-9A-Fa-f_]+|0b[01_]+|[0-9][0-9_]*)\\b" },
+    { "name": "entity.name.type.coal", "match": "\\b[A-Z]\\w*(?=[(\\[])" },
+    { "match": "(->|~>)\\s*([A-Za-z_]\\w*)", "captures": { "1": { "name": "keyword.operator.arrow.coal" }, "2": { "name": "entity.name.function.coal" } } },
+    { "name": "keyword.operator.arrow.coal", "match": "->|~>|<~|<-|=>" },
+    { "name": "keyword.control.coal", "match": "\\?\\?|!!|\\?|!(?!=)" },
+    { "name": "keyword.operator.coal", "match": "==|!=|<=|>=|<<|>>|[-+*/%&|^<>=@]" }
+  ]
+}

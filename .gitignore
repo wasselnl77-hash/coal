@@ -18,3 +18,4 @@ examples/copy
 examples/shout
 *.test
 *.img
+examples/guess

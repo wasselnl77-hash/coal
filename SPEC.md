@@ -1,8 +1,6 @@
-# Coal
+# Coal 0.2
 
-Status: draft 4, 2026-12-29. The compiler in `compiler/` (written in Blood 0.0.26) builds part of this,
-see "What the compiler can do".
-Files end in `.coal`, the command is `coal`. Points marked **(new)** were filled in while writing this and are not agreed yet.
+What the language is, exactly. To learn it, read `docs/GUIDE.md`. Files end in `.coal`, the command is `coal`.
 
 ## The idea
 
@@ -12,252 +10,167 @@ Files end in `.coal`, the command is `coal`. Points marked **(new)** were filled
 4. One symbol, one meaning. Rare things are words.
 5. The base is tiny. Everything else is imported.
 
-## The aim
-
-A language for operating systems where you can see, before it boots, what every part can touch and how
-much memory it can use. And it has to be **faster than C**, proven by benchmarks:
-
-- Same job, same machine, same LLVM version, C built with `clang -O3 -march=native` and ours with equal rights.
-- Two C versions each: the normal one and a hand-tuned one. Both results are published, also when we lose.
-- Many runs, median and spread, with the source code next to the numbers.
-
-Where the speed should come from: places never share memory, so the optimizer may assume more than in
-C; `~>` bundles kernel crossings; the whole program is compiled at once.
-
-| Step | Goal | Status |
-|---|---|---|
-| 1 | Hello kernel boots in QEMU and prints | done |
-| 2 | Broken promises (`$stack`, `$heap`, "create it first") don't compile | `$stack` and "create it first" done, `$heap` needs a heap first |
-| 3 | `~>` clearly beats `->`, first benchmarks against C | done, see below and `bench/RESULTS.md` |
-| 4 | Mini OS: keyboard, screen, shell, several programs in 4 MB of RAM | keyboard, screen, shell and Snake run in 40 KB (`os/`), several programs at once are open |
-| 5 | Boots on real hardware from a USB stick | open |
-
-First results (2026-12-29, median of 15 runs):
-
-- `~>` against `->`: about 25 times faster into a file in RAM, about 150 times into /dev/null.
-- Against normal C (stdio): 1.3 to 1.7 times faster into a file, more into /dev/null.
-- Against hand-tuned C: a tie everywhere. Plain computing is also a tie with normal C in one file, and
-  5 % faster at best when C is split over two files.
-
-- Race (`bench/race/`), both started together: 50 million hellos 2.7 times faster than `printf`, 20 of 20
-  rounds won. One single hello: 1950 of 2000 rounds won, about a third less time, also ahead of static C.
-
-So "faster than C" holds for starting up and for bundled output against normal C, not yet against tuned C or for computing.
+So the lines that create places show, before anything runs, what every part of a program can touch.
 
 ## Symbols
 
 | Symbol | Meaning |
 |---|---|
-| `#Name(needs) { }` | blueprint, and the places it must be handed |
+| `#Name(needs) { }` | blueprint, and what a place needs to be created |
 | `+x = ...` | create |
-| `-x` | end early (otherwise it ends with its block) |
+| `-x` | end a place early, otherwise it ends with its block |
 | `->` | send now, wait until done |
 | `~>` | send soon, may be bundled |
 | `<~ x` | wait until everything sent to `x` has arrived |
-| `<-` | comes in (messages, readable registers, imports) |
+| `<-` | comes in: messages, readable registers, imports |
 | `=>` | hand a place over for good |
-| `*b : list { }` | for each `b` in `list` |
-| `* { }` | forever |
-| `x[i]`, `x[a..b]` | one item, a piece |
+| `*x : list { }` | for each |
+| `* x { }`, `* { }` | while, forever |
+| `x[i]`, `x[a..b]`, `x[a..]` | one item, a piece, a piece to the end |
 | `? x { }` | if |
 | `?? x` | wait until |
-| `!` | otherwise: the `?` was false, or the send failed. `! ? x { }` asks the next question |
+| `!` | otherwise: the `?` was false, or the sending failed |
 | `=` | is defined as |
-| `:` | belongs to (a name to its type, list or value) |
+| `:` | belongs to: a name to its type or list |
 | `@` | address |
-| `$` | cost limit, proven before the program runs |
-| `!!` | halt |
+| `$` | limit, proven before the program runs |
+| `!!`, `!! 3` | halt; a Linux program can give a status |
 
-Math and comparison: `+ - * / %  == != < > <= >=  & | ^ << >>`. Logic is words: `and`, `or`, `not`.
+Words: `and or not true false`, `done` leaves a door, `leave` and `next` are for loops, `fail`, `must`, `test`.
 
-Comments start with `//`. **(new)**
+Calculating, strongest first: `* / %`, `+ -`, `<< >>`, `&`, `^`, `|`, comparing, `not`, `and`, `or`, choosing
+`x ? a ! b`, sending.
 
-A statement ends with its line. `+`, `-` and `*` only mean create, end and loop at the start of a
-line; anywhere else they are math. The longest symbol wins, so "less than minus five" is written
-`x < -5`, because `x <-5` reads as "comes in". **(new)**
+A statement ends with its line. `+`, `-` and `*` only mean create, end and loop at the start of a line. `-x` alone on
+its line ends `x`, `-x -> y` sends a number. The longest symbol wins, so "less than minus five" is `x < -5`.
+Comments start with `//`.
 
-## Places
+## Values
+
+- Whole numbers: `u8 u16 u32 u64` from 0 up, `i8 i16 i32 i64` also below zero. Without a type it is a `u64`, or an
+  `i64` when it starts below zero. Written as `1_000`, `0xFF`, `0b101` or `'a'`.
+- They wrap around like in C, on both kinds: 255 + 1 in a `u8` is 0. Numbers written in the code are checked, so
+  `+x:u8 = 256` doesn't compile.
+- Smaller numbers grow by themselves where nothing can get lost. Everything else is said: `x -> u8`, `x -> i32`.
+  An `i32` and a `u32` don't mix without that.
+- Shifting goes by the number modulo the width: `x << 65` is `x << 1` for a `u64`. `>>` keeps the sign of an `i` number.
+- Dividing by zero stops the program with file and line, or doesn't compile when it is visible.
+- `bool`, and `text`: a view of bytes that lie somewhere else. `text.length` counts bytes. `==` compares what is in it.
+- A text is never allowed to outlive its bytes. A calculation can't answer a piece of its own memory, and a place can
+  only remember text that is written in the program.
+- Arrays have a fixed size: `+a:u8[70] = 0`, `+b:u16[] = [1, 2, 3]`. `text -> a[5..]` copies.
+- Reaching past the end never happens: it doesn't compile, or the program stops with file and line.
+
+At the top of a file, `limit = 100`, `name = "coal"` and `primes:u8 = [2, 3, 5]` are fixed values.
+
+## Blueprints
 
 ```
-#Serial(port) {
-    data   -> @0
-    status <- @5
+#Line[size](out) $queue:4096 {        size, needs and limits are all optional
+    +bytes:u8[size] = 0               remembered, private, set once at creation
+    <- text { }                       the main door: "x" -> line
+    byte <- c:u8 { }                  a door with a name: 'x' -> line.byte
+    clear <- { }                      takes nothing: -> line.clear
+    count -> n:u64 { }                only answers: line.count
+    at <- i:u64 -> c:u8 { }           takes and answers: 3 -> line.at
+    status:u32 <- @4                  a register to read
+    data -> @0                        a register to write
 }
-
-#Screen(serial) <- text  $stack:128 $heap:0 {
-    *b : text {
-        ?? serial.status & 0x20
-        b -> serial.data
-    }
-}
+#Short(out) <- text { }               a place with only a main door
 ```
 
-`-> @0` is a register you can only write, `<- @5` one you can only read. Registers are one byte
-unless they say otherwise: `data:u32 -> @0`. **(new)**
+- Several values come in together: `<- (a:u8, b:u8)`, sent as `(1, 2) -> x`.
+- Sending to the name behind `->` is the answer. Every path has to answer, the last answer counts.
+- Inside a place its doors are used by name alone. No door may lead back to itself: there is no recursion.
+- A lowercase name that matches a blueprint or a type needs no `:`, so `(serial)` means `(serial:Serial)`.
+- Needs can be places, numbers, `bool`, fixed text, and what comes from the machine: `port`, `memory`, `file`, `clock`,
+  `random`, `linux`.
+- `Line[80]()` creates one with a size. `line:Line[80]` is its type.
+- A place can hold other places. They are created with it and end with it.
 
-A lowercase name that matches a blueprint or type needs no `:`, so `(serial)` means
-`(serial:Serial)`. **(new)**
+**Groups.** `+crew:Worker[500]` has room for 500 and never takes more. `Worker(x) -> crew` answers its number and fails
+when the group is full. `crew[i]`, `crew.count`, `crew.room`, `*w : crew { }`, `-w`, `-crew[i]`.
 
-## Memory inside a place (new)
-
-Changing something is also sending. There is no separate assignment:
-
-```
-#Counter {
-    +count:u32 = 0
-    <- n:u32 { count + n -> count }
-}
-```
-
-What stands outside `<-` runs once, at creation. The `<-` block runs for every message.
-`#Screen(serial) <- text { }` is the short form for a place with just one such block.
-What a place remembers is private to it. Only registers can be used from outside.
-
-## Several of one kind (new)
-
-```
-+line:u8[70] = 0
-key -> line[used]
-? line[0..5] == "echo " { line[5..used] -> print }
-```
-
-- An array has a fixed size and starts filled with one value. `u8` arrays can be used as text.
-- `x[a..b]` starts at `a` and stops before `b`. `text.length` counts bytes.
-- Registers can lie in a row: `show:u16[2000] -> @0`. The same memory can have a second name to read.
-- Reaching past the end doesn't compile where the compiler can see it. Everywhere else the program stops and
-  says file and line: a Linux program ends with status 1, a kernel writes to the serial port and halts.
-- `'a'` is the number of that character. Known escapes: `\n \t \b \f \0 \" \' \\`.
-
-## Answers (new)
-
-A place names what goes out. Sending to that name is the answer:
-
-```
-#Doubler <- n:u32 -> result:u32 {
-    n * 2 -> result
-}
-```
-
-```
-+x = 21 -> doubler
-```
-
-Every path has to answer, and whoever asks has to use the answer. `true -> alive` can come first as the
-normal case, the last answer counts.
+**Handing over.** `Screen(=> serial)` gives `serial` away: the name is gone afterwards. Without `=>`, a place is only
+lent, and it can't end while someone still uses it.
 
 ## Calculations
 
-Own no memory, touch no hardware, need no creating:
+`max <- (a:u64, b:u64) = a > b ? a ! b`, or with a block like a door. They own nothing, touch no hardware and need no
+creating.
 
-```
-double <- x:u32 = x * 2
-```
+## Failing
 
-```
-+y = 21 -> double
-```
+`fail "why"` stops the door. The failure goes to whoever sent the message, and further up until someone catches it:
 
-Results that don't fit wrap around like unsigned numbers in C: 255 + 1 in a u8 is 0. Numbers written in
-the code are checked: `+x:u8 = 256` doesn't compile.
+- `x -> y ! { }`, or with the reason `x -> y ! why { }`
+- `x -> f ! 0` takes another value instead
+- `+n = x -> f ! { }` creates `n`, so its block has to leave with `done`, `leave`, `next`, `fail` or `!!`
 
-## Otherwise
+At the top of a Linux program an uncaught failure prints file, line and reason and ends it with status 1. In a kernel
+it doesn't compile.
 
-```
-? hot { 1 -> fan } ! { 0 -> fan }
-file -> disk ! { "disk full" -> screen }
-```
+## Sending soon
 
-A place fails with the word `fail`. A failure nobody catches goes back to whoever sent the message.
-`#Kernel` has nobody above it, so there it must be caught. **(new)**
+- What is sent to the same place arrives in the order it was sent. `->` after `~>` sends off what is waiting first.
+- The message is copied, so its memory can be reused right away.
+- `$queue:65536` sets the size of the queue, 4096 bytes without it. When it is full, it is sent off.
+- Leaving a block without `<~` doesn't compile, on any path.
+- A `~>` that went wrong is reported at `<~`.
+- Whoever sends decides: `~>` to a place makes what that place writes to files go soon as well.
+- Hardware registers always get everything right away.
 
-## Bundling
+## Limits
 
-```
-*p : inbox { p ~> network }
-<~ network ! { "network down" -> screen }
-```
-
-- Things sent to the same place arrive in the order they were sent.
-- A place's queue has a fixed size. When it is full, it is sent off.
-- Leaving a block without `<~` is a compile error, on every path: branches, loops, `!!` and `-x` too.
-- The caller decides: `~>` to a place makes everything that place sends go soon as well. Whoever writes
-  the place only writes `->`. **(new)**
-- `->` after `~>` to the same file sends off what is waiting first, so the order always holds.
-- `$queue:65536` sets the queue in bytes, 4096 without it. A message bigger than the queue goes straight
-  through. **(new)**
-- Hardware registers get everything right away, so on bare metal `~>` changes nothing yet.
+`$stack:128` behind a door is a promise about everything it uses, measured on the finished machine code. If it can't be
+kept, there is no program. A kernel's own stack is made as big as was proven to be needed.
+There is no heap. `$heap:0` may be written and is always true.
 
 ## Imports
 
-```
-<- dev { Serial, Screen }
-<- chess @ "github.com/someone/chess"
-```
+`<- dev { Serial, Vga }` looks for `dev.coal` next to the file, then in the library. Imports bring blueprints,
+calculations and fixed values, never access, and what is not used adds nothing. Two files can use the same names.
 
-- Imports bring blueprints and calculations, never access.
-- Imports cannot add symbols.
-- What is not used adds zero bytes.
-- `<- dev { ... }` looks for `dev.coal` next to the file first, then in `lib/`. **(new)**
-- Two files can use the same names without getting in each other's way. **(new)**
+## A Linux program
 
-Planned modules: `cpu`, `mem`, `dev`, `text` first, then `data`, `task`, `fs`, `net`, `test`, `linux`, `c`.
+`#Main(linux)`. It contains no C library.
 
-## Start
+| | |
+|---|---|
+| `linux @ 0`, `@ 1`, `@ 2` | input, output, errors |
+| `linux @ "path"` | a file. It is opened to read, to write (starting empty) or for both, depending on what the blueprint does with it |
+| `text -> file` | writes all of it, or fails |
+| `+n = file -> bytes` | reads into an array, answers how much. 0 is the end |
+| `linux.args[i]`, `linux.count` | what was written behind the program's name |
+| `linux.clock.ms`, `linux.clock.unix` | time that only goes forward, and seconds since 1970 |
+| `linux.random.next` | a random `u64` |
 
-`#Kernel(machine)` for bare metal, `#Main(linux)` for a Linux program.
+## A kernel
 
-```
-#Kernel(machine) {
-    +serial = Serial(machine @ 0x3F8)
-    +screen = Screen(serial)
-    "hello from our own language" -> screen
-    !!
-}
-```
+`#Kernel(machine)`. It starts in 64-bit mode on one core, with the first GB of memory reachable at its own addresses.
 
-A Linux program gets its files from `linux`, by number: 0 in, 1 out, 2 errors. **(new)**
+| | |
+|---|---|
+| `machine @ 0x3F8` | handed over as a `port` or as `memory`, whatever the blueprint asks for |
+| `machine.clock.ms` | milliseconds since the start |
+| `machine.random.next` | not for secrets |
+| `machine.size` | all memory the kernel occupies, stack and page tables included |
 
-```
-#Out(file) <- text { text -> file }
+- `?? x` looks for a tenth of a millisecond, then the processor sleeps until the next interrupt.
+- Interrupts never run your code, they only wake it. So nothing can happen in the middle of something else.
+- The ports of the timer and the interrupt chip belong to the kernel's own clock and are refused.
+- When the program stops itself, or the processor reports a fault, it says so on the serial port and on the screen, and halts.
 
-#Main(linux) {
-    +out = Out(linux @ 1)
-    *i : 3 { "hi " ~> out }
-    <~ out
-}
-```
+## Tests
 
-Linux programs contain no C library: they bring their own start, memory copy and file writing. The
-smallest one is 1.5 KB.
+`test "name" { }` can stand in every file. `must x` ends the test when `x` is false. Tests can use `linux`.
 
-`*i : 3` counts 0, 1, 2. **(new)**
+## What is not there
 
-`Program[500]` is a group with room for 500. Creating one more fails, it never takes more memory.
-
-## Limits of version 1 (new)
-
-- No recursion. Otherwise `$stack` could not be proven.
-- A place handles one message at a time, also with several CPU cores.
-- `~>` copies the message into the queue.
-
-## What the compiler can do
-
-Everything above except: `=>`, imports from the internet, `fail` and catching it, places inside places and
-groups like `Program[500]`. Those are refused with "not built yet". Also missing: negative numbers, dividing by a
-variable, answers that are text.
-
-`machine.size` is the memory a whole kernel occupies, stack and page tables included.
-
-- `$stack` counts everything the place calls, with return addresses, measured on the finished machine
-  code. Without a limit of its own, a place still counts toward the kernel's 16384 bytes.
-- A write that fails (disk full) ends the program with status 1, until `!` can catch it.
-- `$heap` is read but always true for now, because nothing can use a heap yet.
-- A number without a type is a u64. Smaller ones grow by themselves, bigger ones are cut with `-> u8`.
-
-## Open
-
-
-- Can `=>` build a circle (A sends to B, B sends to A)? That would deadlock, so it must be refused.
-- Waiting keeps a CPU core busy, because nothing can sleep without interrupts.
-- What an interrupt may do while the place it sends to is busy.
-- Name and file extension.
+- One processor core, x86-64 only, and no protection between places except the one the compiler checks.
+- Programs can't be loaded while a kernel runs. What `os/` runs side by side is compiled in and takes turns by itself.
+- No floating point, no heap, no recursion, no blueprints that work with any type.
+- No drivers for disks or networks, and no imports from the internet.
+- Disk images start with a BIOS, or the "legacy" mode of a computer. UEFI without that can't start them.
+- Linux programs are built for the processor they are built on, and may not start on an older one.
+- Everything was tested in QEMU. Nobody has started it on a real computer yet.
