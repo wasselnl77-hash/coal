@@ -1,68 +1,159 @@
-/// `coal build FILE [-o OUT]`, `coal run FILE`, `coal check FILE`, `coal ir FILE`.
+/// The `coal` command.
 namespace coal
+
+pub const VERSION: str = "0.2"
+
+const USAGE: str = r#"coal run FILE [ARGS...]     build it and run it; a kernel runs 3 seconds in QEMU, or say how many
+coal open FILE              boot a kernel in a window you can type in
+coal test FILE              run the tests in it
+coal build FILE [-o OUT]    make a Linux program or a kernel
+coal image FILE [-o OUT]    make a disk image with the kernel for a USB stick (BIOS)
+coal check FILE             only look for mistakes
+coal fmt FILE...            tidy up the indentation
+coal new NAME [kernel]      start a new project in a folder
+coal ir FILE                show the LLVM code
+coal version
+"#
+
+const NEW_PROGRAM: str = r#"<- io { Out }
+
+double <- x:u64 = x * 2
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    "hello from NAME\n" -> out
+    21 -> double -> out.number
+    -> out.line
+}
+
+test "double" {
+    must (21 -> double) == 42
+}
+"#
+
+const NEW_KERNEL: str = r#"<- dev { Vga, Cursor, Screen, Keyboard, english }
+
+#Kernel(machine) {
+    +vga = Vga(machine @ 0xB8000)
+    +cursor = Cursor(machine @ 0x3D4)
+    +screen = Screen(vga, cursor)
+    +keyboard = Keyboard(machine @ 0x60)
+
+    "\fhello from NAME, type something\n" -> screen.text
+    * {
+        ?? keyboard.status & 1
+        +key = keyboard.code
+        ? key < 58 and (key -> english) != 0 { key -> english -> screen }
+    }
+}
+"#
 
 @derive(Show)
 pub struct ToolFailed { pub tool: str, pub text: str }
 
-priv fn tool(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, ToolFailed } {
+fn tool(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, ToolFailed } {
     let name = argv[0].clone()
     let cmd = std.sys.argv_command(argv)
     // `argv_command` throws standard output away unless told otherwise.
     cmd.stdout = .Capture
-    let out = std.sys.Process.run_status(cmd)?
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail ToolFailed { tool: name, text: "it is not installed, Coal needs Clang 19 (clang, ld.lld, llvm-readobj, llvm-objcopy) and QEMU for kernels\n" },
+    }
     if !(out.status is .Code(0)) { fail ToolFailed { tool: name, text: "${out.stdout}${out.stderr}" } }
     out.stdout.clone()
 }
 
 /// Checks every `$stack` limit of the object file at `obj`.
-priv fn prove(p: Program, obj: str) -> Map<str, u64>
+fn prove(p: Program, obj: str) -> Map<str, u64>
     needs { std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
     let frames = read_frames(tool(["llvm-readobj", "--stack-sizes", obj.clone()])?)
     trust(frames, p)?
+    let seen: Map<str, u64> = Map.new()
     for l in p.limits {
-        let most = deepest(l.func, frames, p.calls, [])?
+        let most = deepest(l.func, frames, p.calls, mut seen)?
         if most > l.max { fail Bad { pos: l.pos, msg: "${l.label} may use $most bytes of stack, but its limit is ${l.max}" } }
     }
     frames
 }
 
 /// Builds a normal Linux program for this very computer.
-priv fn build_linux(p: Program, out: str)
+fn build_linux(p: Program, out: str)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
     let dir = "$out.parts"
     std.sys.Fs.make_dir_all(dir)?
     std.sys.write_text("$dir/main.ll", p.ir)?
     // Without a C library around it, tightly packed code can put a hot loop at a slow address.
-    let _ = tool(["clang", "-O3", "-march=native", "-falign-loops=64", "-fstack-size-section", "-Wno-override-module",
-        "-c", "$dir/main.ll", "-o", "$dir/main.o"])?
+    // Clang leaves loops alone when it tunes for some processors, although unrolling them is faster there, too.
+    let _ = tool(["clang", "-O3", "-march=native", "-falign-loops=64", "-mllvm", "-unroll-allow-partial", "-mllvm", "-unroll-runtime",
+        "-fstack-size-section", "-Wno-override-module", "-c", "$dir/main.ll", "-o", "$dir/main.o"])?
     let _ = prove(p, "$dir/main.o")?
     let _ = tool(["ld.lld", "-static", "--gc-sections", "-z", "noseparate-code", "--build-id=none",
         "$dir/main.o", "-o", out.clone()])?
+    std.sys.Fs.remove_tree(dir)?
 }
 
-/// Builds `src` into a bootable kernel at `out`; answers the most stack it can use.
-priv fn build(p: Program, out: str) -> u64
+/// Bytes of stack a kernel gets that was proven to need `most`.
+fn stack_for(most: u64) -> u64 {
+    let need = most + INTERRUPT_STACK
+    if need <= BOOT_STACK { BOOT_STACK } else { (need + 4095) / 4096 * 4096 }
+}
+
+/// Builds a bootable kernel at `out`; answers the most stack it can use.
+fn build_kernel(p: Program, out: str) -> u64
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
     let dir = "$out.parts"
     std.sys.Fs.make_dir_all(dir)?
     std.sys.write_text("$dir/kernel.ll", p.ir)?
     std.sys.write_text("$dir/boot.S", BOOT_ASM)?
-    std.sys.write_text("$dir/link.ld", LINK_SCRIPT)?
     let target = "--target=x86_64-unknown-none-elf"
     let _ = tool(["clang", target.clone(), "-c", "$dir/boot.S", "-o", "$dir/boot.o"])?
     let _ = tool(["clang", target, "-O2", "-ffreestanding", "-mno-red-zone", "-fstack-size-section",
         "-Wno-override-module", "-c", "$dir/kernel.ll", "-o", "$dir/kernel.o"])?
     let frames = prove(p, "$dir/kernel.o")?
-    let most = deepest("kernel_main", frames, p.calls, [])?
-    if most > BOOT_STACK { fail Bad { pos: 0, msg: "the kernel may use $most bytes of stack, but it only has $BOOT_STACK" } }
+    let seen: Map<str, u64> = Map.new()
+    let most = deepest("kernel_main", frames, p.calls, mut seen)?
+    let stack = stack_for(most)
+    if stack > 16777216 { fail Bad { pos: 0, msg: "the kernel may use $most bytes of stack, and that is more than 16 MB" } }
+    std.sys.write_text("$dir/link.ld", LINK_SCRIPT.replace("STACK", "$stack"))?
     let _ = tool(["ld.lld", "-T", "$dir/link.ld", "$dir/boot.o", "$dir/kernel.o", "-o", out.clone()])?
+    std.sys.Fs.remove_tree(dir)?
     most
 }
 
-priv const USAGE: str = "coal build FILE [-o OUT]    make a bootable kernel or a Linux program\ncoal run FILE [SECONDS]     build it and run it, kernels in QEMU\ncoal open FILE              boot a kernel in a window you can type in\ncoal check FILE             only look for mistakes\ncoal ir FILE                show the LLVM code\n"
+/// Puts the kernel at `elf` behind a boot sector.
+fn build_image(elf: str, out: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
+    let dir = "$out.parts"
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = tool(["llvm-objcopy", "-O", "binary", elf.clone(), "$dir/kernel.bin"])?
+    let kernel = std.sys.Fs.read("$dir/kernel.bin")?
+    let sectors = (kernel.len() + 511) / 512
+    // The BIOS loads to 0x10000 and up, and its own things start at 0x9FC00.
+    if sectors > 1024 { fail Bad { pos: 0, msg: "the kernel has ${kernel.len()} bytes, but a boot sector can only load 524288" } }
+    let head = tool(["llvm-readobj", "--file-headers", elf.clone()])?
+    let entry = ""
+    for line in head.lines() { if line.trim().starts_with("Entry: ") { entry = line.trim()[7..line.trim().len()].clone() } }
+    std.sys.write_text("$dir/disk.S", DISK_ASM.replace("SECTORS", "$sectors").replace("ENTRY", entry))?
+    let _ = tool(["clang", "--target=x86_64-unknown-none-elf", "-c", "$dir/disk.S", "-o", "$dir/disk.o"])?
+    let _ = tool(["ld.lld", "-Ttext", "0x7C00", "--oformat", "binary", "$dir/disk.o", "-o", "$dir/disk.bin"])?
+    let image = std.sys.Fs.read("$dir/disk.bin")?
+    if image.len() != 512 { fail ToolFailed { tool: "ld.lld", text: "the boot sector has ${image.len()} bytes instead of 512\n" } }
+    for b in kernel { image.push(b) }
+    // Some computers ignore very small disks.
+    while image.len() < 1048576 { image.push(0) }
+    std.sys.Fs.write(out, image)?
+    std.sys.Fs.remove_tree(dir)?
+}
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    std.sys.Fs.read_text(path) catch {
+        Malformed { .. } => fail Bad { pos: 0, msg: "$path is not a text file" },
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind },
+    }
+}
 
 /// Reads the program at `path` and every module it imports: next to the file first, then in `lib`.
-priv fn read_all(path: str, lib: str, mut sources: Vec<Source>)
+fn read_all(path: str, lib: str, mut sources: Vec<Source>)
     needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
     sources.push(Source { module: "", path: path.clone(), text: read_file(path)?, base: 0 })
     let i: u64 = 0
@@ -85,20 +176,59 @@ priv fn read_all(path: str, lib: str, mut sources: Vec<Source>)
     }
 }
 
-priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
-    std.sys.Fs.read_text(path) catch {
-        Malformed { .. } => fail Bad { pos: 0, msg: "$path is not a text file" },
-        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind },
+/// Runs a program on this terminal and answers its status.
+fn run_here(argv: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let raw: Vec<std.bytes.Bytes> = []
+    for a in argv { raw.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
+    let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let r = std.sys.run_raw_inherit(std.sys.RawCommand.new(move raw), how)?
+    match r {
+        .Code(c) => c,
+        .Signal(n) => 128 + n,
+        .Unknown => 1,
     }
 }
 
-priv fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
+fn tidy(files: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Bad } {
+    for path in files {
+        let src = read_file(path)?
+        // Something that is not Coal is better left alone.
+        let _ = lex(src)?
+        let clean = format(src)
+        if clean != src {
+            std.sys.write_text(path, clean)?
+            std.sys.Stdio.eprintln("tidied $path")
+        }
+    }
+    0
+}
+
+fn start_project(name: str, kernel: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(name)? {
+        std.sys.Stdio.eprintln("$name already exists")
+        return 1
+    }
+    std.sys.Fs.make_dir_all(name)?
+    let short = std.path.file_name(name) ?? name
+    std.sys.write_text("$name/main.coal", (if kernel { NEW_KERNEL } else { NEW_PROGRAM }).replace("NAME", short))?
+    std.sys.Stdio.eprintln("created $name/main.coal, try: coal ${if kernel { "open" } else { "run" }} $name/main.coal")
+    0
+}
+
+fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ToolFailed, Bad } {
     let verb = args[0].clone()
     let file = args[1].clone()
-    let home = std.path.parent(std.path.parent(std.sys.Process.self_path()?) ?? ".") ?? "."
+    if verb == "new" { return start_project(file, args.len() > 2 && args[2] == "kernel")? }
+    if verb == "fmt" {
+        let files: Vec<str> = []
+        for i in 1..args.len() { files.push(args[i].clone()) }
+        return tidy(files)?
+    }
+    let me = std.sys.Process.self_path()?
+    let home = std.path.parent(std.path.parent(me) ?? ".") ?? "."
     read_all(file, std.path.join(home, "lib"), mut sources)?
-    let p = compile_all(sources)?
+    let p = compile_all(sources, verb == "test")?
     if verb == "ir" {
         std.sys.Stdio.write_out(p.ir)?
         return 0
@@ -107,30 +237,39 @@ priv fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
         std.sys.Stdio.write_out("$file: ok\n")?
         return 0
     }
-    let out = if file.ends_with(".coal") { "${file[0..file.len() - 5]}${if p.linux { "" } else { ".elf" }}" } else { "$file.elf" }
-    if verb == "build" && args.len() == 4 && args[2] == "-o" { out = args[3].clone() }
+    let base = if file.ends_with(".coal") { file[0..file.len() - 5].clone() } else { file.clone() }
+    let out = if p.linux { base.clone() } else { "$base.elf" }
+    if verb == "test" { out = "$file.test" }
+    if verb == "image" { out = "$base.img" }
+    if (verb == "build" || verb == "image") && args.len() == 4 && args[2] == "-o" { out = args[3].clone() }
+    if verb == "image" || verb == "open" {
+        if p.linux { fail Bad { pos: 0, msg: "this is a Linux program, only a #Kernel can start on its own" } }
+    }
     if p.linux {
         build_linux(p, out)?
-        std.sys.Stdio.eprintln("built $out")
-        if verb == "run" {
-            let cmd = std.sys.command(if out.contains("/") { out.clone() } else { "./$out" })
-            cmd.stdout = .Inherit
-            cmd.stderr = .Inherit
-            let r = std.sys.Process.run_status(cmd)?
-            return if r.status is .Code(0) { 0 } else { 1 }
+        if verb == "build" {
+            std.sys.Stdio.eprintln("built $out")
+            return 0
         }
-        return 0
+        // Everything behind the file belongs to the program.
+        let argv: Vec<str> = [if out.contains("/") { out.clone() } else { "./$out" }]
+        for i in 2..args.len() { argv.push(args[i].clone()) }
+        let status = run_here(argv)?
+        // The program that ran the tests is of no use to anyone afterwards.
+        if verb == "test" { std.sys.Fs.remove(out)? }
+        return status
     }
-    let most = build(p, out)?
-    std.sys.Stdio.eprintln("built $out, stack proven: at most $most of $BOOT_STACK bytes")
+    let elf = if verb == "image" { "$out.elf" } else { out.clone() }
+    let most = build_kernel(p, elf)?
+    if verb == "image" {
+        build_image(elf, out)?
+        std.sys.Fs.remove(elf)?
+    }
+    std.sys.Stdio.eprintln("built $out, stack proven: at most $most of ${stack_for(most)} bytes")
     if verb == "open" {
         // A window to type in, until it is closed. The clock shows local time.
-        let cmd = std.sys.argv_command(["qemu-system-x86_64", "-kernel", out.clone(), "-m", "16", "-rtc", "base=localtime",
-            "-machine", "accel=kvm:tcg", "-name", "Coal", "-no-reboot"])
-        cmd.stdout = .Inherit
-        cmd.stderr = .Inherit
-        let r = std.sys.Process.run_status(cmd)?
-        return if r.status is .Code(0) { 0 } else { 1 }
+        return run_here(["qemu-system-x86_64", "-kernel", out.clone(), "-m", "16", "-rtc", "base=localtime",
+            "-machine", "accel=kvm:tcg", "-name", "Coal", "-no-reboot"])?
     }
     if verb == "run" {
         let seconds = if args.len() > 2 { args[2].clone() } else { "3" }
@@ -148,17 +287,27 @@ priv fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
     0
 }
 
+const VERBS: [str; 9] = ["run", "open", "test", "build", "image", "check", "fmt", "new", "ir"]
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
-    let known = args.len() >= 2 && (args[0] == "build" || args[0] == "run" || args[0] == "open" || args[0] == "check" || args[0] == "ir")
+    if args.len() == 1 && (args[0] == "version" || args[0] == "--version") {
+        std.sys.Stdio.eprintln("Coal $VERSION")
+        return 0
+    }
+    let known = false
+    if args.len() >= 2 { for v in VERBS { if args[0] == v { known = true } } }
     if !known {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
     let sources: Vec<Source> = []
     work(args, mut sources) catch {
-        Bad { pos, msg } => { std.sys.Stdio.eprintln(explain(sources, Bad { pos, msg })); 1 },
+        Bad { pos, msg } => {
+            std.sys.Stdio.eprintln(if sources.len() == 0 { msg } else { explain(sources, Bad { pos, msg }) })
+            1
+        },
         ToolFailed { tool, text } => { std.sys.Stdio.eprintln("$tool failed:\n$text"); 3 },
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 3 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("cannot use $path: ${kind.message()}"); 3 },
     }
 }

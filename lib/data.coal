@@ -1,0 +1,271 @@
+// Things that hold things. All of them have a fixed room, so memory never runs out by surprise:
+// what does not fit fails, and you decide what happens then.
+
+// A list of numbers: 5 -> list, 0 -> list.at, list.count
+#List[size] {
+    +items:u64[size] = 0
+    +used:u64 = 0
+    <- x:u64 {
+        ? used == size { fail "the list is full" }
+        x -> items[used]
+        used + 1 -> used
+    }
+    at <- i:u64 -> x:u64 {
+        ? i >= used { fail "the list is not that long" }
+        items[i] -> x
+    }
+    set <- (i:u64, x:u64) {
+        ? i >= used { fail "the list is not that long" }
+        x -> items[i]
+    }
+    // Takes the last one off
+    pop -> x:u64 {
+        ? used == 0 { fail "the list is empty" }
+        used - 1 -> used
+        items[used] -> x
+    }
+    // Takes out the one at i, everything behind it moves up
+    drop <- i:u64 {
+        ? i >= used { fail "the list is not that long" }
+        used - 1 -> used
+        *k : i..used { items[k + 1] -> items[k] }
+    }
+    find <- x:u64 -> i:u64 {
+        *k : used {
+            ? items[k] == x {
+                k -> i
+                done
+            }
+        }
+        fail "it is not in the list"
+    }
+    count -> n:u64 { used -> n }
+    room -> n:u64 { size - used -> n }
+    clear <- { 0 -> used }
+    // Smallest first. Shell sort: no extra memory, no recursion.
+    sort <- {
+        +gap = 1
+        * gap < used / 3 { gap * 3 + 1 -> gap }
+        * gap > 0 {
+            *i : gap..used {
+                +x = items[i]
+                +k = i
+                * k >= gap and items[k - gap] > x {
+                    items[k - gap] -> items[k]
+                    k - gap -> k
+                }
+                x -> items[k]
+            }
+            gap / 3 -> gap
+        }
+    }
+    // Where x is in a sorted list
+    search <- x:u64 -> i:u64 {
+        +low = 0
+        +high = used
+        * low < high {
+            +mid = (low + high) / 2
+            ? items[mid] < x { mid + 1 -> low } ! { mid -> high }
+        }
+        ? low == used or items[low] != x { fail "it is not in the list" }
+        low -> i
+    }
+}
+
+// First in, first out: 5 -> queue, then queue.next
+#Queue[size] {
+    +items:u64[size] = 0
+    +first:u64 = 0
+    +used:u64 = 0
+    <- x:u64 {
+        ? used == size { fail "the queue is full" }
+        x -> items[(first + used) % size]
+        used + 1 -> used
+    }
+    next -> x:u64 {
+        ? used == 0 { fail "the queue is empty" }
+        items[first] -> x
+        (first + 1) % size -> first
+        used - 1 -> used
+    }
+    count -> n:u64 { used -> n }
+}
+
+// Numbers under numbers: (key, value) -> map, key -> map.at
+#Map[size] {
+    +keys:u64[size] = 0
+    +values:u64[size] = 0
+    // 0 never used, 1 used, 2 taken out
+    +state:u8[size] = 0
+    +used:u64 = 0
+
+    // Where the key is, or where it could go
+    spot <- key:u64 -> i:u64 {
+        +look = (key * 11400714819323198485 >> 7) % size
+        +free = size
+        *n : size {
+            ? state[look] == 0 {
+                free < size ? free ! look -> i
+                done
+            }
+            ? state[look] == 1 and keys[look] == key {
+                look -> i
+                done
+            }
+            ? state[look] == 2 and free == size { look -> free }
+            (look + 1) % size -> look
+        }
+        ? free == size { fail "the map is full" }
+        free -> i
+    }
+    <- (key:u64, value:u64) {
+        +i = key -> spot
+        ? state[i] != 1 { used + 1 -> used }
+        1 -> state[i]
+        key -> keys[i]
+        value -> values[i]
+    }
+    at <- key:u64 -> value:u64 {
+        +i = key -> spot ! size
+        ? i == size or state[i] != 1 { fail "there is nothing under this key" }
+        values[i] -> value
+    }
+    has <- key:u64 -> yes:bool {
+        +i = key -> spot ! size
+        i < size and state[i] == 1 -> yes
+    }
+    drop <- key:u64 {
+        +i = key -> spot ! size
+        ? i == size or state[i] != 1 { fail "there is nothing under this key" }
+        2 -> state[i]
+        used - 1 -> used
+    }
+    count -> n:u64 { used -> n }
+}
+
+// Many texts in one block of memory: "a" -> texts, 0 -> texts.at
+#Texts[size] {
+    +bytes:u8[size] = 0
+    +filled:u64 = 0
+    +count_is:u64 = 0
+    // Every text is kept behind its length, two bytes of it.
+    <- text {
+        ? text.length > 65535 or text.length + 2 > size - filled { fail "there is no room for this text" }
+        text.length & 255 -> u8 -> bytes[filled]
+        text.length >> 8 -> u8 -> bytes[filled + 1]
+        text -> bytes[filled + 2..]
+        filled + 2 + text.length -> filled
+        count_is + 1 -> count_is
+    }
+    at <- i:u64 -> t:text {
+        ? i >= count_is { fail "there are not that many texts" }
+        +p = 0
+        *k : i { p + 2 + bytes[p] + ((bytes[p + 1] -> u64) << 8) -> p }
+        +n = bytes[p] + ((bytes[p + 1] -> u64) << 8)
+        bytes[p + 2..p + 2 + n] -> t
+    }
+    find <- text -> i:u64 {
+        *k : count_is {
+            ? (k -> at) == text {
+                k -> i
+                done
+            }
+        }
+        fail "this text is not in there"
+    }
+    count -> n:u64 { count_is -> n }
+    clear <- {
+        0 -> filled
+        0 -> count_is
+    }
+}
+
+// One bit each: 5 -> bits.on, 5 -> bits.is
+#Bits[size] {
+    +words:u64[size] = 0
+    on <- i:u64 { words[i / 64] | (1 -> u64) << i % 64 -> words[i / 64] }
+    off <- i:u64 {
+        +mask = (1 -> u64) << i % 64
+        words[i / 64] & (words[i / 64] ^ mask) -> words[i / 64]
+    }
+    is <- i:u64 -> yes:bool { words[i / 64] >> i % 64 & 1 == 1 -> yes }
+}
+
+test "list" {
+    +l = List[4]()
+    7 -> l
+    8 -> l
+    9 -> l
+    must (1 -> l.at) == 8 and (3 -> l.at ! 0) == 0 and (9 -> l.find) == 2
+    0 -> l.drop
+    must (0 -> l.at) == 8 and l.count == 2 and l.pop == 9
+    (0, 5) -> l.set
+    must l.pop == 5
+    +empty = l.pop ! 77
+    must empty == 77
+    *i : 4 { i -> l }
+    +full = false
+    1 -> l ! { true -> full }
+    must full
+}
+
+test "sorting and searching" {
+    +l = List[1000]()
+    +x:u32 = 12345
+    *i : 1000 {
+        x * 1664525 + 1013904223 -> x
+        x >> 8 -> l
+    }
+    -> l.sort
+    *i : 1..1000 { must (i - 1 -> l.at) <= (i -> l.at) }
+    must ((500 -> l.at) -> l.search) <= 500
+    must (1 -> l.search ! 5000) == 5000
+}
+
+test "queue" {
+    +q = Queue[3]()
+    *round : 10 {
+        round -> q
+        round + 100 -> q
+        must q.next == round and q.next == round + 100
+    }
+    must q.count == 0
+}
+
+test "map" {
+    +m = Map[64]()
+    *i : 60 { (i * 1000, i) -> m }
+    must m.count == 60
+    *i : 60 { must (i * 1000 -> m.at) == i }
+    (5000, 99) -> m
+    must (5000 -> m.at) == 99 and m.count == 60
+    5000 -> m.drop
+    must not (5000 -> m.has) and (6000 -> m.has) and (5000 -> m.at ! 1) == 1
+    // Taken out places are used again.
+    *i : 500 {
+        (70000 + i, i) -> m
+        70000 + i -> m.drop
+    }
+    must m.count == 59 and (59000 -> m.at) == 59
+}
+
+test "texts" {
+    +t = Texts[32]()
+    "one" -> t
+    "" -> t
+    "three" -> t
+    must t.count == 3 and (0 -> t.at) == "one" and (1 -> t.at) == "" and (2 -> t.at) == "three"
+    must ("three" -> t.find) == 2 and ("four" -> t.find ! 9) == 9
+    +full = false
+    "this is far too long for it" -> t ! { true -> full }
+    must full and t.count == 3
+}
+
+test "bits" {
+    +b = Bits[2]()
+    70 -> b.on
+    3 -> b.on
+    must (70 -> b.is) and (3 -> b.is) and not (4 -> b.is)
+    70 -> b.off
+    must not (70 -> b.is) and (3 -> b.is)
+}

@@ -1,21 +1,159 @@
-// Writing whole texts and numbers on a screen.
-<- dev { Screen }
+// Working with text. Nothing here copies: what comes back points into what you sent.
 
-#Print(screen) <- text {
-    *b : text { b -> screen }
+upper <- c:u8 = c >= 'a' and c <= 'z' ? c - 32 ! c
+lower <- c:u8 = c >= 'A' and c <= 'Z' ? c + 32 ! c
+is_space <- c:u8 = c == ' ' or c == '\t' or c == '\n' or c == 13
+is_digit <- c:u8 = c >= '0' and c <= '9'
+is_letter <- c:u8 = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+
+starts <- (text, with:text) = text.length >= with.length and text[0..with.length] == with
+ends <- (text, with:text) = text.length >= with.length and text[text.length - with.length..] == with
+
+// Where `part` starts for the first time
+find <- (text, part:text) -> at:u64 {
+    ? part.length <= text.length {
+        *i : text.length - part.length + 1 {
+            ? text[i..i + part.length] == part {
+                i -> at
+                done
+            }
+        }
+    }
+    fail "it is not in there"
 }
 
-// A number as people write it.
-#Number(screen) <- n:u64 {
-    +digits:u8[20] = '0'
-    +rest = n
-    *i : 20 {
-        (rest % 10 + '0') -> u8 -> digits[19 - i]
-        rest / 10 -> rest
+contains <- (text, part:text) -> yes:bool {
+    true -> yes
+    +at = (text, part) -> find ! 18446744073709551615
+    ? at == 18446744073709551615 { false -> yes }
+}
+
+// Without spaces around it
+trim <- text -> t:text {
+    +from = 0
+    +to = text.length
+    * from < to and (text[from] -> is_space) { from + 1 -> from }
+    * to > from and (text[to - 1] -> is_space) { to - 1 -> to }
+    text[from..to] -> t
+}
+
+// The first word, and everything behind it
+word <- text -> t:text {
+    +clean = text -> trim
+    +n = 0
+    * n < clean.length and not (clean[n] -> is_space) { n + 1 -> n }
+    clean[0..n] -> t
+}
+
+after_word <- text -> t:text {
+    +clean = text -> trim
+    +first = clean -> word
+    clean[first.length..] -> trim -> t
+}
+
+// The n-th piece between `by`: ("a,b,c", ',', 1) is "b"
+part <- (text, by:u8, n:u64) -> t:text {
+    +from = 0
+    +seen = 0
+    *i : text.length + 1 {
+        ? i == text.length or text[i] == by {
+            ? seen == n {
+                text[from..i] -> t
+                done
+            }
+            seen + 1 -> seen
+            i + 1 -> from
+        }
     }
-    +started = false
-    *i : 20 {
-        ? digits[i] != '0' or i == 19 { true -> started }
-        ? started { digits[i] -> screen }
+    fail "there are not that many parts"
+}
+
+// -1, 0 or 1, like in a phone book
+compare <- (a:text, b:text) -> r:i8 {
+    0 -> r
+    +n = a.length < b.length ? a.length ! b.length
+    *i : n {
+        ? a[i] != b[i] {
+            a[i] < b[i] ? -1 ! 1 -> i8 -> r
+            done
+        }
     }
+    ? a.length < b.length { -1 -> r }
+    ! ? a.length > b.length { 1 -> r }
+}
+
+// A text you can build: "a" -> line, 'b' -> line.byte, then line.all
+#Line[size] {
+    +bytes:u8[size] = 0
+    +used:u64 = 0
+    <- text {
+        ? text.length > size - used { fail "the line is full" }
+        text -> bytes[used..]
+        used + text.length -> used
+    }
+    byte <- c:u8 {
+        ? used == size { fail "the line is full" }
+        c -> bytes[used]
+        used + 1 -> used
+    }
+    number <- n:u64 {
+        +digits:u8[20] = '0'
+        +rest = n
+        +first = 20
+        * {
+            first - 1 -> first
+            (rest % 10 + '0') -> u8 -> digits[first]
+            rest / 10 -> rest
+            ? rest == 0 { leave }
+        }
+        ? 20 - first > size - used { fail "the line is full" }
+        digits[first..] -> bytes[used..]
+        used + 20 - first -> used
+    }
+    // Takes the last byte back
+    back <- { ? used > 0 { used - 1 -> used } }
+    clear <- { 0 -> used }
+    all -> t:text { bytes[0..used] -> t }
+    count -> n:u64 { used -> n }
+}
+
+test "letters" {
+    must ('a' -> upper) == 'A' and ('Z' -> lower) == 'z' and ('1' -> upper) == '1'
+    must ('7' -> is_digit) and ('x' -> is_letter) and not (' ' -> is_letter)
+}
+
+test "looking into text" {
+    must ("hello", "he") -> starts
+    must ("hello", "lo") -> ends
+    must not (("he", "hello") -> starts)
+    must (("hello", "l") -> find) == 2 and (("hello", "x") -> find ! 99) == 99
+    must (("hello", "") -> find) == 0
+    must ("hello", "ell") -> contains
+    must not (("hello", "elo") -> contains)
+}
+
+test "cutting" {
+    must ("  hi there \n" -> trim) == "hi there" and ("   " -> trim) == ""
+    must (" echo a b " -> word) == "echo" and (" echo a b " -> after_word) == "a b"
+    must ("" -> word) == "" and ("one" -> after_word) == ""
+    must (("a,b,,c", ',', 0) -> part) == "a" and (("a,b,,c", ',', 2) -> part) == "" and (("a,b,,c", ',', 3) -> part) == "c"
+    must (("a", ',', 1) -> part ! "none") == "none"
+}
+
+test "order" {
+    must (("abc", "abd") -> compare) == -1 and (("b", "abc") -> compare) == 1
+    must (("ab", "abc") -> compare) == -1 and (("ab", "ab") -> compare) == 0
+}
+
+test "building a line" {
+    +l = Line[12]()
+    "x=" -> l
+    42 -> l.number
+    ';' -> l.byte
+    must l.all == "x=42;" and l.count == 5
+    -> l.back
+    must l.all == "x=42"
+    "12345678" -> l
+    "9" -> l ! { -> l.clear }
+    must l.count == 0
 }

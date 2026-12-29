@@ -29,20 +29,21 @@ pub fn read_frames(text: str) -> Map<str, u64> {
 }
 
 /// Most stack `func` can use, with its return address and everything it calls.
-pub fn deepest(func: str, frames: Map<str, u64>, calls: Vec<(str, str)>, trail: Vec<str>) -> u64 fails { Bad } {
-    if trail.contains(func) { fail Bad { pos: 0, msg: "$func ends up sending to itself, and that has no stack limit" } }
+pub fn deepest(func: str, frames: Map<str, u64>, calls: Vec<(str, str)>, mut seen: Map<str, u64>) -> u64 fails { Bad } {
+    if seen.lookup(func) is .Some(n) {
+        if n == std.u64.MAX { fail Bad { pos: 0, msg: "$func ends up sending to itself, and that has no stack limit" } }
+        return n
+    }
+    seen.insert(func.clone(), std.u64.MAX)
     let below: u64 = 0
-    let here = trail.clone()
-    here.push(func.clone())
-    let seen: Vec<str> = []
     for c in calls {
-        if c.0 != func || seen.contains(c.1) { continue }
-        seen.push(c.1.clone())
-        let d = deepest(c.1, frames, calls, here)?
+        if c.0 != func { continue }
+        let d = deepest(c.1, frames, calls, mut seen)?
         if d > below { below = d }
     }
     // A function without a frame of its own was folded into its caller, whose frame covers it.
     let own: u64 = if frames.get_view(func) is .Some(n) { n + 8 } else { 0 }
+    seen.insert(func.clone(), own + below)
     own + below
 }
 

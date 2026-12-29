@@ -1,8 +1,10 @@
 /// What runs before the kernel: 32-bit entry (PVH), identity map of the first 1 GiB, 64-bit mode.
 namespace coal
 
-/// Bytes the linker script reserves for the boot stack.
+/// Least stack a kernel gets. It grows with what is proven.
 pub const BOOT_STACK: u64 = 16384
+/// What an interrupt or a refused instruction may need on top.
+pub const INTERRUPT_STACK: u64 = 512
 
 pub const BOOT_ASM: str = r#".section .note.pvh,"a",@note
 .balign 4
@@ -18,9 +20,12 @@ _start32:
     cli
     cld
     movl $__stack_top, %esp
-    movl $__pt_start, %edi
+    /* Whoever loaded us may not have cleared our memory. */
+    movl $__bss_start, %edi
+    movl $__image_end, %ecx
+    subl %edi, %ecx
+    shrl $2, %ecx
     xorl %eax, %eax
-    movl $3072, %ecx
     rep stosl
     movl $__pt_start, %edi
     leal 0x1003(%edi), %eax
@@ -58,15 +63,105 @@ start64:
     movw %ax, %gs
     movl $__stack_top, %esp
     xorl %ebp, %ebp
+
+    /* 48 gates: 32 for what the processor refuses, 16 for the hardware. */
+    leaq coal.idt(%rip), %rdi
+    leaq stubs(%rip), %rax
+    movl $48, %ecx
+3:  movw %ax, (%rdi)
+    movw $8, 2(%rdi)
+    movw $0x8E00, 4(%rdi)
+    movq %rax, %rdx
+    shrq $16, %rdx
+    movw %dx, 6(%rdi)
+    shrq $16, %rdx
+    movl %edx, 8(%rdi)
+    movl $0, 12(%rdi)
+    addq $16, %rdi
+    addq $16, %rax
+    decl %ecx
+    jnz 3b
+    lidt idt_ptr(%rip)
+
+    /* Hardware interrupts go to 32 and up; only the clock and the keyboard may knock. */
+    movb $0x11, %al
+    outb %al, $0x20
+    outb %al, $0xA0
+    movb $32, %al
+    outb %al, $0x21
+    movb $40, %al
+    outb %al, $0xA1
+    movb $4, %al
+    outb %al, $0x21
+    movb $2, %al
+    outb %al, $0xA1
+    movb $1, %al
+    outb %al, $0x21
+    outb %al, $0xA1
+    movb $0xFC, %al
+    outb %al, $0x21
+    movb $0xFF, %al
+    outb %al, $0xA1
+    /* 1193182 / 4773 = 250 ticks per second */
+    movb $0x34, %al
+    outb %al, $0x43
+    movw $4773, %ax
+    outb %al, $0x40
+    movb %ah, %al
+    outb %al, $0x40
+    sti
     call kernel_main
 2:  cli
     hlt
     jmp 2b
+.balign 16
+stubs:
+.set n, 0
+.rept 32
+.balign 16
+    pushq $n
+    jmp refused
+.set n, n + 1
+.endr
+.balign 16
+    pushq %rax
+    incq coal.ticks(%rip)
+    jmp seen
+.rept 7
+.balign 16
+    pushq %rax
+    jmp seen
+.endr
+.rept 8
+.balign 16
+    pushq %rax
+    jmp seen_far
+.endr
+seen_far:
+    movb $0x20, %al
+    outb %al, $0xA0
+seen:
+    movb $0x20, %al
+    outb %al, $0x20
+    popq %rax
+    iretq
+refused:
+    popq %rdi
+    andq $-16, %rsp
+    cld
+    call coal.trap
+.section .bss.boot,"aw",@nobits
+.balign 16
+coal.idt: .skip 768
+.globl coal.ticks
+coal.ticks: .skip 8
 .section .rodata.boot,"a"
 .balign 8
 gdt: .quad 0, 0x00AF9A000000FFFF, 0x00CF92000000FFFF
 gdt_ptr: .word gdt_ptr - gdt - 1
     .long gdt
+idt_ptr: .word 767
+    .quad coal.idt
 "#
 
 pub const LINK_SCRIPT: str = r#"ENTRY(_start32)
@@ -79,7 +174,102 @@ SECTIONS {
   .rodata : { *(.rodata .rodata.*) } :ro
   . = ALIGN(4096);
   .data : { *(.data .data.*) } :data
-  .bss : { *(.bss .bss.*) *(COMMON) . = ALIGN(4096); __pt_start = .; . += 0x3000; . += 0x4000; __stack_top = .; __image_end = .; } :data
+  .bss : { . = ALIGN(4); __bss_start = .; *(.bss .bss.*) *(COMMON) . = ALIGN(4096); __pt_start = .; . += 0x3000; . += STACK; __stack_top = .; __image_end = .; } :data
   /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note.GNU-stack) *(.stack_sizes) *(.llvm_addrsig) }
 }
+"#
+
+/// First sector of a bootable disk or USB stick: reads the kernel behind it into low memory with the
+/// BIOS, moves it to 1 MB and starts it. SECTORS and ENTRY are filled in.
+pub const DISK_ASM: str = r#".code16
+.globl _start
+_start:
+    cli
+    xorw %ax, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw $0x7C00, %sp
+    sti
+    cld
+    movb %dl, drive
+    movw $3, %ax
+    int $0x10
+    movw $0x2401, %ax
+    int $0x15
+    inb $0x92, %al
+    orb $2, %al
+    andb $0xFE, %al
+    outb %al, $0x92
+read:
+    movw left, %ax
+    testw %ax, %ax
+    jz loaded
+    cmpw $64, %ax
+    jbe 1f
+    movw $64, %ax
+1:  movw %ax, packet + 2
+    movb $3, tries
+again:
+    movb $0x42, %ah
+    movb drive, %dl
+    movw $packet, %si
+    int $0x13
+    jnc good
+    xorb %ah, %ah
+    int $0x13
+    decb tries
+    jnz again
+    movw $broken, %si
+2:  lodsb
+    testb %al, %al
+    jz 3f
+    movb $0x0E, %ah
+    movw $7, %bx
+    int $0x10
+    jmp 2b
+3:  hlt
+    jmp 3b
+good:
+    movw packet + 2, %ax
+    subw %ax, left
+    addw %ax, packet + 8
+    shlw $5, %ax
+    addw %ax, packet + 6
+    jmp read
+loaded:
+    cli
+    lgdt gdt_ptr
+    movl %cr0, %eax
+    orb $1, %al
+    movl %eax, %cr0
+    ljmp $8, $wide
+.code32
+wide:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl $0x10000, %esi
+    movl $0x100000, %edi
+    movl $(SECTORS * 128), %ecx
+    rep movsl
+    movl $ENTRY, %eax
+    jmp *%eax
+.balign 4
+gdt: .quad 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdt_ptr: .word 23
+    .long gdt
+packet: .byte 16, 0
+    .word 0, 0, 0x1000
+    .long 1, 0
+left: .word SECTORS
+drive: .byte 0
+tries: .byte 0
+broken: .asciz "Coal cannot read this disk"
+.org 446
+    .byte 0x80, 0, 2, 0, 0x7F, 0xFE, 0xFF, 0xFF
+    .long 1, 2047
+.org 510
+    .word 0xAA55
 "#

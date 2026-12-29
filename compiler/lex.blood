@@ -72,17 +72,25 @@ pub fn lex(src: str) -> Vec<Token> fails { Bad } {
             if c == '0' && i + 1 < n && src.byte(i + 1) == 'x' {
                 base = 16
                 i += 2
+            } else if c == '0' && i + 1 < n && src.byte(i + 1) == 'b' {
+                base = 2
+                i += 2
             }
             let digits = i
             let num: u64 = 0
             while i < n && is_name(src.byte(i)) {
+                if src.byte(i) == '_' && i > digits {
+                    // 1_000_000 reads easier than 1000000.
+                    i += 1
+                    continue
+                }
                 let d = digit_value(src.byte(i))
                 if d >= base { fail Bad { pos: i, msg: "this is not a digit" } }
                 if num > (std.u64.MAX - d) / base { fail Bad { pos: start, msg: "this number does not fit in 64 bits" } }
                 num = num * base + d
                 i += 1
             }
-            if i == digits { fail Bad { pos: start, msg: "digits are missing after 0x" } }
+            if i == digits { fail Bad { pos: start, msg: "digits are missing here" } }
             out.push(Token { kind: .Num, text: src[start..i].clone(), num, pos: start, first })
         } else if is_name(c) {
             while i < n && is_name(src.byte(i)) { i += 1 }

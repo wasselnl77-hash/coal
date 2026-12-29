@@ -44,11 +44,11 @@ pub fn explain(sources: Vec<Source>, b: Bad) -> str {
     "${s.path}:${s.line}:${s.column}: ${b.msg}\n    ${s.text}\n    $mark^\n"
 }
 
-priv const OWN_WORDS: [str; 7] = ["text", "bool", "port", "memory", "file", "machine", "linux"]
+pub const OWN_WORDS: [str; 9] = ["text", "bool", "port", "memory", "file", "clock", "machine", "linux", "random"]
 
-priv fn own_word(name: str) -> bool {
+pub fn own_word(name: str) -> bool {
     for w in OWN_WORDS { if w == name { return true } }
-    type_bits(name) != 0
+    type_bits(name) != 0 || signed_bits(name) != 0
 }
 
 priv fn full_name(module: str, name: str) -> str { if module == "" { name.clone() } else { "$module.$name" } }
@@ -69,64 +69,90 @@ priv fn Known.fix(k: Known, mut p: Param) {
     }
 }
 
-priv fn has_name(a: Ast, name: str) -> bool {
-    for b in a.blueprints { if b.name == name { return true } }
-    for c in a.calcs { if c.name == name { return true } }
-    false
+priv fn Known.params(k: Known, params: Vec<Param>, shift: u64) -> Vec<Param> {
+    let out: Vec<Param> = []
+    for p in params {
+        let q = p.clone()
+        k.fix(mut q)
+        if q.size is .Some(s) { q.size = .Some(s + shift) }
+        out.push(move q)
+    }
+    out
 }
 
-/// Joins the parsed files. An imported blueprint is called `module.Name` from here on.
+priv fn Known.answer(k: Known, output: Option<Param>) -> Option<Param> {
+    if output is .Some(p) {
+        let q = p.clone()
+        k.fix(mut q)
+        return .Some(q)
+    }
+    .None
+}
+
+/// Joins the parsed files. Something called `Name` in a module is `module.Name` from here on.
 pub fn join(sources: Vec<Source>, move asts: Vec<Ast>) -> Ast fails { Bad } {
     let known: Vec<Known> = []
     for i in 0..asts.len() {
         let names: Map<str, str> = Map.new()
         for b in asts[i].blueprints { names.insert(b.name.clone(), full_name(sources[i].module, b.name)) }
         for c in asts[i].calcs { names.insert(c.name.clone(), full_name(sources[i].module, c.name)) }
+        for c in asts[i].consts { names.insert(c.name.clone(), full_name(sources[i].module, c.name)) }
         for imp in asts[i].imports {
             let from: Option<u64> = .None
             for j in 1..asts.len() { if sources[j].module == imp.module { from = .Some(j) } }
             let .Some(j) = from else { fail Bad { pos: imp.pos, msg: "there is no module called ${imp.module}" } }
             for n in imp.names {
-                if !has_name(asts[j], n.0) { fail Bad { pos: n.1, msg: "${imp.module} has no ${n.0}" } }
+                if !asts[j].known(n.0) { fail Bad { pos: n.1, msg: "${imp.module} has no ${n.0}" } }
                 if names.contains(n.0) { fail Bad { pos: n.1, msg: "${n.0} already means something in this file" } }
                 names.insert(n.0.clone(), full_name(imp.module, n.0))
             }
         }
         known.push(Known { names })
     }
-    let out = Ast { nodes: [], blueprints: [], calcs: [], imports: [] }
+    let out = Ast { nodes: [] }
     let i: u64 = 0
     for a in move asts {
         let shift = out.nodes.len()
         for n in move a.nodes {
             let m = n
             for k in 0..m.kids.len() { m.kids[k] += shift }
-            if m.kind is .Make | .Apply | .Send && m.extra == "" {
-                if known[i].names.lookup(m.text) is .Some(full) { m.text = full }
-            }
-            if m.kind is .Create && m.extra != "" {
-                if known[i].names.lookup(m.extra) is .Some(full) { m.extra = full }
-            }
+            let word = if m.kind is .Create { m.extra.clone() } else { m.text.clone() }
+            if m.kind is .Make | .To | .Name | .Create { m.full = known[i].names.lookup(word) ?? "" }
             out.nodes.push(move m)
         }
         for b in move a.blueprints {
             let c = b
             c.name = full_name(sources[i].module, c.name)
-            for k in 0..c.needs.len() { known[i].fix(mut c.needs[k]) }
-            if c.input is .Some(p) {
-                let q = p.clone()
-                known[i].fix(mut q)
-                c.input = .Some(q)
-            }
+            c.needs = known[i].params(c.needs, shift)
             for k in 0..c.init.len() { c.init[k] += shift }
-            c.body += shift
+            for d in 0..c.doors.len() {
+                c.doors[d].inputs = known[i].params(c.doors[d].inputs, shift)
+                c.doors[d].output = known[i].answer(c.doors[d].output)
+                c.doors[d].body += shift
+            }
             out.blueprints.push(move c)
         }
         for c in move a.calcs {
             let d = c
             d.name = full_name(sources[i].module, d.name)
+            d.inputs = known[i].params(d.inputs, shift)
+            d.output = known[i].answer(d.output)
             d.body += shift
             out.calcs.push(move d)
+        }
+        for c in move a.consts {
+            let d = c
+            d.name = full_name(sources[i].module, d.name)
+            d.body += shift
+            out.consts.push(move d)
+        }
+        // Only the tests of the file that was asked for run.
+        if i == 0 {
+            for t in move a.tests {
+                let u = t
+                u.body += shift
+                out.tests.push(move u)
+            }
         }
         i += 1
     }
@@ -134,10 +160,10 @@ pub fn join(sources: Vec<Source>, move asts: Vec<Ast>) -> Ast fails { Bad } {
 }
 
 /// Compiles files that are already read; the first one is where the program starts.
-pub fn compile_all(sources: Vec<Source>) -> Program fails { Bad } {
+pub fn compile_all(sources: Vec<Source>, tests: bool = false) -> Program fails { Bad } {
     let asts: Vec<Ast> = []
     for s in sources { asts.push(parse(s.text, s.base)?) }
-    generate(join(sources, move asts)?, sources)?
+    generate(join(sources, move asts)?, sources, tests)?
 }
 
 /// Compiles a program that is a single text.

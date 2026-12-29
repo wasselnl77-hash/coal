@@ -1,0 +1,414 @@
+/// The building blocks of the code generator: types, values, functions being written.
+namespace coal
+
+@derive(Copy, Eq, Show)
+pub enum Ty { Lit, Int(u64), Sig(u64), Bool, Text, Port, Memory, File, Clock, Random, Machine, Linux, Place(u64), Group(u64) }
+
+/// A computed value. `a` is its IR operand; a text also has its length in `b`.
+struct Val {
+    ty: Ty
+    a: str
+    b: str = ""
+    /// A number written in the code: its size, and whether it is below zero.
+    num: u64 = 0
+    neg: bool = false
+    /// Text that lies in memory of the function being written and must not leave it.
+    local: bool = false
+    /// Text that stays the same for the whole program, so places may remember it.
+    fixed: bool = false
+    /// Record of a failure, when this text is why something failed.
+    why: str = ""
+}
+
+@derive(Copy, Eq)
+enum Role { Value, Var, Array, Answer, Place, Group, Machine }
+
+struct Local {
+    name: str
+    role: Role
+    ty: Ty
+    a: str
+    b: str = ""
+    /// How many items an array or a group has.
+    count: u64 = 0
+    /// Block depth it was created in, or 0 when it was handed in or is remembered.
+    depth: u64 = 0
+    /// Places this one was handed and therefore needs alive.
+    uses: Vec<str> = []
+    /// What it owns: `lo..=hi` on one bus (memory, ports or files).
+    owns: Option<Ty> = .None
+    lo: u64 = 0
+    hi: u64 = 0
+    /// Something sent with `~>` may still be on the way here.
+    pending: bool = false
+    local: bool = false
+    fixed: bool = false
+    why: str = ""
+    /// File that was opened for it and is closed with it.
+    opened: str = ""
+    /// For someone in a group: where the group notes who is there, and how many are.
+    alive: str = ""
+    used: str = ""
+}
+
+/// Where a failure inside the current statement goes.
+struct Catching {
+    label: str
+    slot: str
+    used: bool = false
+    pend: Vec<bool> = []
+}
+
+/// The loop being written: where `next` and `leave` go.
+struct LoopAt {
+    next: str
+    past: str
+    keep: u64
+    left: bool = false
+    pend: Vec<bool> = []
+}
+
+/// One IR function being written.
+struct Fx {
+    name: str
+    entry: str = ""
+    body: str = ""
+    scope: Vec<Local> = []
+    next: u64 = 0
+    depth: u64 = 1
+    done: bool = false
+    /// Type and slot of the answer, and whether every path to here has sent it.
+    answer: Option<(Ty, str)> = .None
+    answered: bool = false
+    /// Writing the version of a handler that `~>` runs: everything it sends goes soon, too.
+    soon: bool = false
+    /// Blueprint whose own registers and doors are in reach.
+    me: Option<u64> = .None
+    /// `.Some` while writing a blueprint's creation: its variables become state.
+    state_of: Option<u64> = .None
+    /// `#Main` or `#Kernel`: nobody above can catch a failure.
+    root: bool = false
+    /// Whether it can fail; `%why` then holds the reason.
+    fails: bool = false
+    /// Numbers that are chosen between become signed, because one of them is below zero.
+    lean: bool = false
+    catches: Vec<Catching> = []
+    loops: Vec<LoopAt> = []
+}
+
+/// Something a place remembers.
+struct Kept {
+    name: str
+    ty: Ty
+    count: u64
+}
+
+/// A compiled function: what it is called, answers, and whether it can fail.
+struct Called {
+    func: str
+    gives: Option<Ty> = .None
+    fails: bool = false
+    busy: bool = false
+}
+
+/// A constant list, stored once.
+struct Table {
+    name: str
+    ty: Ty
+    count: u64
+}
+
+/// Where `-> x` leads.
+enum Dest {
+    /// Blueprint, IR pointer, index of its door, name of the local it goes through ("" for the place itself).
+    Door(u64, str, u64, str)
+    /// Blueprint, IR pointer, register, node of its index.
+    Reg(u64, str, str, Option<u64>)
+    Calc(u64)
+    Cast(Ty)
+    Local(u64)
+}
+
+pub struct Limit {
+    pub func: str
+    pub label: str
+    pub max: u64
+    pub pos: u64
+}
+
+pub struct Program {
+    pub ir: str
+    /// Every call that may happen: caller, callee.
+    pub calls: Vec<(str, str)>
+    pub limits: Vec<Limit>
+    /// A Linux program instead of a kernel.
+    pub linux: bool
+}
+
+fn bad<T>(pos: u64, msg: str) -> T fails { Bad } { fail Bad { pos, msg: msg.clone() } }
+
+/// Type of a value in a register or as a parameter.
+fn ir_ty(t: Ty) -> str {
+    match t {
+        .Int(bits) | .Sig(bits) => "i$bits",
+        .Bool => "i1",
+        .Port => "i16",
+        .File | .Clock | .Random | .Linux => "i32",
+        .Memory | .Lit => "i64",
+        .Text | .Machine | .Place(_) | .Group(_) => "ptr",
+    }
+}
+
+/// Type of a value in memory.
+fn mem_ty(t: Ty) -> str { if t is .Text { "%text" } else { ir_ty(t) } }
+
+fn number_named(name: str) -> Option<Ty> {
+    let bits = type_bits(name)
+    if bits != 0 { return .Some(.Int(bits)) }
+    let signed = signed_bits(name)
+    if signed != 0 { return .Some(.Sig(signed)) }
+    .None
+}
+
+fn max_of(bits: u64) -> u64 { if bits == 64 { std.u64.MAX } else { (1u64 << bits) - 1 } }
+
+/// Whether the blueprint `Serial` is what a bare `serial` means.
+fn same_lowered(blueprint: str, name: str) -> bool {
+    if blueprint.len() != name.len() || name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let c = blueprint.byte(i)
+        let low: u8 = if i == 0 && c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low != name.byte(i) { return false }
+    }
+    true
+}
+
+fn Fx.reg(mut f: Fx) -> str {
+    f.next += 1
+    "%v${f.next}"
+}
+
+fn Fx.label(mut f: Fx, what: str) -> str {
+    f.next += 1
+    "$what${f.next}"
+}
+
+fn Fx.put(mut f: Fx, line: str) {
+    f.body.push("  ")
+    f.body.push(line)
+    f.body.push("\n")
+}
+
+/// `%new = line`, answers `%new`.
+fn Fx.let(mut f: Fx, line: str) -> str {
+    let r = f.reg()
+    f.put("$r = $line")
+    r
+}
+
+fn Fx.start(mut f: Fx, label: str) {
+    f.body.push(label)
+    f.body.push(":\n")
+    f.done = false
+}
+
+fn Fx.jump(mut f: Fx, label: str) { f.put("br label %$label") }
+
+fn Fx.slot(mut f: Fx, ty: str) -> str {
+    let r = f.reg()
+    f.entry.push("  $r = alloca $ty\n")
+    r
+}
+
+fn Fx.find(f: Fx, name: str) -> Option<u64> {
+    let i = f.scope.len()
+    while i > 0 {
+        i -= 1
+        if f.scope[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn Fx.load(mut f: Fx, ty: Ty, at: str) -> Val {
+    let r = f.let("load ${mem_ty(ty)}, ptr $at")
+    if !(ty is .Text) { return Val { ty, a: r } }
+    let a = f.let("extractvalue %text $r, 0")
+    let b = f.let("extractvalue %text $r, 1")
+    Val { ty, a, b, fixed: true }
+}
+
+fn Fx.store(mut f: Fx, v: Val, at: str) {
+    if !(v.ty is .Text) {
+        f.put("store ${ir_ty(v.ty)} ${v.a}, ptr $at")
+        return
+    }
+    let x = f.let("insertvalue %text undef, ptr ${v.a}, 0")
+    let y = f.let("insertvalue %text $x, i64 ${v.b}, 1")
+    f.put("store %text $y, ptr $at")
+}
+
+/// Runs `f`'s body once per number below `count`: answers the slot, the counter and the labels
+/// `next` and `past`. The caller writes the body and jumps to `next`.
+fn Fx.count_to(mut f: Fx, from: str, count: str) -> (str, str, str) {
+    let slot = f.slot("i64")
+    f.put("store i64 $from, ptr $slot")
+    let look = f.label("look")
+    let each = f.label("each")
+    let next = f.label("next")
+    let past = f.label("past")
+    f.jump(look)
+    f.start(next)
+    let was = f.let("load i64, ptr $slot")
+    let then = f.let("add nuw i64 $was, 1")
+    f.put("store i64 $then, ptr $slot")
+    f.jump(look)
+    f.start(look)
+    let i = f.let("load i64, ptr $slot")
+    let more = f.let("icmp ult i64 $i, $count")
+    f.put("br i1 $more, label %$each, label %$past")
+    f.start(each)
+    (i, next, past)
+}
+
+/// Marks `name` and every place it can reach.
+fn Fx.mark(mut f: Fx, name: str, on: bool) {
+    let todo: Vec<str> = [name.clone()]
+    let at: u64 = 0
+    while at < todo.len() {
+        let next = todo[at].clone()
+        at += 1
+        if f.find(next) is .Some(i) {
+            f.scope[i].pending = on
+            for u in f.scope[i].uses.clone() { if !todo.contains(u) { todo.push(u.clone()) } }
+        }
+    }
+}
+
+/// Refuses to forget anything still on the way to the places from `keep` on.
+fn Fx.all_arrived(f: Fx, keep: u64, pos: u64) fails { Bad } {
+    for i in keep..f.scope.len() {
+        if f.scope[i].pending && f.scope[i].depth > 0 {
+            let name = f.scope[i].name.clone()
+            bad<()>(pos, "things may still be on the way to $name when this ends, wait for them with <~ $name")?
+        }
+    }
+}
+
+fn Fx.pendings(f: Fx) -> Vec<bool> { [l.pending for l in f.scope] }
+
+fn Fx.also_pending(mut f: Fx, was: Vec<bool>) {
+    for i in 0..was.len() { if i < f.scope.len() && was[i] { f.scope[i].pending = true } }
+}
+
+fn Fx.set_pending(mut f: Fx, was: Vec<bool>) {
+    for i in 0..was.len() { if i < f.scope.len() { f.scope[i].pending = was[i] } }
+}
+
+fn both(a: Vec<bool>, b: Vec<bool>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    for i in 0..n { out.push((i < a.len() && a[i]) || (i < b.len() && b[i])) }
+    out
+}
+
+/// Closes files that belong to locals from `from` on.
+fn Fx.shut(mut f: Fx, from: u64) -> bool {
+    let any = false
+    for i in from..f.scope.len() {
+        if f.scope[i].opened != "" {
+            let fd = f.scope[i].opened.clone()
+            f.put("call void @coal.close(i32 $fd)")
+            any = true
+        }
+    }
+    any
+}
+
+fn yes(v: bool) -> Val { Val { ty: .Bool, a: if v { "true" } else { "false" } } }
+
+fn lit(num: u64, neg: bool) -> Val {
+    if num == 0 || !neg { return Val { ty: .Lit, a: "$num", num } }
+    Val { ty: .Lit, a: "-$num", num, neg: true }
+}
+
+/// `a < b` for numbers with a sign.
+fn below(a: Val, b: Val) -> bool {
+    if a.neg != b.neg { return a.neg }
+    if a.neg { a.num > b.num } else { a.num < b.num }
+}
+
+fn sum(a: Val, b: Val, pos: u64) -> Val fails { Bad } {
+    if a.neg == b.neg {
+        if a.num > std.u64.MAX - b.num { bad<()>(pos, "this does not fit in 64 bits")? }
+        return lit(a.num + b.num, a.neg)
+    }
+    if a.num >= b.num { lit(a.num - b.num, a.neg) } else { lit(b.num - a.num, b.neg) }
+}
+
+/// Calculates with two numbers written in the code.
+fn fold(op: str, l: Val, r: Val, pos: u64) -> Val fails { Bad } {
+    let a = l.num
+    let b = r.num
+    let same = a == b && l.neg == r.neg
+    if op == "==" { return yes(same) }
+    if op == "!=" { return yes(!same) }
+    if op == "<" { return yes(below(l, r)) }
+    if op == ">" { return yes(below(r, l)) }
+    if op == "<=" { return yes(!below(r, l)) }
+    if op == ">=" { return yes(!below(l, r)) }
+    if op == "+" { return sum(l, r, pos)? }
+    if op == "-" { return sum(l, lit(b, !r.neg), pos)? }
+    if op == "*" {
+        if b != 0 && a > std.u64.MAX / b { bad<()>(pos, "this does not fit in 64 bits")? }
+        return lit(a * b, l.neg != r.neg)
+    }
+    if op == "/" || op == "%" {
+        if b == 0 { bad<()>(pos, "this divides by zero")? }
+        return if op == "/" { lit(a / b, l.neg != r.neg) } else { lit(a % b, l.neg) }
+    }
+    if l.neg || r.neg { bad<()>(pos, "$op works on the bits of a number, and one below zero has none until it has a type")? }
+    if op == "&" { return lit(a & b, false) }
+    if op == "|" { return lit(a | b, false) }
+    if op == "^" { return lit(a ^ b, false) }
+    if b > 63 { bad<()>(pos, "a shift can be 63 at most")? }
+    if op == "<<" && a > (std.u64.MAX >> b) { bad<()>(pos, "this does not fit in 64 bits")? }
+    lit(if op == "<<" { a << b } else { a >> b }, false)
+}
+
+fn ir_op(op: str, signed: bool) -> str {
+    if op == "+" { return "add" }
+    if op == "-" { return "sub" }
+    if op == "*" { return "mul" }
+    if op == "/" { return if signed { "sdiv" } else { "udiv" } }
+    if op == "%" { return if signed { "srem" } else { "urem" } }
+    if op == "&" { return "and" }
+    if op == "|" { return "or" }
+    if op == "^" { return "xor" }
+    if op == "<<" { return "shl" }
+    if op == ">>" { return if signed { "ashr" } else { "lshr" } }
+    if op == "==" { return "icmp eq" }
+    if op == "!=" { return "icmp ne" }
+    let s = if signed { "s" } else { "u" }
+    if op == "<" { return "icmp ${s}lt" }
+    if op == ">" { return "icmp ${s}gt" }
+    if op == "<=" { return "icmp ${s}le" }
+    "icmp ${s}ge"
+}
+
+fn hex2(b: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    "\\${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+/// `text` as the inside of an IR `c"..."`.
+fn quoted(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 32 && b < 127 && b != '"' && b != '\\' { out.push(text[i..i + 1]) }
+        else { out.push(hex2(b)) }
+    }
+    out
+}

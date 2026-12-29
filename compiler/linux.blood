@@ -1,14 +1,100 @@
-/// Everything a Linux program brings along, with no C library: its start, copying memory and
-/// writing to a file, now or bundled.
+/// Everything a Linux program brings along, with no C library: its start, copying memory, files,
+/// the clock and random numbers.
 namespace coal
 
-/// `coal.write` repeats short and interrupted writes. A real error ends the program with status 1,
-/// because failures cannot be caught yet and nothing may get lost silently.
-pub const LINUX_RUNTIME: str = r#"; Says where an index was too big and ends the program.
+/// Who calls whom in here, for the stack proof.
+pub const LINUX_CALLS: [(str, str); 20] = [
+    ("main", "memset"), ("main", "memcpy"), ("main", "coal.move"), ("coal.move", "memcpy"),
+    ("coal.stop", "coal.write"), ("coal.die", "coal.write"), ("coal.report", "coal.write"),
+    ("coal.write", "coal.reason"), ("coal.read", "coal.reason"), ("coal.open", "coal.reason"), ("coal.open", "memcpy"),
+    ("coal.flush", "coal.write"), ("coal.queue", "coal.write"), ("coal.queue", "coal.full"), ("coal.queue", "memcpy"),
+    ("coal.full", "coal.write"), ("coal.full", "memcpy"), ("main", "coal.close"), ("coal.ms", "coal.time"), ("coal.unix", "coal.time")]
+
+pub const LINUX_RUNTIME: str = r#"
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+
+define internal i64 @coal.sys(i64 %n, i64 %a, i64 %b, i64 %c) alwaysinline nounwind {
+  %r = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 %n, i64 %a, i64 %b, i64 %c)
+  ret i64 %r
+}
+
+; Says where an index was too big and ends the program.
 define internal void @coal.stop(ptr %where, i64 %len) noinline cold nounwind {
-  call void @coal.write(i32 2, ptr %where, i64 %len)
-  call void asm sideeffect "syscall", "{ax},{di},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 231, i64 1)
+  %ignored = call ptr @coal.write(i32 2, ptr %where, i64 %len)
+  %r = call i64 @coal.sys(i64 231, i64 1, i64 0, i64 0)
   unreachable
+}
+
+@coal.newline = private constant [1 x i8] c"\0A"
+
+; A failure nobody caught: where, why, and the end.
+define internal void @coal.die(ptr %where, i64 %len, ptr %why) noinline cold nounwind {
+  %a = call ptr @coal.write(i32 2, ptr %where, i64 %len)
+  %n = load i64, ptr %why
+  %t = getelementptr inbounds i8, ptr %why, i64 8
+  %b = call ptr @coal.write(i32 2, ptr %t, i64 %n)
+  %c = call ptr @coal.write(i32 2, ptr @coal.newline, i64 1)
+  %r = call i64 @coal.sys(i64 231, i64 1, i64 0, i64 0)
+  unreachable
+}
+
+@coal.why.1 = private constant { i64, [19 x i8] } { i64 19, [19 x i8] c"this is not allowed" }
+@coal.why.2 = private constant { i64, [21 x i8] } { i64 21, [21 x i8] c"there is no such file" }
+@coal.why.9 = private constant { i64, [21 x i8] } { i64 21, [21 x i8] c"this file is not open" }
+@coal.why.13 = private constant { i64, [19 x i8] } { i64 19, [19 x i8] c"this is not allowed" }
+@coal.why.17 = private constant { i64, [17 x i8] } { i64 17, [17 x i8] c"it already exists" }
+@coal.why.20 = private constant { i64, [34 x i8] } { i64 34, [34 x i8] c"a part of the path is not a folder" }
+@coal.why.21 = private constant { i64, [16 x i8] } { i64 16, [16 x i8] c"this is a folder" }
+@coal.why.24 = private constant { i64, [23 x i8] } { i64 23, [23 x i8] c"too many files are open" }
+@coal.why.28 = private constant { i64, [16 x i8] } { i64 16, [16 x i8] c"the disk is full" }
+@coal.why.30 = private constant { i64, [21 x i8] } { i64 21, [21 x i8] c"this can only be read" }
+@coal.why.32 = private constant { i64, [28 x i8] } { i64 28, [28 x i8] c"nobody is listening any more" }
+@coal.why.36 = private constant { i64, [21 x i8] } { i64 21, [21 x i8] c"this name is too long" }
+@coal.why.other = private constant { i64, [23 x i8] } { i64 23, [23 x i8] c"the system refused this" }
+
+; The reason for a negative answer of Linux.
+define internal ptr @coal.reason(i64 %got) noinline cold nounwind {
+  %e = sub i64 0, %got
+  switch i64 %e, label %other [
+    i64 1, label %e1
+    i64 2, label %e2
+    i64 9, label %e9
+    i64 13, label %e13
+    i64 17, label %e17
+    i64 20, label %e20
+    i64 21, label %e21
+    i64 24, label %e24
+    i64 28, label %e28
+    i64 30, label %e30
+    i64 32, label %e32
+    i64 36, label %e36
+  ]
+e1:
+  ret ptr @coal.why.1
+e2:
+  ret ptr @coal.why.2
+e9:
+  ret ptr @coal.why.9
+e13:
+  ret ptr @coal.why.13
+e17:
+  ret ptr @coal.why.17
+e20:
+  ret ptr @coal.why.20
+e21:
+  ret ptr @coal.why.21
+e24:
+  ret ptr @coal.why.24
+e28:
+  ret ptr @coal.why.28
+e30:
+  ret ptr @coal.why.30
+e32:
+  ret ptr @coal.why.32
+e36:
+  ret ptr @coal.why.36
+other:
+  ret ptr @coal.why.other
 }
 
 ; The optimizer turns loops that fill memory into calls to this.
@@ -22,6 +108,7 @@ module asm ".globl _start"
 module asm ".type _start,@function"
 module asm "_start:"
 module asm "  xorl %ebp, %ebp"
+SAVE_ARGS
 module asm "  andq $-16, %rsp"
 module asm "  call main"
 module asm "  movl %eax, %edi"
@@ -123,10 +210,38 @@ done:
   ret ptr %to
 }
 
-declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
 
-define internal void @coal.write(i32 %fd, ptr %from, i64 %len) noinline nounwind {
+; Like memcpy, but the two may overlap.
+define internal void @coal.move(ptr %to, ptr %from, i64 %n) noinline nounwind {
+  %t = ptrtoint ptr %to to i64
+  %f = ptrtoint ptr %from to i64
+  %up = sub i64 %t, %f
+  %down = sub i64 %f, %t
+  %a = icmp uge i64 %up, %n
+  %b = icmp uge i64 %down, %n
+  %apart = and i1 %a, %b
+  br i1 %apart, label %copy, label %near
+copy:
+  call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %from, i64 %n, i1 false)
+  ret void
+near:
+  %before = icmp ult i64 %t, %f
+  br i1 %before, label %forward, label %backward
+forward:
+  %r1 = call { ptr, ptr, i64 } asm sideeffect "rep movsb", "={di},={si},={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr %to, ptr %from, i64 %n)
+  ret void
+backward:
+  %last = sub i64 %n, 1
+  %te = getelementptr i8, ptr %to, i64 %last
+  %fe = getelementptr i8, ptr %from, i64 %last
+  %r2 = call { ptr, ptr, i64 } asm sideeffect "std; rep movsb; cld", "={di},={si},={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr %te, ptr %fe, i64 %n)
+  ret void
+}
+
+; Writes everything, also when Linux takes it in pieces. Answers null or why it failed.
+define internal ptr @coal.write(i32 %fd, ptr %from, i64 %len) noinline nounwind {
 entry:
+  %file = zext i32 %fd to i64
   br label %look
 look:
   %p = phi ptr [ %from, %entry ], [ %p2, %more ], [ %p, %failed ]
@@ -134,7 +249,8 @@ look:
   %empty = icmp eq i64 %n, 0
   br i1 %empty, label %done, label %go
 go:
-  %got = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 1, i32 %fd, ptr %p, i64 %n)
+  %at = ptrtoint ptr %p to i64
+  %got = call i64 @coal.sys(i64 1, i64 %file, i64 %at, i64 %n)
   %ok = icmp sgt i64 %got, 0
   br i1 %ok, label %more, label %failed
 more:
@@ -143,52 +259,241 @@ more:
   br label %look
 failed:
   %again = icmp eq i64 %got, -4
-  br i1 %again, label %look, label %stop
-stop:
-  call void asm sideeffect "syscall", "{ax},{di},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 231, i64 1)
-  unreachable
+  br i1 %again, label %look, label %broken
+broken:
+  %why = call ptr @coal.reason(i64 %got)
+  ret ptr %why
 done:
+  ret ptr null
+}
+
+define internal { ptr, i64 } @coal.read(i32 %fd, ptr %to, i64 %len) noinline nounwind {
+entry:
+  %file = zext i32 %fd to i64
+  %at = ptrtoint ptr %to to i64
+  br label %look
+look:
+  %got = call i64 @coal.sys(i64 0, i64 %file, i64 %at, i64 %len)
+  %ok = icmp sge i64 %got, 0
+  br i1 %ok, label %good, label %failed
+failed:
+  %again = icmp eq i64 %got, -4
+  br i1 %again, label %look, label %broken
+broken:
+  %why = call ptr @coal.reason(i64 %got)
+  %b = insertvalue { ptr, i64 } undef, ptr %why, 0
+  ret { ptr, i64 } %b
+good:
+  %g = insertvalue { ptr, i64 } { ptr null, i64 undef }, i64 %got, 1
+  ret { ptr, i64 } %g
+}
+
+define internal { ptr, i32 } @coal.open(ptr %path, i64 %len, i64 %flags) noinline nounwind {
+  %name = alloca [4096 x i8]
+  %long = icmp ugt i64 %len, 4095
+  br i1 %long, label %toolong, label %go
+toolong:
+  ret { ptr, i32 } { ptr @coal.why.36, i32 0 }
+go:
+  call void @llvm.memcpy.p0.p0.i64(ptr %name, ptr %path, i64 %len, i1 false)
+  %end = getelementptr inbounds i8, ptr %name, i64 %len
+  store i8 0, ptr %end
+  %at = ptrtoint ptr %name to i64
+  ; Files are not passed on to other programs.
+  %how = or i64 %flags, 524288
+  %got = call i64 @coal.sys(i64 2, i64 %at, i64 %how, i64 438)
+  %ok = icmp sge i64 %got, 0
+  br i1 %ok, label %good, label %broken
+broken:
+  %why = call ptr @coal.reason(i64 %got)
+  %b = insertvalue { ptr, i32 } undef, ptr %why, 0
+  ret { ptr, i32 } %b
+good:
+  %fd = trunc i64 %got to i32
+  %g = insertvalue { ptr, i32 } { ptr null, i32 undef }, i32 %fd, 1
+  ret { ptr, i32 } %g
+}
+
+define internal void @coal.close(i32 %fd) noinline nounwind {
+  %file = zext i32 %fd to i64
+  %r = call i64 @coal.sys(i64 3, i64 %file, i64 0, i64 0)
   ret void
 }
 
-define internal void @coal.flush(i32 %fd, ptr %used, ptr %bytes) nounwind {
+; Sends off what waits. Answers the first failure since the last time.
+define internal ptr @coal.flush(i32 %fd, ptr %used, ptr %whyp, ptr %bytes) nounwind {
 entry:
   %n = load i64, ptr %used
   %empty = icmp eq i64 %n, 0
   br i1 %empty, label %done, label %go
 go:
-  call void @coal.write(i32 %fd, ptr %bytes, i64 %n)
+  %now = call ptr @coal.write(i32 %fd, ptr %bytes, i64 %n)
   store i64 0, ptr %used
   br label %done
 done:
-  ret void
+  %w = phi ptr [ null, %entry ], [ %now, %go ]
+  %was = load ptr, ptr %whyp
+  %none = icmp eq ptr %was, null
+  %why = select i1 %none, ptr %w, ptr %was
+  store ptr null, ptr %whyp
+  ret ptr %why
 }
 
-define internal void @coal.queue(i32 %fd, ptr %used, ptr %bytes, i64 %cap, ptr %from, i64 %len) nounwind {
+define internal void @coal.queue(i32 %fd, ptr %used, ptr %whyp, ptr %bytes, i64 %cap, ptr %from, i64 %len) nounwind {
 entry:
   %n = load i64, ptr %used
   %room = sub i64 %cap, %n
   %fits = icmp ule i64 %len, %room
   br i1 %fits, label %put, label %full
 full:
-  call void @coal.flush(i32 %fd, ptr %used, ptr %bytes)
-  %huge = icmp ugt i64 %len, %cap
-  br i1 %huge, label %direct, label %put
-direct:
-  call void @coal.write(i32 %fd, ptr %from, i64 %len)
+  call void @coal.full(i32 %fd, ptr %used, ptr %whyp, ptr %bytes, i64 %cap, ptr %from, i64 %len)
   ret void
 put:
-  %at = phi i64 [ %n, %entry ], [ 0, %full ]
-  %to = getelementptr inbounds i8, ptr %bytes, i64 %at
+  %to = getelementptr inbounds i8, ptr %bytes, i64 %n
   call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %from, i64 %len, i1 false)
-  %n2 = add nuw i64 %at, %len
+  %n2 = add nuw i64 %n, %len
   store i64 %n2, ptr %used
+  ret void
+}
+
+; The queue is full: send it off, then keep the message, or send it straight on when it is bigger than the queue.
+define internal void @coal.full(i32 %fd, ptr %used, ptr %whyp, ptr %bytes, i64 %cap, ptr %from, i64 %len) noinline nounwind {
+  %n = load i64, ptr %used
+  %a = call ptr @coal.write(i32 %fd, ptr %bytes, i64 %n)
+  store i64 0, ptr %used
+  %huge = icmp ugt i64 %len, %cap
+  br i1 %huge, label %direct, label %keep
+direct:
+  %b = call ptr @coal.write(i32 %fd, ptr %from, i64 %len)
+  br label %note
+keep:
+  call void @llvm.memcpy.p0.p0.i64(ptr %bytes, ptr %from, i64 %len, i1 false)
+  store i64 %len, ptr %used
+  br label %note
+note:
+  %b2 = phi ptr [ %b, %direct ], [ null, %keep ]
+  %afine = icmp eq ptr %a, null
+  %now = select i1 %afine, ptr %b2, ptr %a
+  %was = load ptr, ptr %whyp
+  %none = icmp eq ptr %was, null
+  %why = select i1 %none, ptr %now, ptr %was
+  store ptr %why, ptr %whyp
+  ret void
+}
+
+define internal i64 @coal.time(i64 %which, i64 %unit) noinline nounwind {
+  %t = alloca [2 x i64]
+  %at = ptrtoint ptr %t to i64
+  %r = call i64 @coal.sys(i64 228, i64 %which, i64 %at, i64 0)
+  %s = load i64, ptr %t
+  %np = getelementptr inbounds [2 x i64], ptr %t, i64 0, i64 1
+  %n = load i64, ptr %np
+  %big = mul i64 %s, %unit
+  %per = udiv i64 1000000000, %unit
+  %small = udiv i64 %n, %per
+  %sum = add i64 %big, %small
+  ret i64 %sum
+}
+
+define internal i64 @coal.ms() nounwind {
+  %r = call i64 @coal.time(i64 1, i64 1000)
+  ret i64 %r
+}
+
+define internal i64 @coal.unix() nounwind {
+  %r = call i64 @coal.time(i64 0, i64 1)
+  ret i64 %r
+}
+
+define internal i64 @coal.random() noinline nounwind {
+  %x = alloca i64
+  %at = ptrtoint ptr %x to i64
+  br label %ask
+ask:
+  %r = call i64 @coal.sys(i64 318, i64 %at, i64 8, i64 0)
+  %ok = icmp eq i64 %r, 8
+  br i1 %ok, label %done, label %ask
+done:
+  %v = load i64, ptr %x
+  ret i64 %v
+}
+
+; Between two looks of ??: short breaks first, then a millisecond of sleep.
+define internal void @coal.rest(i64 %round) noinline nounwind {
+  %early = icmp ult i64 %round, 1000
+  br i1 %early, label %short, label %long
+short:
+  call void asm sideeffect "pause", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  ret void
+long:
+  %t = alloca [2 x i64]
+  store i64 0, ptr %t
+  %np = getelementptr inbounds [2 x i64], ptr %t, i64 0, i64 1
+  store i64 1000000, ptr %np
+  %at = ptrtoint ptr %t to i64
+  %r = call i64 @coal.sys(i64 35, i64 %at, i64 0, i64 0)
+  ret void
+}
+"#
+
+/// Only in programs that look at their arguments.
+pub const ARGS_START: str = r#"module asm "  movq (%rsp), %rax"
+module asm "  decq %rax"
+module asm "  movq %rax, coal.argc(%rip)"
+module asm "  leaq 16(%rsp), %rax"
+module asm "  movq %rax, coal.argv(%rip)"
+"#
+
+pub const ARGS_RUNTIME: str = r#"@coal.argc = global i64 0
+@coal.argv = global ptr null
+
+define internal %text @coal.arg(i64 %k) noinline nounwind {
+entry:
+  %argv = load ptr, ptr @coal.argv
+  %ap = getelementptr inbounds ptr, ptr %argv, i64 %k
+  %a = load ptr, ptr %ap
+  br label %look
+look:
+  %n = phi i64 [ 0, %entry ], [ %n2, %look ]
+  %p = getelementptr inbounds i8, ptr %a, i64 %n
+  %c = load i8, ptr %p
+  %n2 = add i64 %n, 1
+  %end = icmp eq i8 %c, 0
+  br i1 %end, label %done, label %look
+done:
+  %x = insertvalue %text undef, ptr %a, 0
+  %y = insertvalue %text %x, i64 %n, 1
+  ret %text %y
+}
+"#
+
+/// Says how one `test` went.
+pub const TEST_RUNTIME: str = r#"@coal.bad = internal global i32 0
+@coal.word.ok = private constant [5 x i8] c"ok   "
+@coal.word.fail = private constant [5 x i8] c"FAIL "
+@coal.word.gap = private constant [6 x i8] c"\0A     "
+
+define internal void @coal.report(ptr %name, i64 %len, ptr %why) noinline nounwind {
+  %ok = icmp eq ptr %why, null
+  %word = select i1 %ok, ptr @coal.word.ok, ptr @coal.word.fail
+  %a = call ptr @coal.write(i32 1, ptr %word, i64 5)
+  %b = call ptr @coal.write(i32 1, ptr %name, i64 %len)
+  br i1 %ok, label %done, label %reason
+reason:
+  store i32 1, ptr @coal.bad
+  %c = call ptr @coal.write(i32 1, ptr @coal.word.gap, i64 6)
+  %n = load i64, ptr %why
+  %t = getelementptr inbounds i8, ptr %why, i64 8
+  %d = call ptr @coal.write(i32 1, ptr %t, i64 %n)
+  br label %done
+done:
+  %e = call ptr @coal.write(i32 1, ptr @coal.newline, i64 1)
   ret void
 }
 "#
 
 /// Compares two texts.
-pub const SAME_RUNTIME: str = r#"define internal i1 @coal.same(ptr %a, i64 %an, ptr %b, i64 %bn) nounwind noredzone {
+pub const SHARED_RUNTIME: str = r#"define internal i1 @coal.same(ptr %a, i64 %an, ptr %b, i64 %bn) nounwind noredzone {
 entry:
   %len = icmp eq i64 %an, %bn
   br i1 %len, label %look, label %no
@@ -210,33 +515,5 @@ yes:
   ret i1 true
 no:
   ret i1 false
-}
-
-"#
-
-/// A kernel says where an index was too big over the first serial port, then halts for good.
-pub const KERNEL_RUNTIME: str = r#"@__image_end = external global i8
-
-define internal void @coal.stop(ptr %where, i64 %len) noinline cold ATTRS {
-entry:
-  br label %look
-look:
-  %i = phi i64 [ 0, %entry ], [ %i2, %send ]
-  %end = icmp eq i64 %i, %len
-  br i1 %end, label %halt, label %wait
-wait:
-  %s = call i8 asm sideeffect "inb $1, $0", "={ax},{dx},~{memory},~{dirflag},~{fpsr},~{flags}"(i16 1021)
-  %r = and i8 %s, 32
-  %ready = icmp ne i8 %r, 0
-  br i1 %ready, label %send, label %wait
-send:
-  %p = getelementptr inbounds i8, ptr %where, i64 %i
-  %c = load i8, ptr %p
-  call void asm sideeffect "outb $1, $0", "{dx},{ax},~{memory},~{dirflag},~{fpsr},~{flags}"(i16 1016, i8 %c)
-  %i2 = add nuw i64 %i, 1
-  br label %look
-halt:
-  call void asm sideeffect "cli; hlt", "~{memory},~{dirflag},~{fpsr},~{flags}"()
-  br label %halt
 }
 "#

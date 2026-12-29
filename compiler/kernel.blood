@@ -1,0 +1,121 @@
+/// What a kernel brings along: stopping with a message, the clock, sleeping, and catching what the
+/// processor refuses to do. Interrupts only wake the processor up, they never run anybody's code.
+namespace coal
+
+pub const KERNEL_CALLS: [(str, str); 3] = [("kernel_main", "coal.trap"), ("coal.trap", "coal.stop"), ("kernel_main", "coal.move")]
+
+/// Ticks per second of the kernel's clock.
+pub const TICKS: u64 = 250
+
+pub const KERNEL_RUNTIME: str = r#"@__image_end = external global i8
+@coal.ticks = external global i64
+
+; Says over the first serial port and in the top line of the screen what went wrong, then halts for good.
+define internal void @coal.stop(ptr %where, i64 %len) noinline cold ATTRS {
+entry:
+  br label %look
+look:
+  %i = phi i64 [ 0, %entry ], [ %i2, %after ]
+  %end = icmp eq i64 %i, %len
+  br i1 %end, label %halt, label %wait
+wait:
+  %tries = phi i64 [ 0, %look ], [ %tries2, %wait2 ]
+  %s = call i8 asm sideeffect "inb $1, $0", "={ax},{dx},~{memory},~{dirflag},~{fpsr},~{flags}"(i16 1021)
+  %r = and i8 %s, 32
+  %ready = icmp ne i8 %r, 0
+  br i1 %ready, label %send, label %wait2
+wait2:
+  %tries2 = add i64 %tries, 1
+  %enough = icmp ugt i64 %tries2, 100000
+  br i1 %enough, label %send, label %wait
+send:
+  %p = getelementptr inbounds i8, ptr %where, i64 %i
+  %c = load i8, ptr %p
+  call void asm sideeffect "outb $1, $0", "{dx},{ax},~{memory},~{dirflag},~{fpsr},~{flags}"(i16 1016, i8 %c)
+  %plain = icmp uge i8 %c, 32
+  %row = icmp ult i64 %i, 80
+  %show = and i1 %plain, %row
+  br i1 %show, label %cell, label %after
+cell:
+  %wide = zext i8 %c to i16
+  %red = or i16 %wide, 20224
+  %off = mul i64 %i, 2
+  %at = add i64 %off, 753664
+  %vp = inttoptr i64 %at to ptr
+  store volatile i16 %red, ptr %vp
+  br label %after
+after:
+  %i2 = add nuw i64 %i, 1
+  br label %look
+halt:
+  call void asm sideeffect "cli; hlt", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  br label %halt
+}
+
+@coal.trap.memory = private constant [52 x i8] c"the processor stopped: this memory does not exist  \0A"
+@coal.trap.other = private constant [52 x i8] c"the processor stopped: it refused an instruction   \0A"
+
+define void @coal.trap(i64 %which) noinline cold ATTRS {
+  %memory = icmp eq i64 %which, 14
+  %msg = select i1 %memory, ptr @coal.trap.memory, ptr @coal.trap.other
+  call void @coal.stop(ptr %msg, i64 52)
+  unreachable
+}
+
+; Between two looks of ??: short breaks first, then sleep until the next interrupt.
+define internal void @coal.rest(i64 %round) noinline ATTRS {
+  %early = icmp ult i64 %round, 4000
+  br i1 %early, label %short, label %long
+short:
+  call void asm sideeffect "pause", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  ret void
+long:
+  call void asm sideeffect "hlt", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  ret void
+}
+
+define internal i64 @coal.ms() ATTRS {
+  %t = load volatile i64, ptr @coal.ticks
+  %ms = mul i64 %t, 4
+  ret i64 %ms
+}
+
+@coal.luck = internal global i64 0
+
+; Good enough for games, not for secrets.
+define internal i64 @coal.random() noinline ATTRS {
+  %c = call { i32, i32 } asm sideeffect "rdtsc", "={ax},={dx},~{dirflag},~{fpsr},~{flags}"()
+  %lo = extractvalue { i32, i32 } %c, 0
+  %l = zext i32 %lo to i64
+  %was = load i64, ptr @coal.luck
+  %a = add i64 %was, %l
+  %b = add i64 %a, -7046029254386353131
+  store i64 %b, ptr @coal.luck
+  %s1 = lshr i64 %b, 30
+  %x1 = xor i64 %b, %s1
+  %m1 = mul i64 %x1, -4658895280553007687
+  %s2 = lshr i64 %m1, 27
+  %x2 = xor i64 %m1, %s2
+  %m2 = mul i64 %x2, -7723592293110705685
+  %s3 = lshr i64 %m2, 31
+  %x3 = xor i64 %m2, %s3
+  ret i64 %x3
+}
+
+; Copies memory that may overlap.
+define internal void @coal.move(ptr %to, ptr %from, i64 %n) noinline ATTRS {
+  %t = ptrtoint ptr %to to i64
+  %f = ptrtoint ptr %from to i64
+  %before = icmp ule i64 %t, %f
+  br i1 %before, label %forward, label %backward
+forward:
+  %r1 = call { ptr, ptr, i64 } asm sideeffect "rep movsb", "={di},={si},={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr %to, ptr %from, i64 %n)
+  ret void
+backward:
+  %last = sub i64 %n, 1
+  %te = getelementptr i8, ptr %to, i64 %last
+  %fe = getelementptr i8, ptr %from, i64 %last
+  %r2 = call { ptr, ptr, i64 } asm sideeffect "std; rep movsb; cld", "={di},={si},={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr %te, ptr %fe, i64 %n)
+  ret void
+}
+"#

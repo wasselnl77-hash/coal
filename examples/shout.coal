@@ -1,0 +1,22 @@
+// Reads what you type and says it louder.
+upper <- c:u8 = c >= 'a' and c <= 'z' ? c - 32 ! c
+
+#In(file) {
+    +line:u8[4096] = 0
+    +got:u64 = 0
+    next -> more:bool {
+        file -> line -> got
+        *i : got { line[i] -> upper -> line[i] }
+        got > 0 -> more
+    }
+    text -> t:text { line[0..got] -> t }
+}
+
+#Out(file) <- text { text -> file }
+
+#Main(linux) {
+    +in = In(linux @ 0)
+    +out = Out(linux @ 1)
+    * in.next { in.text ~> out }
+    <~ out
+}

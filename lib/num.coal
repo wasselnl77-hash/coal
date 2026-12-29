@@ -1,0 +1,171 @@
+// Numbers: comparing, calculating, and turning them into text and back.
+
+max <- (a:u64, b:u64) = a > b ? a ! b
+min <- (a:u64, b:u64) = a < b ? a ! b
+abs <- x:i64 -> r:u64 { x < 0 ? (0 - (x -> u64)) ! (x -> u64) -> r }
+between <- (x:u64, low:u64, high:u64) = x >= low and x <= high
+
+// The biggest number that divides both
+gcd <- (a:u64, b:u64) -> r:u64 {
+    +x = a
+    +y = b
+    * y != 0 {
+        +rest = x % y
+        y -> x
+        rest -> y
+    }
+    x -> r
+}
+
+power <- (base:u64, times:u64) -> r:u64 {
+    +left = times
+    +square = base
+    +got = 1
+    * left > 0 {
+        ? left & 1 { got * square -> got }
+        square * square -> square
+        left >> 1 -> left
+    }
+    got -> r
+}
+
+// Square root, rounded down
+root <- x:u64 -> r:u64 {
+    +low = 0
+    +high = 4294967296
+    * high - low > 1 {
+        +mid = (low + high) / 2
+        ? mid * mid <= x { mid -> low } ! { mid -> high }
+    }
+    low -> r
+}
+
+// How many bits are on
+ones <- x:u64 -> r:u64 {
+    +left = x
+    +n = 0
+    * left != 0 {
+        left & (left - 1) -> left
+        n + 1 -> n
+    }
+    n -> r
+}
+
+is_prime <- x:u64 -> yes:bool {
+    x > 1 -> yes
+    +d = 2
+    * d * d <= x {
+        ? x % d == 0 {
+            false -> yes
+            done
+        }
+        d + 1 -> d
+    }
+}
+
+digit <- c:u8 -> n:u8 {
+    ? c >= '0' and c <= '9' { c - '0' -> n }
+    ! ? c >= 'a' and c <= 'f' { c - 'a' + 10 -> n }
+    ! ? c >= 'A' and c <= 'F' { c - 'A' + 10 -> n }
+    ! { fail "this is not a digit" }
+}
+
+// "42" to 42
+number <- text -> n:u64 {
+    ? text.length == 0 { fail "a number is missing" }
+    +sum = 0
+    *c : text {
+        +d:u64 = c -> digit
+        ? d > 9 { fail "this is not a digit" }
+        ? sum > (18446744073709551615 - d) / 10 { fail "this number is too big" }
+        sum * 10 + d -> sum
+    }
+    sum -> n
+}
+
+// "-42" to -42
+signed <- text -> n:i64 {
+    ? text.length > 0 and text[0] == '-' {
+        +size = text[1..] -> number
+        ? size > 9223372036854775808 { fail "this number is too small" }
+        0 - size -> i64 -> n
+        done
+    }
+    +size = text -> number
+    ? size > 9223372036854775807 { fail "this number is too big" }
+    size -> i64 -> n
+}
+
+// "ff" to 255
+hex <- text -> n:u64 {
+    ? text.length == 0 or text.length > 16 { fail "a hex number has 1 to 16 digits" }
+    +sum = 0
+    *c : text { sum << 4 | (c -> digit) -> sum }
+    sum -> n
+}
+
+// Numbers as text: 42 -> decimal, then decimal.all. The text changes with the next number.
+#Decimal {
+    +digits:u8[20] = '0'
+    +first:u64 = 20
+    <- n:u64 {
+        +rest = n
+        20 -> first
+        * {
+            first - 1 -> first
+            (rest % 10 + '0') -> u8 -> digits[first]
+            rest / 10 -> rest
+            ? rest == 0 { leave }
+        }
+    }
+    all -> t:text { digits[first..20] -> t }
+}
+
+#Hex {
+    +digits:u8[16] = '0'
+    <- n:u64 {
+        *i : 16 {
+            +d = n >> (60 - i * 4) & 15
+            (d < 10 ? d + '0' ! d + 'a' - 10) -> u8 -> digits[i]
+        }
+    }
+    // All 16 digits, or as many as the last two of a byte
+    all -> t:text { digits[0..16] -> t }
+    byte -> t:text { digits[14..16] -> t }
+}
+
+test "comparing" {
+    must ((3, 9) -> max) == 9 and ((3, 9) -> min) == 3
+    must (-5 -> abs) == 5 and (5 -> abs) == 5
+    must (-9223372036854775808 -> abs) == 9223372036854775808
+    must (5, 1, 9) -> between
+    must not ((10, 1, 9) -> between)
+}
+
+test "calculating" {
+    must ((48, 36) -> gcd) == 12 and ((7, 0) -> gcd) == 7
+    must ((2, 10) -> power) == 1024 and ((3, 0) -> power) == 1 and ((10, 19) -> power) == 10000000000000000000
+    must (0 -> root) == 0 and (15 -> root) == 3 and (16 -> root) == 4 and (18446744073709551615 -> root) == 4294967295
+    must (0 -> ones) == 0 and (255 -> ones) == 8 and (18446744073709551615 -> ones) == 64
+    must (2 -> is_prime) and (97 -> is_prime) and not (1 -> is_prime) and not (91 -> is_prime)
+}
+
+test "text to numbers" {
+    must ("0" -> number) == 0 and ("18446744073709551615" -> number) == 18446744073709551615
+    must ("18446744073709551616" -> number ! 1) == 1
+    must ("" -> number ! 1) == 1 and ("4a" -> number ! 1) == 1
+    must ("-9223372036854775808" -> signed) == -9223372036854775808
+    must ("-9223372036854775809" -> signed ! 5) == 5 and ("12" -> signed) == 12
+    must ("fF" -> hex) == 255 and ("g" -> hex ! 1) == 1
+}
+
+test "numbers to text" {
+    +d = Decimal()
+    0 -> d
+    must d.all == "0"
+    18446744073709551615 -> d
+    must d.all == "18446744073709551615"
+    +h = Hex()
+    0xBEEF -> h
+    must h.all == "000000000000beef" and h.byte == "ef"
+}

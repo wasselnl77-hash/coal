@@ -1,0 +1,28 @@
+// Copies a file: copy FROM TO. How a file is opened follows from what the blueprint does with it.
+#Reader(file) {
+    +bytes:u8[65536] = 0
+    +got:u64 = 0
+    next -> more:bool {
+        file -> bytes -> got
+        got > 0 -> more
+    }
+    part -> t:text { bytes[0..got] -> t }
+}
+
+#Writer(file) <- text { text -> file }
+
+#Main(linux) {
+    +errors = Writer(linux @ 2)
+    ? linux.count != 2 {
+        "copy FROM TO\n" -> errors
+        !! 2
+    }
+    +from = Reader(linux @ linux.args[0]) ! why {
+        "cannot read: " -> errors
+        why -> errors
+        "\n" -> errors
+        !! 1
+    }
+    +to = Writer(linux @ linux.args[1])
+    * from.next { from.part -> to }
+}

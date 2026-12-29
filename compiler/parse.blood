@@ -4,10 +4,19 @@ namespace coal
 @derive(Copy, Eq, Show)
 pub enum Kind {
     // values
-    Num, Bool, Text, Name, Field, Index, Slice, At, Bin, Not, Apply, Make,
+    Num, Bool, Text, Name, Field, Index, Slice, At, Neg, Bin, Not, Apply, Make, Hand, Choose, Or, List, Tuple, Nothing,
+    // where something is sent
+    To,
     // statements
-    Create, End, Send, Settle, Loop, Forever, If, Wait, Halt, Block
+    Create, End, Send, Settle, Loop, While, Forever, If, Wait, Halt, Block, Leave, Next, Done, Fail, Must, Catch
 }
+
+/// What the brackets behind a target mean; kept in `Node.num` of a `To`.
+pub const TO_PLAIN: u64 = 0
+pub const TO_ITEM: u64 = 1
+pub const TO_PIECE: u64 = 2
+pub const TO_REST: u64 = 3
+pub const TO_ROW: u64 = 4
 
 pub struct Node {
     pub kind: Kind
@@ -15,6 +24,8 @@ pub struct Node {
     pub num: u64 = 0
     pub text: str = ""
     pub extra: str = ""
+    /// What `text` (or the type in `extra`) is called in the whole program, "" for nothing.
+    pub full: str = ""
     pub kids: Vec<u64> = []
 }
 
@@ -22,6 +33,8 @@ pub struct Param {
     pub name: str
     pub ty: str
     pub pos: u64
+    /// The number in `list:List[100]`.
+    pub size: Option<u64> = .None
 }
 
 /// `<- module { Name, Name }`
@@ -41,54 +54,86 @@ pub struct Reg {
     pub pos: u64
 }
 
+/// One kind of message a place takes. The main door has no name.
+pub struct Door {
+    pub name: str
+    pub pos: u64
+    pub inputs: Vec<Param>
+    pub output: Option<Param>
+    pub body: u64
+    pub stack: Option<u64>
+}
+
 pub struct Blueprint {
     pub name: str
     pub pos: u64
+    /// Name of the number in `#List[size]`, "" without one, and its value in this copy.
+    pub size: str
+    pub size_is: u64
     pub needs: Vec<Param>
     pub regs: Vec<Reg>
     /// Statements that run once, at creation.
     pub init: Vec<u64>
     pub init_stack: Option<u64>
-    /// What runs for every message.
-    pub input: Option<Param>
-    /// What the place answers.
-    pub output: Option<Param>
-    pub body: u64
-    pub body_stack: Option<u64>
+    pub doors: Vec<Door>
     /// Bytes that may wait here before they are sent off (`$queue`).
     pub queue: u64
 }
 
+/// `double <- x:u32 = x * 2`, or with a block that sends its answer.
 pub struct Calc {
     pub name: str
-    pub param: Param
-    pub body: u64
     pub pos: u64
+    pub inputs: Vec<Param>
+    pub output: Option<Param>
+    /// `body` is a block instead of a value.
+    pub block: bool
+    pub body: u64
+}
+
+/// `limit = 100` or `primes:u8 = [2, 3, 5]`
+pub struct Const {
+    pub name: str
+    pub pos: u64
+    pub ty: str
+    pub body: u64
+}
+
+/// `test "adds up" { }`
+pub struct Test {
+    pub name: str
+    pub pos: u64
+    pub body: u64
 }
 
 pub struct Ast {
     pub nodes: Vec<Node>
-    pub blueprints: Vec<Blueprint>
-    pub calcs: Vec<Calc>
-    pub imports: Vec<Import>
+    pub blueprints: Vec<Blueprint> = []
+    pub calcs: Vec<Calc> = []
+    pub consts: Vec<Const> = []
+    pub tests: Vec<Test> = []
+    pub imports: Vec<Import> = []
 }
 
-priv struct Parser {
+struct Parser {
     toks: Vec<Token>
     at: u64
     nodes: Vec<Node>
 }
 
-priv fn Parser.pos(p: Parser) -> u64 { p.toks[p.at].pos }
-priv fn Parser.is_kind(p: Parser, k: Tok) -> bool { p.toks[p.at].kind == k }
-priv fn Parser.sym(p: Parser, s: str) -> bool { p.toks[p.at].kind is .Sym && p.toks[p.at].text == s }
-priv fn Parser.sym_at(p: Parser, ahead: u64, s: str) -> bool {
+fn Parser.pos(p: Parser) -> u64 { p.toks[p.at].pos }
+fn Parser.is_kind(p: Parser, k: Tok) -> bool { p.toks[p.at].kind == k }
+fn Parser.kind_at(p: Parser, ahead: u64, k: Tok) -> bool { p.at + ahead < p.toks.len() && p.toks[p.at + ahead].kind == k }
+fn Parser.sym(p: Parser, s: str) -> bool { p.sym_at(0, s) }
+fn Parser.sym_at(p: Parser, ahead: u64, s: str) -> bool {
     let i = p.at + ahead
     i < p.toks.len() && p.toks[i].kind is .Sym && p.toks[i].text == s
 }
-priv fn Parser.no<T>(p: Parser, msg: str) -> T fails { Bad } { fail Bad { pos: p.pos(), msg: msg.clone() } }
+/// The symbol, but only when it continues this line.
+fn Parser.more(p: Parser, s: str) -> bool { p.sym(s) && !p.toks[p.at].first }
+fn Parser.no<T>(p: Parser, msg: str) -> T fails { Bad } { fail Bad { pos: p.pos(), msg: msg.clone() } }
 
-priv fn Parser.take(mut p: Parser, s: str) -> bool {
+fn Parser.take(mut p: Parser, s: str) -> bool {
     if p.sym(s) {
         p.at += 1
         return true
@@ -96,68 +141,62 @@ priv fn Parser.take(mut p: Parser, s: str) -> bool {
     false
 }
 
-priv fn Parser.need(mut p: Parser, s: str, why: str) fails { Bad } {
+fn Parser.need(mut p: Parser, s: str, why: str) fails { Bad } {
     if !p.take(s) { fail Bad { pos: p.pos(), msg: "expected $s $why" } }
 }
 
-priv fn Parser.name(mut p: Parser, why: str) -> str fails { Bad } {
+fn Parser.name(mut p: Parser, why: str) -> str fails { Bad } {
     if !p.is_kind(.Name) { fail Bad { pos: p.pos(), msg: "expected a name $why" } }
     let t = p.toks[p.at].text.clone()
     p.at += 1
     t
 }
 
-priv fn Parser.add(mut p: Parser, move n: Node) -> u64 {
+fn Parser.add(mut p: Parser, move n: Node) -> u64 {
     p.nodes.push(move n)
     p.nodes.len() - 1
 }
 
-priv fn Parser.param(mut p: Parser, why: str) -> Param fails { Bad } {
+/// `name`, `name:type` or `name:Type[size]`
+fn Parser.param(mut p: Parser, why: str) -> Param fails { Bad } {
     let pos = p.pos()
     let name = p.name(why)?
     let ty = ""
-    if p.take(":") { ty = p.name("for the type")? }
-    Param { name, ty, pos }
-}
-
-/// `name:type[count]`, all but the name optional; answers type and count, 0 for no count.
-priv fn Parser.shape(mut p: Parser) -> (str, u64) fails { Bad } {
-    let ty = ""
-    let count: u64 = 0
+    let size: Option<u64> = .None
     if p.take(":") {
         ty = p.name("for the type")?
-        if p.take("[") {
-            if !p.is_kind(.Num) || p.toks[p.at].num == 0 || p.toks[p.at].num > 16777216 {
-                fail Bad { pos: p.pos(), msg: "how many goes here, a number from 1 to 16777216" }
-            }
-            count = p.toks[p.at].num
+        if p.more("[") {
             p.at += 1
-            p.need("]", "after how many")?
+            size = .Some(p.expr(1)?)
+            p.need("]", "after the size")?
         }
     }
-    (ty, count)
+    Param { name, ty, pos, size }
 }
 
-/// `[index]` or `[from..to]` behind a value.
-priv fn Parser.picks(mut p: Parser, start: u64) -> u64 fails { Bad } {
-    let left = start
-    while p.sym("[") && !p.toks[p.at].first {
-        let pos = p.pos()
-        p.at += 1
-        let a = p.expr(1)?
-        if p.take("..") {
-            let b = p.expr(1)?
-            left = p.add(Node { kind: .Slice, pos, kids: [left, a, b] })
-        } else {
-            left = p.add(Node { kind: .Index, pos, kids: [left, a] })
+/// What comes in: nothing, one thing, or several in ( ).
+fn Parser.inputs(mut p: Parser) -> Vec<Param> fails { Bad } {
+    let out: Vec<Param> = []
+    if p.take("(") {
+        while !p.sym(")") {
+            out.push(p.param("for what comes in")?)
+            if !p.take(",") { break }
         }
-        p.need("]", "to close the bracket")?
+        p.need(")", "after what comes in")?
+        return out
     }
-    left
+    if p.is_kind(.Name) { out.push(p.param("for what comes in")?) }
+    out
+}
+
+/// `-> name:type` behind what comes in.
+fn Parser.answer(mut p: Parser) -> Option<Param> fails { Bad } {
+    if p.take("->") { return .Some(p.param("of the answer")?) }
+    .None
 }
 
 /// `$stack:128 $heap:0 $queue:4096`; answers the stack limit and the queue size.
-priv fn Parser.costs(mut p: Parser) -> (Option<u64>, Option<u64>) fails { Bad } {
+fn Parser.costs(mut p: Parser) -> (Option<u64>, Option<u64>) fails { Bad } {
     let stack: Option<u64> = .None
     let queue: Option<u64> = .None
     while p.take("$$") {
@@ -177,7 +216,7 @@ priv fn Parser.costs(mut p: Parser) -> (Option<u64>, Option<u64>) fails { Bad } 
     (stack, queue)
 }
 
-priv fn type_bits(name: str) -> u64 {
+pub fn type_bits(name: str) -> u64 {
     if name == "u8" { return 8 }
     if name == "u16" { return 16 }
     if name == "u32" { return 32 }
@@ -185,7 +224,15 @@ priv fn type_bits(name: str) -> u64 {
     0
 }
 
-priv fn prec(op: str) -> u64 {
+pub fn signed_bits(name: str) -> u64 {
+    if name == "i8" { return 8 }
+    if name == "i16" { return 16 }
+    if name == "i32" { return 32 }
+    if name == "i64" { return 64 }
+    0
+}
+
+pub fn prec(op: str) -> u64 {
     if op == "or" { return 1 }
     if op == "and" { return 2 }
     if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" { return 3 }
@@ -198,7 +245,55 @@ priv fn prec(op: str) -> u64 {
     0
 }
 
-priv fn Parser.primary(mut p: Parser) -> u64 fails { Bad } {
+/// Whether `Name(` or `Name[size](` starts here: something new is made.
+fn Parser.makes(p: Parser) -> bool {
+    if !p.is_kind(.Name) { return false }
+    let c = p.toks[p.at].text.byte(0)
+    if c < 'A' || c > 'Z' { return false }
+    if p.sym_at(1, "(") { return true }
+    if !p.sym_at(1, "[") { return false }
+    let deep: u64 = 0
+    let i: u64 = 1
+    while p.at + i < p.toks.len() {
+        if p.sym_at(i, "[") { deep += 1 }
+        if p.sym_at(i, "]") {
+            deep -= 1
+            if deep == 0 { return p.sym_at(i + 1, "(") }
+        }
+        if p.toks[p.at + i].first { return false }
+        i += 1
+    }
+    false
+}
+
+/// `Name[size](a, => b)`: the size, if there is one, is the last kid and `num` is 1.
+fn Parser.make(mut p: Parser) -> u64 fails { Bad } {
+    let pos = p.pos()
+    let text = p.name("")?
+    let size: Option<u64> = .None
+    if p.take("[") {
+        size = .Some(p.expr(1)?)
+        p.need("]", "after the size")?
+    }
+    p.need("(", "and what the place is handed")?
+    let kids: Vec<u64> = []
+    while !p.sym(")") {
+        let at = p.pos()
+        if p.take("=>") {
+            let given = p.expr(1)?
+            kids.push(p.add(Node { kind: .Hand, pos: at, kids: [given] }))
+        } else {
+            kids.push(p.value(true)?)
+        }
+        if !p.take(",") { break }
+    }
+    p.need(")", "after what the place is handed")?
+    let num: u64 = if size.is_some() { 1 } else { 0 }
+    if size is .Some(s) { kids.push(s) }
+    p.add(Node { kind: .Make, pos, num, text, kids })
+}
+
+fn Parser.primary(mut p: Parser) -> u64 fails { Bad } {
     let pos = p.pos()
     let left: u64 = 0
     if p.is_kind(.Num) {
@@ -209,25 +304,57 @@ priv fn Parser.primary(mut p: Parser) -> u64 fails { Bad } {
         let text = p.toks[p.at].text.clone()
         p.at += 1
         left = p.add(Node { kind: .Text, pos, text })
+    } else if p.makes() {
+        return p.make()?
     } else if p.is_kind(.Name) {
         let text = p.name("")?
         if text == "true" || text == "false" {
             let num: u64 = if text == "true" { 1 } else { 0 }
             left = p.add(Node { kind: .Bool, pos, num })
-        } else if p.take(".") {
-            let extra = p.name("after the dot")?
-            left = p.add(Node { kind: .Field, pos, text, extra })
         } else {
             left = p.add(Node { kind: .Name, pos, text })
         }
     } else if p.take("(") {
-        left = p.value()?
+        left = p.value(true)?
+        if p.sym(",") {
+            let kids: Vec<u64> = [left]
+            while p.take(",") { kids.push(p.value(true)?) }
+            left = p.add(Node { kind: .Tuple, pos, kids })
+        }
         p.need(")", "to close the bracket")?
+    } else if p.take("[") {
+        let kids: Vec<u64> = []
+        while !p.sym("]") {
+            kids.push(p.expr(1)?)
+            if !p.take(",") { break }
+        }
+        p.need("]", "to close the list")?
+        return p.add(Node { kind: .List, pos, kids })
+    } else if p.take("-") {
+        let inner = p.primary()?
+        return p.add(Node { kind: .Neg, pos, kids: [inner] })
     } else {
         fail Bad { pos, msg: "expected a value here" }
     }
-    left = p.picks(left)?
-    if p.sym("@") && !p.toks[p.at].first {
+    while p.more("[") || p.more(".") {
+        let at = p.pos()
+        if p.take(".") {
+            let extra = p.name("after the dot")?
+            left = p.add(Node { kind: .Field, pos: at, extra, kids: [left] })
+            continue
+        }
+        p.at += 1
+        let a = p.expr(1)?
+        if p.take("..") {
+            let kids: Vec<u64> = [left, a]
+            if !p.sym("]") { kids.push(p.expr(1)?) }
+            left = p.add(Node { kind: .Slice, pos: at, kids })
+        } else {
+            left = p.add(Node { kind: .Index, pos: at, kids: [left, a] })
+        }
+        p.need("]", "to close the bracket")?
+    }
+    if p.more("@") {
         p.at += 1
         let addr = p.primary()?
         left = p.add(Node { kind: .At, pos, kids: [left, addr] })
@@ -235,7 +362,7 @@ priv fn Parser.primary(mut p: Parser) -> u64 fails { Bad } {
     left
 }
 
-priv fn Parser.expr(mut p: Parser, min: u64) -> u64 fails { Bad } {
+fn Parser.expr(mut p: Parser, min: u64) -> u64 fails { Bad } {
     let pos = p.pos()
     let left: u64 = 0
     if p.is_kind(.Name) && p.toks[p.at].text == "not" {
@@ -260,19 +387,80 @@ priv fn Parser.expr(mut p: Parser, min: u64) -> u64 fails { Bad } {
     left
 }
 
-/// `value -> calc -> calc`, used where a value is wanted.
-priv fn Parser.value(mut p: Parser) -> u64 fails { Bad } {
+/// `x`, or `x > 3 ? a ! b`
+fn Parser.choice(mut p: Parser) -> u64 fails { Bad } {
     let left = p.expr(1)?
-    while p.sym("->") {
+    if !p.more("?") { return left }
+    let pos = p.pos()
+    p.at += 1
+    let yes = p.expr(1)?
+    p.need("!", "and what it is otherwise")?
+    let no = p.choice()?
+    p.add(Node { kind: .Choose, pos, kids: [left, yes, no] })
+}
+
+/// `! {` or `! why {` starts a block for failures, anything else behind `!` is a value.
+fn Parser.catches(p: Parser) -> bool {
+    p.more("!") && (p.sym_at(1, "{") || (p.kind_at(1, .Name) && p.sym_at(2, "{")))
+}
+
+fn Parser.target(mut p: Parser) -> u64 fails { Bad } {
+    let pos = p.pos()
+    let text = p.name("of the place it goes to")?
+    let extra = ""
+    let num = TO_PLAIN
+    let kids: Vec<u64> = []
+    if p.more("[") {
+        p.at += 1
+        num = TO_ITEM
+        kids.push(p.expr(1)?)
+        if p.take("..") {
+            num = TO_REST
+            if !p.sym("]") {
+                num = TO_PIECE
+                kids.push(p.expr(1)?)
+            }
+        }
+        p.need("]", "to close the bracket")?
+    }
+    if p.more(".") {
+        p.at += 1
+        extra = p.name("after the dot")?
+        if p.more("[") {
+            if num != TO_PLAIN { return p.no("one pair of brackets is enough here")? }
+            p.at += 1
+            num = TO_ROW
+            kids.push(p.expr(1)?)
+            p.need("]", "to close the bracket")?
+        }
+    }
+    p.add(Node { kind: .To, pos, num, text, extra, kids })
+}
+
+/// `value -> calc -> calc ! instead`, used where a value is wanted.
+fn Parser.value(mut p: Parser, or: bool) -> u64 fails { Bad } {
+    let left = p.choice()?
+    if or { left = p.otherwise(left)? }
+    while p.more("->") {
         let pos = p.pos()
         p.at += 1
-        let text = p.name("of a calculation or a place that answers")?
-        left = p.add(Node { kind: .Apply, pos, text, kids: [left] })
+        let to = p.target()?
+        left = p.add(Node { kind: .Apply, pos, kids: [left, to] })
+        if or { left = p.otherwise(left)? }
     }
     left
 }
 
-priv fn Parser.block(mut p: Parser) -> u64 fails { Bad } {
+/// `x ! 0`: what counts when x fails.
+fn Parser.otherwise(mut p: Parser, left: u64) -> u64 fails { Bad } {
+    if !p.more("!") || p.catches() { return left }
+    let pos = p.pos()
+    p.at += 1
+    let instead = p.expr(1)?
+    p.add(Node { kind: .Or, pos, kids: [left, instead] })
+}
+
+fn Parser.block(mut p: Parser) -> u64 fails { Bad } {
     let pos = p.pos()
     p.need("{", "to open a block")?
     let kids: Vec<u64> = []
@@ -285,58 +473,95 @@ priv fn Parser.block(mut p: Parser) -> u64 fails { Bad } {
     p.add(Node { kind: .Block, pos, kids })
 }
 
-priv fn Parser.line_end(p: Parser) fails { Bad } {
+fn Parser.line_end(p: Parser) fails { Bad } {
     if !p.sym("}") && !p.toks[p.at].first {
         fail Bad { pos: p.pos(), msg: "a new statement needs its own line" }
     }
 }
 
-priv fn Parser.statement(mut p: Parser) -> u64 fails { Bad } {
+/// Wraps `inner` when `! why { }` follows it.
+fn Parser.caught(mut p: Parser, inner: u64) -> u64 fails { Bad } {
+    if !p.catches() { return inner }
     let pos = p.pos()
-    if p.take("+") {
-        let text = p.name("of what you create")?
-        let shape = p.shape()?
-        let extra = shape.0.clone()
-        let count = shape.1
-        p.need("=", "after the name")?
-        let from = p.pos()
-        let kid: u64 = 0
-        if p.is_kind(.Name) && p.sym_at(1, "(") {
-            let made = p.name("")?
-            p.at += 1
-            let args: Vec<u64> = []
-            while !p.sym(")") {
-                args.push(p.expr(1)?)
-                if !p.take(",") { break }
-            }
-            p.need(")", "after what the place is handed")?
-            kid = p.add(Node { kind: .Make, pos: from, text: made, kids: args })
-        } else {
-            kid = p.value()?
-        }
-        return p.add(Node { kind: .Create, pos, num: count, text, extra, kids: [kid] })
+    p.at += 1
+    let text = ""
+    if p.is_kind(.Name) { text = p.name("")? }
+    let body = p.block()?
+    p.add(Node { kind: .Catch, pos, text, kids: [inner, body] })
+}
+
+fn Parser.create(mut p: Parser, pos: u64) -> u64 fails { Bad } {
+    let text = p.name("of what you create")?
+    let shape = p.param_rest()?
+    let kids: Vec<u64> = []
+    if p.take("=") {
+        kids.push(p.value(true)?)
+    } else {
+        // `+programs:Program[500]` is a group nobody is in yet.
+        if shape.1.is_none() { return p.no("expected = and what it starts with")? }
+        kids.push(p.add(Node { kind: .Nothing, pos }))
     }
-    if p.take("-") {
+    let num: u64 = if shape.1.is_some() { 1 } else { 0 }
+    if shape.1 is .Some(s) { kids.push(s) }
+    let made = p.add(Node { kind: .Create, pos, num, text, extra: shape.0.clone(), kids })
+    p.caught(made)?
+}
+
+/// `:type[count]` behind a name; `[]` lets the list decide how many.
+fn Parser.param_rest(mut p: Parser) -> (str, Option<u64>) fails { Bad } {
+    let ty = ""
+    let size: Option<u64> = .None
+    if p.take(":") {
+        ty = p.name("for the type")?
+        if p.take("[") {
+            if p.sym("]") { size = .Some(p.add(Node { kind: .Nothing, pos: p.pos() })) }
+            else { size = .Some(p.expr(1)?) }
+            p.need("]", "after how many")?
+        }
+    }
+    (ty, size)
+}
+
+fn Parser.alone(p: Parser) -> bool { p.at + 1 >= p.toks.len() || p.toks[p.at + 1].first || p.sym_at(1, "}") }
+
+fn Parser.statement(mut p: Parser) -> u64 fails { Bad } {
+    let pos = p.pos()
+    if p.take("+") { return p.create(pos)? }
+    // `-x` ends x, but `-1 -> y` sends a number.
+    if p.sym("-") && !p.kind_at(1, .Num) {
+        p.at += 1
         let text = p.name("of the place that ends")?
-        return p.add(Node { kind: .End, pos, text })
+        let kids: Vec<u64> = []
+        if p.more("[") {
+            p.at += 1
+            kids.push(p.expr(1)?)
+            p.need("]", "to close the bracket")?
+        }
+        return p.add(Node { kind: .End, pos, text, kids })
     }
     if p.take("*") {
         if p.sym("{") {
             let body = p.block()?
             return p.add(Node { kind: .Forever, pos, kids: [body] })
         }
+        if !(p.is_kind(.Name) && p.sym_at(1, ":")) {
+            let cond = p.value(false)?
+            let body = p.block()?
+            return p.add(Node { kind: .While, pos, kids: [cond, body] })
+        }
         let text = p.name("for each item")?
-        p.need(":", "before the list")?
-        let list = p.expr(1)?
-        let body = p.block()?
-        return p.add(Node { kind: .Loop, pos, text, kids: [list, body] })
+        p.at += 1
+        let kids: Vec<u64> = [p.expr(1)?]
+        if p.take("..") { kids.push(p.expr(1)?) }
+        kids.push(p.block()?)
+        return p.add(Node { kind: .Loop, pos, text, kids })
     }
     if p.take("??") {
-        let cond = p.expr(1)?
+        let cond = p.value(false)?
         return p.add(Node { kind: .Wait, pos, kids: [cond] })
     }
     if p.take("?") {
-        let cond = p.expr(1)?
+        let cond = p.value(false)?
         let kids: Vec<u64> = [cond]
         kids.push(p.block()?)
         if p.take("!") {
@@ -351,78 +576,128 @@ priv fn Parser.statement(mut p: Parser) -> u64 fails { Bad } {
         }
         return p.add(Node { kind: .If, pos, kids })
     }
-    if p.take("!!") { return p.add(Node { kind: .Halt, pos }) }
+    if p.take("!!") {
+        let kids: Vec<u64> = []
+        if !p.toks[p.at].first && !p.sym("}") { kids.push(p.expr(1)?) }
+        return p.add(Node { kind: .Halt, pos, kids })
+    }
     if p.take("<~") {
         let text = p.name("of the place to wait for")?
-        if p.sym("!") { return p.no("catching failures with ! is not built yet")? }
-        return p.add(Node { kind: .Settle, pos, text })
+        let s = p.add(Node { kind: .Settle, pos, text })
+        return p.caught(s)?
     }
-    if p.is_kind(.Name) && p.toks[p.at].text == "fail" { fail Bad { pos, msg: "fail is not built yet" } }
-
-    let left = p.expr(1)?
-    if p.sym("=>") { return p.no("handing places over (=>) is not built yet")? }
+    if p.is_kind(.Name) {
+        let word = p.toks[p.at].text.clone()
+        if p.alone() && (word == "leave" || word == "next" || word == "done" || word == "fail") {
+            p.at += 1
+            let kind: Kind = if word == "leave" { .Leave } else if word == "next" { .Next } else if word == "done" { .Done } else { .Fail }
+            return p.add(Node { kind, pos })
+        }
+        let value_next = p.kind_at(1, .Name) || p.kind_at(1, .Text) || p.kind_at(1, .Num) || p.sym_at(1, "(") || (word == "must" && p.sym_at(1, "-"))
+        if word == "fail" && value_next {
+            p.at += 1
+            let why = p.expr(1)?
+            return p.add(Node { kind: .Fail, pos, kids: [why] })
+        }
+        if word == "must" && value_next {
+            p.at += 1
+            let cond = p.value(false)?
+            return p.add(Node { kind: .Must, pos, kids: [cond] })
+        }
+    }
+    let left: u64 = 0
+    if p.sym("->") || p.sym("~>") { left = p.add(Node { kind: .Nothing, pos }) }
+    else {
+        left = p.choice()?
+        left = p.otherwise(left)?
+    }
+    if p.sym("=>") { return p.no("=> goes in front of what a new place gets for good: +a = A(=> b)")? }
     if p.sym("=") { return p.no("there is no assignment, send the new value instead: value -> name")? }
     if !p.sym("->") && !p.sym("~>") { return p.no("this value goes nowhere, send it with ->")? }
     while p.sym("->") || p.sym("~>") {
         let num: u64 = if p.sym("~>") { 1 } else { 0 }
+        let arrow = p.pos()
         p.at += 1
-        let to = p.pos()
-        let text = p.name("of the place it goes to")?
-        let extra = ""
-        if p.take(".") { extra = p.name("after the dot")? }
-        let index: Option<u64> = .None
-        if p.sym("[") && !p.toks[p.at].first {
-            p.at += 1
-            index = .Some(p.expr(1)?)
-            p.need("]", "to close the bracket")?
-        }
-        if p.sym("->") || p.sym("~>") {
-            if num == 1 { fail Bad { pos: to, msg: "nothing comes back from ~>, so nothing can be sent on" } }
-            if extra != "" || index.is_some() { fail Bad { pos: to, msg: "a register gives nothing back, so nothing can be sent on" } }
-            left = p.add(Node { kind: .Apply, pos: to, text, kids: [left] })
+        let to = p.target()?
+        let or = p.more("!") && !p.catches()
+        if p.more("->") || p.more("~>") || or {
+            if num == 1 { fail Bad { pos: arrow, msg: "nothing comes back from ~>, so nothing can be sent on" } }
+            left = p.add(Node { kind: .Apply, pos: arrow, kids: [left, to] })
+            left = p.otherwise(left)?
         } else {
-            if p.sym("!") { return p.no("catching failures with ! is not built yet")? }
-            let kids: Vec<u64> = [left]
-            if index is .Some(i) { kids.push(i) }
-            return p.add(Node { kind: .Send, pos: to, num, text, extra, kids })
+            let s = p.add(Node { kind: .Send, pos: p.nodes[to].pos, num, kids: [left, to] })
+            return p.caught(s)?
         }
     }
     p.no("expected a place after ->")?
 }
 
 /// `data:u8[4] -> @0`: a name, maybe a type and a count, an arrow and an address.
-priv fn Parser.at_register(p: Parser) -> bool {
+fn Parser.at_register(p: Parser) -> bool {
     if !p.is_kind(.Name) { return false }
     let skip: u64 = if p.sym_at(1, ":") { 3 } else { 1 }
     if skip == 3 && p.sym_at(3, "[") { skip = 6 }
     (p.sym_at(skip, "->") || p.sym_at(skip, "<-")) && p.sym_at(skip + 1, "@")
 }
 
-priv fn Parser.register(mut p: Parser) -> Reg fails { Bad } {
+fn Parser.register(mut p: Parser) -> Reg fails { Bad } {
     let pos = p.pos()
     let name = p.name("")?
-    let shape = p.shape()?
-    let bits: u64 = if shape.0 == "" { 8 } else { type_bits(shape.0) }
-    if bits == 0 { fail Bad { pos, msg: "a register is u8, u16, u32 or u64" } }
+    let bits: u64 = 8
+    let count: u64 = 1
+    if p.take(":") {
+        bits = type_bits(p.name("for the type")?)
+        if bits == 0 { fail Bad { pos, msg: "a register is u8, u16, u32 or u64" } }
+        if p.take("[") {
+            if !p.is_kind(.Num) || p.toks[p.at].num == 0 || p.toks[p.at].num > 16777216 {
+                fail Bad { pos: p.pos(), msg: "how many goes here, a number from 1 to 16777216" }
+            }
+            count = p.toks[p.at].num
+            p.at += 1
+            p.need("]", "after how many")?
+        }
+    }
     let readable = p.sym("<-")
     p.at += 2
     if !p.is_kind(.Num) { return p.no("a register needs a number as address")? }
     let offset = p.toks[p.at].num
     p.at += 1
-    Reg { name, count: if shape.1 == 0 { 1 } else { shape.1 }, bits, readable, offset, pos }
+    Reg { name, count, bits, readable, offset, pos }
 }
 
-/// `-> name:type` behind what comes in.
-priv fn Parser.answer(mut p: Parser) -> Option<Param> fails { Bad } {
-    if p.take("->") { return .Some(p.param("of the answer")?) }
-    .None
+/// `name <- ... { }` or `name -> answer:type { }`; a plain send is never followed by a block.
+fn Parser.at_door(p: Parser) -> bool {
+    if p.sym("<-") { return true }
+    if !p.is_kind(.Name) { return false }
+    if p.sym_at(1, "<-") { return true }
+    if !p.sym_at(1, "->") || !p.kind_at(2, .Name) { return false }
+    let skip: u64 = if p.sym_at(3, ":") { 5 } else { 3 }
+    (p.sym_at(skip, "{") || p.sym_at(skip, "$$")) && !p.toks[p.at + skip].first
 }
 
-priv fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
+fn Parser.door(mut p: Parser, mut queue: u64) -> Door fails { Bad } {
+    let pos = p.pos()
+    let name = ""
+    if p.is_kind(.Name) { name = p.name("")? }
+    let inputs: Vec<Param> = []
+    if p.take("<-") { inputs = p.inputs()? }
+    let output = p.answer()?
+    let costs = p.costs()?
+    if costs.1 is .Some(q) { queue = q }
+    let body = p.block()?
+    Door { name, pos, inputs, output, body, stack: costs.0 }
+}
+
+fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
     let pos = p.pos()
     let name = p.name("for the blueprint")?
     let c = name.byte(0)
     if c < 'A' || c > 'Z' { fail Bad { pos, msg: "blueprint names start with a capital letter" } }
+    let size = ""
+    if p.take("[") {
+        size = p.name("for the size")?
+        p.need("]", "after the size")?
+    }
     let needs: Vec<Param> = []
     if p.take("(") {
         while !p.sym(")") {
@@ -431,46 +706,36 @@ priv fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
         }
         p.need(")", "after what it needs")?
     }
-    let regs: Vec<Reg> = []
-    let init: Vec<u64> = []
-    let input: Option<Param> = .None
-    let output: Option<Param> = .None
-    let body: u64 = 0
-    let body_stack: Option<u64> = .None
-    let queue: u64 = 4096
-    if p.take("<-") {
-        input = .Some(p.param("for what comes in")?)
-        output = p.answer()?
-        let costs = p.costs()?
-        body_stack = costs.0
-        if costs.1 is .Some(q) { queue = q }
-        body = p.block()?
-        return Blueprint { name, pos, needs, regs, init, init_stack: .None, input, output, body, body_stack, queue }
+    let b = Blueprint { name, pos, size, size_is: 0, needs, regs: [], init: [], init_stack: .None, doors: [], queue: 4096 }
+    if p.sym("<-") {
+        let q = b.queue
+        b.doors.push(p.door(mut q)?)
+        b.queue = q
+        return b
     }
     let first_costs = p.costs()?
-    let init_stack = first_costs.0
-    if first_costs.1 is .Some(q) { queue = q }
+    b.init_stack = first_costs.0
+    if first_costs.1 is .Some(q) { b.queue = q }
     p.need("{", "to open the blueprint")?
     while !p.sym("}") {
         if p.is_kind(.End) { fail Bad { pos, msg: "this blueprint is never closed, a } is missing" } }
         if p.at_register() {
-            regs.push(p.register()?)
-        } else if p.sym("<-") {
-            if input.is_some() { return p.no("a place can only take one kind of message for now")? }
-            p.at += 1
-            input = .Some(p.param("for what comes in")?)
-            output = p.answer()?
-            let costs = p.costs()?
-            body_stack = costs.0
-            if costs.1 is .Some(q) { queue = q }
-            body = p.block()?
+            b.regs.push(p.register()?)
+        } else if p.at_door() {
+            let q = b.queue
+            let d = p.door(mut q)?
+            b.queue = q
+            for other in b.doors {
+                if other.name == d.name { fail Bad { pos: d.pos, msg: if d.name == "" { "there is already a <- without a name" } else { "there are two ways in called ${d.name}" } } }
+            }
+            b.doors.push(move d)
         } else {
-            init.push(p.statement()?)
+            b.init.push(p.statement()?)
         }
         p.line_end()?
     }
     p.at += 1
-    Blueprint { name, pos, needs, regs, init, init_stack, input, output, body, body_stack, queue }
+    b
 }
 
 /// Every position in the tree is counted from `base`, so several files can share one numbering.
@@ -478,23 +743,29 @@ pub fn parse(src: str, base: u64 = 0) -> Ast fails { Bad } {
     parse_at(src, base) catch { Bad { pos, msg } => fail Bad { pos: if pos < base { pos + base } else { pos }, msg } }
 }
 
-priv fn parse_at(src: str, base: u64) -> Ast fails { Bad } {
+fn Ast.known(a: Ast, name: str) -> bool {
+    for b in a.blueprints { if b.name == name { return true } }
+    for c in a.calcs { if c.name == name { return true } }
+    for c in a.consts { if c.name == name { return true } }
+    false
+}
+
+fn parse_at(src: str, base: u64) -> Ast fails { Bad } {
     let p = Parser { toks: lex(src)?, at: 0, nodes: [] }
     for i in 0..p.toks.len() { p.toks[i].pos += base }
-    let blueprints: Vec<Blueprint> = []
-    let calcs: Vec<Calc> = []
-    let imports: Vec<Import> = []
+    let a = Ast { nodes: [] }
     while !p.is_kind(.End) {
         let pos = p.pos()
         if p.take("#") {
             let b = p.blueprint()?
-            for other in blueprints {
-                if other.name == b.name { fail Bad { pos, msg: "there are two blueprints with this name" } }
+            if a.known(b.name) { fail Bad { pos, msg: "there are two things called ${b.name}" } }
+            for w in OWN_WORDS {
+                if same_lowered(b.name, w) { fail Bad { pos, msg: "$w already is a word of the language, so ${b.name} needs another name" } }
             }
-            blueprints.push(move b)
+            a.blueprints.push(move b)
         } else if p.take("<-") {
             let module = p.name("of the module")?
-            if p.sym("@") { return p.no("imports from the internet are not built yet")? }
+            if p.sym("@") { return p.no("Coal does not load code from the internet, put the file next to yours")? }
             let names: Vec<(str, u64)> = []
             p.need("{", "and the names you want from it")?
             while !p.sym("}") {
@@ -503,19 +774,37 @@ priv fn parse_at(src: str, base: u64) -> Ast fails { Bad } {
                 if !p.take(",") { break }
             }
             p.need("}", "after the names")?
-            imports.push(Import { module, names, pos })
+            a.imports.push(Import { module, names, pos })
+        } else if p.is_kind(.Name) && p.toks[p.at].text == "test" && p.kind_at(1, .Text) {
+            p.at += 1
+            let name = p.toks[p.at].text.clone()
+            p.at += 1
+            a.tests.push(Test { name, pos, body: p.block()? })
         } else {
             let name = p.name("of a calculation, or # for a blueprint")?
-            p.need("<-", "and what comes in")?
-            let param = p.param("for what comes in")?
-            p.need("=", "and the calculation")?
-            let body = p.value()?
-            for other in calcs {
-                if other.name == name { fail Bad { pos, msg: "there are two calculations with this name" } }
+            if a.known(name) { fail Bad { pos, msg: "there are two things called $name" } }
+            if p.sym("=") || p.sym(":") {
+                let ty = ""
+                if p.take(":") { ty = p.name("for the type")? }
+                p.need("=", "and what it stands for")?
+                a.consts.push(Const { name, pos, ty, body: p.choice()? })
+            } else {
+                p.need("<-", "and what comes in")?
+                let inputs = p.inputs()?
+                let output = p.answer()?
+                let block = p.sym("{")
+                let body: u64 = 0
+                if block {
+                    body = p.block()?
+                } else {
+                    p.need("=", "and the calculation")?
+                    body = p.value(true)?
+                }
+                a.calcs.push(Calc { name, pos, inputs, output, block, body })
             }
-            calcs.push(Calc { name, param, body, pos })
         }
         if !p.toks[p.at].first { return p.no("this needs its own line")? }
     }
-    Ast { nodes: std.mem.take(mut p.nodes), blueprints, calcs, imports }
+    a.nodes = std.mem.take(mut p.nodes)
+    a
 }

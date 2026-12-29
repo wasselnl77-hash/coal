@@ -1,0 +1,143 @@
+// Checksums and hashes. All of them take data in pieces: "a" -> h, "b" -> h, then h.now
+
+// Fast, for tables. FNV-1a, 64 bits
+#Quick {
+    +h:u64 = 14695981039346656037
+    <- text { *b : text { (h ^ b) * 1099511628211 -> h } }
+    now -> r:u64 { h -> r }
+    clear <- { 14695981039346656037 -> h }
+}
+
+// Finds broken data. The CRC-32 of zip, png and Ethernet
+#Crc32 {
+    +table:u32[256] = 0
+    +c:u32 = 0xFFFFFFFF
+    *i : 256 {
+        +x:u32 = i -> u32
+        *k : 8 { x & 1 == 1 ? x >> 1 ^ 0xEDB88320 ! x >> 1 -> x }
+        x -> table[i]
+    }
+    <- text { *b : text { table[(c ^ b) & 255] ^ c >> 8 -> c } }
+    now -> r:u32 { c ^ 0xFFFFFFFF -> r }
+    clear <- { 0xFFFFFFFF -> c }
+}
+
+rounds:u32 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+starts:u32 = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+turn <- (x:u32, by:u32) = x >> by | x << (32 - by)
+
+// SHA-256, the one for downloads and signatures. After `finish`, the 32 bytes are in `now`.
+#Sha256 {
+    +h:u32[8] = 0
+    +block:u8[64] = 0
+    +used:u64 = 0
+    +total:u64 = 0
+    +out:u8[32] = 0
+    *i : 8 { starts[i] -> h[i] }
+
+    mix <- {
+        +w:u32[64] = 0
+        *i : 16 {
+            +k = i * 4
+            (block[k] -> u32) << 24 | (block[k + 1] -> u32) << 16 | (block[k + 2] -> u32) << 8 | block[k + 3] -> w[i]
+        }
+        *i : 16..64 {
+            +a = w[i - 15]
+            +b = w[i - 2]
+            +s0 = ((a, 7) -> turn) ^ ((a, 18) -> turn) ^ a >> 3
+            +s1 = ((b, 17) -> turn) ^ ((b, 19) -> turn) ^ b >> 10
+            w[i - 16] + s0 + w[i - 7] + s1 -> w[i]
+        }
+        +a = h[0]
+        +b = h[1]
+        +c = h[2]
+        +d = h[3]
+        +e = h[4]
+        +f = h[5]
+        +g = h[6]
+        +z = h[7]
+        *i : 64 {
+            +s1 = ((e, 6) -> turn) ^ ((e, 11) -> turn) ^ ((e, 25) -> turn)
+            +t1 = z + s1 + (e & f ^ (e ^ 0xFFFFFFFF) & g) + rounds[i] + w[i]
+            +s0 = ((a, 2) -> turn) ^ ((a, 13) -> turn) ^ ((a, 22) -> turn)
+            +t2 = s0 + (a & b ^ a & c ^ b & c)
+            g -> z
+            f -> g
+            e -> f
+            d + t1 -> e
+            c -> d
+            b -> c
+            a -> b
+            t1 + t2 -> a
+        }
+        h[0] + a -> h[0]
+        h[1] + b -> h[1]
+        h[2] + c -> h[2]
+        h[3] + d -> h[3]
+        h[4] + e -> h[4]
+        h[5] + f -> h[5]
+        h[6] + g -> h[6]
+        h[7] + z -> h[7]
+        0 -> used
+    }
+    <- text {
+        total + text.length -> total
+        *b : text {
+            b -> block[used]
+            used + 1 -> used
+            ? used == 64 { -> mix }
+        }
+    }
+    finish <- {
+        0x80 -> block[used]
+        used + 1 -> used
+        ? used > 56 {
+            *i : used..64 { 0 -> block[i] }
+            -> mix
+        }
+        *i : used..56 { 0 -> block[i] }
+        *i : 8 { total * 8 >> (56 - i * 8) -> u8 -> block[56 + i] }
+        -> mix
+        *i : 32 { h[i / 4] >> (24 - i % 4 * 8) -> u8 -> out[i] }
+    }
+    now -> t:text { out[0..32] -> t }
+}
+
+test "quick" {
+    +q = Quick()
+    must q.now == 14695981039346656037
+    "a" -> q
+    must q.now == 0xaf63dc4c8601ec8c
+}
+
+test "crc32" {
+    +c = Crc32()
+    "1234" -> c
+    "56789" -> c
+    must c.now == 0xCBF43926
+}
+
+test "sha256" {
+    +s = Sha256()
+    -> s.finish
+    must s.now[0] == 0xe3 and s.now[1] == 0xb0 and s.now[31] == 0x55
+    +t = Sha256()
+    "abc" -> t
+    -> t.finish
+    must t.now[0] == 0xba and t.now[1] == 0x78 and t.now[30] == 0x15 and t.now[31] == 0xad
+    // 56 letters, so the length needs a block of its own
+    +u = Sha256()
+    "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" -> u
+    -> u.finish
+    must u.now[0] == 0x24 and u.now[1] == 0x8d and u.now[31] == 0xc1
+}

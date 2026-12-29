@@ -1,0 +1,312 @@
+// What the language promises, checked by programs. Run with: coal test tests/language.coal
+
+limit = 100
+minus = -7
+name = "coal"
+half = limit / 2
+primes:u8 = [2, 3, 5, 7, 11]
+words = ["one", "two", "three"]
+steps = [-1, 0, 1]
+
+max <- (a:u64, b:u64) = a > b ? a ! b
+middle <- text = text[1..text.length - 1]
+sign <- x:i64 = x < 0 ? -1 ! x > 0 ? 1 ! 0
+
+gcd <- (a:u64, b:u64) -> r:u64 {
+    +x = a
+    +y = b
+    * y != 0 {
+        +rest = x % y
+        y -> x
+        rest -> y
+    }
+    x -> r
+}
+
+digit <- c:u8 -> n:u64 {
+    ? c < '0' or c > '9' { fail "this is not a digit" }
+    c - '0' -> n
+}
+
+number <- text -> n:u64 {
+    ? text.length == 0 { fail "there is nothing here" }
+    +sum = 0
+    *c : text { sum * 10 + (c -> digit) -> sum }
+    sum -> n
+}
+
+#Counter {
+    +n:u64 = 0
+    <- x:u64 { n + x -> n }
+    now -> r:u64 { n -> r }
+    clear <- { 0 -> n }
+    twice <- x:u64 {
+        n + x * 2 -> n
+    }
+    // One door may use another one of the same place.
+    both <- x:u64 {
+        x -> twice
+        x -> twice
+    }
+}
+
+#Line[size] {
+    +bytes:u8[size] = 0
+    +used:u64 = 0
+    <- text {
+        ? used + text.length > size { fail "the line is full" }
+        text -> bytes[used..]
+        used + text.length -> used
+    }
+    clear <- { 0 -> used }
+    all -> t:text { bytes[0..used] -> t }
+    room -> n:u64 { size - used -> n }
+}
+
+// Places inside a place.
+#Desk {
+    +left = Line[8]()
+    +right = Line[8]()
+    +sent = Counter()
+    <- (text, where:bool) {
+        ? where { text -> left } ! { text -> right }
+        1 -> sent
+    }
+    count -> n:u64 { sent.now -> n }
+    show -> t:text { left.all -> t }
+}
+
+#Worker(done:Counter, speed:u64) {
+    +work:u64 = 0
+    <- x:u64 { work + x * speed -> work }
+    sum -> n:u64 { work -> n }
+    finish <- { work -> done }
+}
+
+#Flaky {
+    +calls = Counter()
+    <- x:u64 {
+        1 -> calls
+        ? x == 13 { fail "unlucky" }
+    }
+    count -> n:u64 { calls.now -> n }
+}
+
+#Wrap(flaky) <- x:u64 { x -> flaky }
+
+#Mode {
+    +mode:text = "idle"
+    set <- x:u64 { ? x > 0 { "busy" -> mode } ! { "idle" -> mode } }
+    is -> t:text { mode -> t }
+}
+
+test "numbers and constants" {
+    must limit == 100 and half == 50 and minus == -7
+    must 1_000 + 0xFF + 0b101 == 1260
+    must 2 + 3 * 4 == 14 and (2 + 3) * 4 == 20
+    must 5 - 8 == -3 and -5 / 2 == -2 and -5 % 3 == -2
+}
+
+test "signed numbers" {
+    +a:i32 = -5
+    +b:i32 = 3
+    must a < b and a + b == -2 and a * b == -15 and a / b == -1 and a % b == -2
+    must a >> 1 == -3
+    must -a == 5
+    +wide:i64 = a
+    must wide == -5
+    must (a -> u8) == 251 and (251 -> i8) == -5
+    +small:u8 = 200
+    +mixed:i32 = small
+    must mixed + a == 195
+    +low:i32 = -2147483648
+    must low / (a + 4) == low
+}
+
+test "small numbers wrap like in C" {
+    +a:u8 = 255
+    a + 1 -> a
+    must a == 0
+    a - 1 -> a
+    must a == 255
+}
+
+test "dividing by something that changes" {
+    +n = 0
+    *i : 1..11 { n + 100 / i -> n }
+    must n == 291
+}
+
+test "calculations" {
+    must ((3, 9) -> max) == 9 and ((9, 3) -> max) == 9
+    must ((48, 36) -> gcd) == 12
+    must ("[abc]" -> middle) == "abc"
+    must (-9 -> sign) == -1 and (4 -> sign) == 1 and (0 -> sign) == 0
+}
+
+test "lists" {
+    +sum = 0
+    *p : primes { sum + p -> sum }
+    must sum == 28 and primes.length == 5 and primes[4] == 11
+    must words[1] == "two" and words[2].length == 5
+    must steps[0] == -1
+    +own:u16[] = [10, 20, 30]
+    own[0] + own[2] -> own[1]
+    must own[1] == 40 and own.length == 3
+}
+
+test "loops" {
+    +n = 0
+    *i : 5 { n + i -> n }
+    must n == 10
+    0 -> n
+    *i : 3..6 { n * 10 + i -> n }
+    must n == 345
+    0 -> n
+    * n < 50 { n + 7 -> n }
+    must n == 56
+    0 -> n
+    * {
+        n + 1 -> n
+        ? n == 9 { leave }
+    }
+    must n == 9
+    0 -> n
+    *i : 10 {
+        ? i % 2 == 0 { next }
+        n + i -> n
+    }
+    must n == 25
+    // Leaving only leaves the inner loop.
+    0 -> n
+    *i : 3 {
+        *k : 100 {
+            ? k == 2 { leave }
+            n + 1 -> n
+        }
+    }
+    must n == 6
+}
+
+test "texts" {
+    must name == "coal" and name.length == 4 and name[0] == 'c' and name[1..3] == "oa" and name[2..] == "al"
+    must "a" != "b" and "" == ""
+    +line:u8[10] = ' '
+    "abc" -> line[2..]
+    "xy" -> line[0..2]
+    must line[0..5] == "xyabc"
+    // Copying onto itself, in both directions
+    line[0..5] -> line[1..]
+    must line[0..6] == "xxyabc"
+    line[1..6] -> line[0..]
+    must line[0..5] == "xyabc"
+}
+
+test "choosing a value" {
+    +x = 7
+    +t = x > 5 ? "big" ! "small"
+    must t == "big"
+    must (x == 1 ? 10 ! x == 7 ? 70 ! 0) == 70
+}
+
+test "several doors" {
+    +c = Counter()
+    5 -> c
+    must c.now == 5
+    2 -> c.both
+    must c.now == 13
+    -> c.clear
+    must c.now == 0
+}
+
+test "sizes" {
+    +small = Line[4]()
+    +big = Line[40]()
+    "abcd" -> small
+    must small.room == 0 and small.all == "abcd"
+    "abcdefgh" -> big
+    must big.room == 32
+    small.all -> big
+    must big.all == "abcdefghabcd"
+}
+
+test "places inside places" {
+    +desk = Desk()
+    ("ab", true) -> desk
+    ("cd", false) -> desk
+    ("ef", true) -> desk
+    must desk.count == 3 and desk.show == "abef"
+}
+
+test "failing and catching" {
+    must ("123" -> number) == 123
+    must ("12x" -> number ! 7) == 7
+    +why_not = 0
+    +n = "" -> number ! why {
+        must why == "there is nothing here"
+        done
+    }
+    fail "this should not be reached"
+}
+
+test "a failure goes up until someone catches it" {
+    +flaky = Flaky()
+    +wrap = Wrap(flaky)
+    1 -> wrap
+    +caught = false
+    13 -> wrap ! why {
+        must why == "unlucky"
+        true -> caught
+    }
+    must caught and flaky.count == 2
+    +line = Line[3]()
+    "ab" -> line
+    "cd" -> line ! { "c" -> line }
+    must line.all == "abc"
+}
+
+test "groups" {
+    +sum = Counter()
+    +crew:Worker[3]
+    must crew.count == 0 and crew.room == 3
+    Worker(sum, 1) -> crew
+    +second = Worker(sum, 10) -> crew
+    Worker(sum, 100) -> crew
+    must second == 1 and crew.count == 3
+    +full = false
+    Worker(sum, 5) -> crew ! { true -> full }
+    must full
+    *w : crew { 2 -> w }
+    must crew[1].sum == 20
+    *w : crew { ? w.sum == 20 { -w } }
+    must crew.count == 2
+    Worker(sum, 7) -> crew
+    1 -> crew[1]
+    must crew[1].sum == 7
+    *w : crew { -> w.finish }
+    must sum.now == 209
+    -crew[0]
+    must crew.count == 2
+}
+
+test "handing over for good" {
+    +c = Counter()
+    +w = Worker(=> c, 3)
+    2 -> w
+    must w.sum == 6
+}
+
+test "remembering texts" {
+    +m = Mode()
+    must m.is == "idle"
+    1 -> m.set
+    must m.is == "busy"
+}
+
+test "the clock and luck" {
+    +start = linux.clock.ms
+    ?? linux.clock.ms >= start + 5
+    must linux.clock.ms - start < 1000
+    must linux.clock.unix > 1700000000
+    must linux.random.next != linux.random.next
+}

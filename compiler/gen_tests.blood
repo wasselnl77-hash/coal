@@ -48,8 +48,14 @@ test "numbers never lose bits silently" {
     assert kernel("+a:u32 = 5\n+b:u8 = a").contains("cut it down")
     assert kernel("+a:u32 = 5\n+b:u8 = a -> u8") == "accepted"
     assert kernel("+a:u8 = 5\n+b:u32 = a") == "accepted"
-    assert kernel("+a = 5\n+b = 7 / a").contains("divide")
-    assert kernel("+a = 1 - 2").contains("below zero")
+    assert kernel("+a = 5\n+b = 7 / a") == "accepted"
+    assert kernel("+b = 7 / 0").contains("divides by zero")
+    assert kernel("+a:u8 = 1 - 2").contains("below zero")
+    assert kernel("+a:i8 = 128").contains("does not fit in i8")
+    assert kernel("+a:i8 = -128") == "accepted"
+    assert kernel("+a:i32 = 5\n+b:u32 = 7\n+c = a + b").contains("mixes i32 and u32")
+    assert kernel("+a:u32 = 5\n+b:i32 = a").contains("turn it into one")
+    assert kernel("+a:u32 = 5\n+b = -a").contains("cannot be below zero")
 }
 
 test "recursion is refused" {
@@ -58,9 +64,73 @@ test "recursion is refused" {
     assert refusal("f <- x:u32 = (x + 1)\n#Kernel(machine) {\n +y = 1 -> f\n}\n") == "accepted"
 }
 
-test "what is not built yet says so" {
-    assert kernel("+s = Serial(machine @ 0x3F8)\ns => s").contains("not built yet")
-    assert refusal("<- dev @ 1 { Serial }\n").contains("not built yet")
+test "what cannot be there says why" {
+    assert refusal("<- dev @ 1 { Serial }\n").contains("from the internet")
+    assert refusal("#Clock() { }\n#Kernel(machine) { !! }\n").contains("already is a word")
+    assert kernel("+a = 5\na = 6").contains("there is no assignment")
+    assert kernel("leave").contains("no loop")
+    assert kernel("+a = B()").contains("no blueprint called B")
+}
+
+test "doors" {
+    let c = "#C {\n +n = 0\n <- x:u64 { x -> n }\n now -> r:u64 { n -> r }\n clear <- { 0 -> n }\n}\n"
+    assert refusal("$c#Kernel(machine) {\n +c = C()\n 1 -> c\n -> c.clear\n +x = c.now\n}\n") == "accepted"
+    assert refusal("$c#Kernel(machine) {\n +c = C()\n 1 -> c.clear\n}\n").contains("takes nothing")
+    assert refusal("$c#Kernel(machine) {\n +c = C()\n -> c\n}\n").contains("takes one value")
+    assert refusal("$c#Kernel(machine) {\n +c = C()\n +x = c.clear\n}\n").contains("does not answer")
+    assert refusal("$c#Kernel(machine) {\n +c = C()\n 1 -> c.gone\n}\n").contains("nothing called gone")
+    assert refusal("#C {\n a <- { -> b }\n b <- { -> a }\n}\n#Kernel(machine) { !! }\n").contains("ends up sending to itself")
+    assert refusal("#C {\n a <- { }\n a <- { }\n}\n#Kernel(machine) { !! }\n").contains("two ways in called a")
+    assert refusal("#P <- (a:u8, b:u8) { }\n#Kernel(machine) {\n +p = P()\n 1 -> p\n}\n").contains("takes 2 values")
+}
+
+test "a failure has to be noticed in a kernel" {
+    let f = "f <- x:u8 -> y:u8 {\n ? x == 0 { fail \"zero\" }\n x -> y\n}\n"
+    assert refusal("$f#Kernel(machine) {\n +a = 1 -> f\n}\n").contains("nobody is left to notice")
+    assert refusal("$f#Kernel(machine) {\n +a = 1 -> f ! 3\n}\n") == "accepted"
+    assert refusal("$f#Kernel(machine) {\n +a = 1 -> f ! why { !! }\n}\n") == "accepted"
+    assert refusal("$f#Kernel(machine) {\n +a = 1 -> f ! why { }\n}\n").contains("does not exist when this fails")
+    assert refusal("$f#Main(linux) {\n +a = 1 -> f\n}\n") == "accepted"
+    assert kernel("+a = 1 ! 2").contains("cannot fail")
+    assert kernel("+a = 1\n2 -> a ! { }").contains("cannot fail")
+}
+
+test "text never points to memory that is gone" {
+    assert refusal("f <- x:u8 -> t:text {\n +a:u8[4] = x\n a[0..4] -> t\n}\n#Kernel(machine) { !! }\n").contains("gone when the answer arrives")
+    assert refusal("echo <- text -> t:text { text -> t }\nf <- x:u8 -> t:text {\n +a:u8[4] = x\n a[0..4] -> echo -> t\n}\n#Kernel(machine) { !! }\n").contains("gone when the answer arrives")
+    let k = "#K {\n +a:u8[4] = 0\n get -> t:text { a[0..4] -> t }\n}\n"
+    assert refusal("${k}f <- x:u8 -> t:text {\n +k = K()\n k.get -> t\n}\n#Kernel(machine) { !! }\n").contains("gone when the answer arrives")
+    assert refusal("#M {\n +m:text = \"a\"\n <- text { text -> m }\n}\n#Kernel(machine) { !! }\n").contains("never changes")
+    assert refusal("$k#M(t:text) { }\n#Kernel(machine) {\n +k = K()\n +m = M(k.get)\n}\n").contains("never changes")
+}
+
+test "groups" {
+    let w = "#W(out:Serial) <- x:u8 { x -> out.data }\n"
+    let g = "$SERIAL$w#Kernel(machine) {\n +s = Serial(machine @ 0x3F8)\n +g:W[2]\n"
+    assert refusal("$g W(s) -> g ! { }\n 1 -> g[0]\n *w : g { 2 -> w }\n -g[0]\n}\n") == "accepted"
+    assert refusal("$g W(s) -> g\n}\n").contains("nobody is left to notice")
+    assert refusal("$g 1 -> g\n}\n").contains("pick one like g[0]")
+    assert refusal("$g W(s) -> g ! { }\n -s\n}\n").contains("g still uses it")
+    assert refusal("$g ? true {\n +t = Serial(machine @ 0x2F8)\n W(t) -> g ! { }\n }\n}\n").contains("t is gone before g is")
+    assert refusal("$SERIAL#Kernel(machine) {\n +g:Serial[2]\n Serial(machine @ 1) -> g ! { }\n}\n").contains("one owner")
+}
+
+test "handing over takes it away" {
+    let s = "$SERIAL$SCREEN#Kernel(machine) {\n +s = Serial(machine @ 0x3F8)\n +c = Screen(=> s)\n"
+    assert refusal("$s}\n") == "accepted"
+    assert refusal("$s 1 -> s.data\n}\n").contains("s does not exist here")
+    assert refusal("$SERIAL$SCREEN#Kernel(machine) {\n +s = Serial(machine @ 0x3F8)\n * {\n +c = Screen(=> s)\n }\n}\n").contains("in the block that created it")
+}
+
+test "files" {
+    let r = "#R(file) {\n +b:u8[4] = 0\n next -> n:u64 { file -> b -> n }\n}\n"
+    assert refusal("$r#Main(linux) {\n +r = R(linux @ \"a\")\n +n = r.next\n}\n") == "accepted"
+    assert refusal("#N(file) { }\n#Main(linux) {\n +n = N(linux @ \"a\")\n}\n").contains("neither reads nor writes")
+}
+
+test "the clock belongs to the kernel" {
+    assert kernel("+s = Serial(machine @ 0x40)").contains("run the clock")
+    assert kernel("+t = machine.clock.ms") == "accepted"
 }
 
 priv fn program(body: str) -> str {
@@ -108,9 +178,12 @@ test "code after a halt is refused" {
 
 test "stack depth adds frames and return addresses along the deepest path" {
     let frames = read_frames("Functions: [a]\nSize: 0x10\nFunctions: [b, c]\nSize: 0x20\n")
-    assert deepest("a", frames, [("a", "b"), ("b", "c")], [])? == 16 + 32 + 32 + 24
-    assert deepest("a", frames, [("a", "gone"), ("gone", "c")], [])? == 16 + 32 + 16
-    let looped = try { deepest("a", frames, [("a", "b"), ("b", "a")], [])?; false } catch { Bad { .. } => true }
+    let seen: Map<str, u64> = Map.new()
+    assert deepest("a", frames, [("a", "b"), ("b", "c")], mut seen)? == 16 + 32 + 32 + 24
+    let gone: Map<str, u64> = Map.new()
+    assert deepest("a", frames, [("a", "gone"), ("gone", "c")], mut gone)? == 16 + 32 + 16
+    let round: Map<str, u64> = Map.new()
+    let looped = try { deepest("a", frames, [("a", "b"), ("b", "a")], mut round)?; false } catch { Bad { .. } => true }
     assert looped
 }
 
@@ -156,7 +229,7 @@ test "imports bring what was asked for and nothing else" {
     let lib = "#Hidden(port) { d -> @0 }\n#Shown(hidden) <- n:u8 { n -> helper -> hidden.d }\nhelper <- n:u8 = n + 1\n"
     assert with_module(lib, "<- lib { Shown, Hidden }\n#Kernel(machine) {\n +h = Hidden(machine @ 1)\n +s = Shown(h)\n 1 -> s\n}\n") == "accepted"
     assert with_module(lib, "<- lib { Shown }\n#Kernel(machine) {\n +h = Hidden(machine @ 1)\n}\n").contains("no blueprint called Hidden")
-    assert with_module(lib, "<- lib { Shown }\n#Kernel(machine) {\n +x = 1 -> helper\n}\n").contains("no calculation")
+    assert with_module(lib, "<- lib { Shown }\n#Kernel(machine) {\n +x = 1 -> helper\n}\n").contains("helper does not exist here")
     assert with_module(lib, "<- lib { Nope }\n#Kernel(machine) { !! }\n").contains("lib has no Nope")
     assert with_module(lib, "<- lib { Shown }\n#Shown() { }\n#Kernel(machine) { !! }\n").contains("already means something")
     assert with_module(lib, "<- other { X }\n#Kernel(machine) { !! }\n").contains("no module called other")
