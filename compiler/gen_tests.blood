@@ -1,0 +1,115 @@
+namespace coal
+
+priv const SERIAL: str = "#Serial(port) {\n data -> @0\n status <- @5\n}\n"
+priv const SCREEN: str = "#Screen(serial) <- text {\n *b : text { b -> serial.data }\n}\n"
+
+/// The message a program is refused with, or "accepted".
+priv fn refusal(src: str) -> str {
+    try { let _ = compile(src)?; "accepted" } catch { Bad { msg, .. } => msg }
+}
+
+priv fn kernel(body: str) -> str { refusal("$SERIAL$SCREEN#Kernel(machine) {\n$body\n}\n") }
+
+test "the hello kernel is accepted" {
+    assert kernel("+s = Serial(machine @ 0x3F8)\n+c = Screen(s)\n\"hi\" -> c\n!!") == "accepted"
+}
+
+test "a place must be created first" {
+    assert kernel("\"hi\" -> screen").contains("create it first")
+    assert kernel("\"hi\" -> Screen").contains("only a blueprint")
+    assert kernel("+c = Screen(s)\n+s = Serial(machine @ 0x3F8)").contains("s does not exist here")
+}
+
+test "a place is gone after its block or its end" {
+    assert kernel("? true { +s = Serial(machine @ 0x3F8) }\n1 -> s.data").contains("does not exist here")
+    assert kernel("+s = Serial(machine @ 0x3F8)\n-s\n1 -> s.data").contains("does not exist here")
+    assert kernel("+s = Serial(machine @ 0x3F8)\n? true { -s }").contains("only end in the block")
+}
+
+test "a place cannot end while another uses it" {
+    assert kernel("+s = Serial(machine @ 0x3F8)\n+c = Screen(s)\n-s").contains("c still uses it")
+    assert kernel("+s = Serial(machine @ 0x3F8)\n+c = Screen(s)\n-c\n-s") == "accepted"
+}
+
+test "hardware has one owner" {
+    assert kernel("+a = Serial(machine @ 0x3F8)\n+b = Serial(machine @ 0x3FA)").contains("a already owns")
+    assert kernel("+a = Serial(machine @ 0x3F8)\n+b = Serial(machine @ 0x2F8)") == "accepted"
+    assert kernel("+a = Serial(machine @ 0x3F8)\n-a\n+b = Serial(machine @ 0x3F8)") == "accepted"
+}
+
+test "register arrows are enforced" {
+    let s = "+s = Serial(machine @ 0x3F8)\n"
+    assert kernel("${s}1 -> s.status").contains("can only be read")
+    assert kernel("$s+x = s.data").contains("can only be written")
+    assert kernel("${s}256 -> s.data").contains("does not fit in u8")
+}
+
+test "numbers never lose bits silently" {
+    assert kernel("+a:u32 = 5\n+b:u8 = a").contains("cut it down")
+    assert kernel("+a:u32 = 5\n+b:u8 = a -> u8") == "accepted"
+    assert kernel("+a:u8 = 5\n+b:u32 = a") == "accepted"
+    assert kernel("+a = 5\n+b = 7 / a").contains("divide")
+    assert kernel("+a = 1 - 2").contains("below zero")
+}
+
+test "recursion is refused" {
+    assert refusal("f <- x:u32 = x -> f\n#Kernel(machine) { !! }\n").contains("recursion")
+    assert refusal("f <- x:u32 = x -> g\ng <- x:u32 = (x -> f) + 1\n#Kernel(machine) { !! }\n").contains("recursion")
+    assert refusal("f <- x:u32 = (x + 1)\n#Kernel(machine) {\n +y = 1 -> f\n}\n") == "accepted"
+}
+
+test "what is not built yet says so" {
+    assert kernel("+s = Serial(machine @ 0x3F8)\ns => s").contains("not built yet")
+    assert refusal("<- dev { Serial }\n").contains("not built yet")
+}
+
+priv fn program(body: str) -> str {
+    refusal("#Out(file) <- text { text -> file }\n#Log(out) <- text { text ~> out }\n#Main(linux) {\n$body\n}\n")
+}
+
+test "whatever is sent soon has to be waited for" {
+    let o = "+o = Out(linux @ 1)\n"
+    assert program("$o\"a\" ~> o").contains("still be on the way to o")
+    assert program("$o\"a\" ~> o\n<~ o") == "accepted"
+    assert program("$o\"a\" ~> o\n<~ o\n\"b\" ~> o").contains("still be on the way")
+    assert program("$o\"a\" -> o") == "accepted"
+    assert program("$o\"a\" ~> o\n!!").contains("still be on the way")
+    assert program("$o\"a\" ~> o\n-o").contains("still be on the way")
+    assert program("? true {\n$o\"a\" ~> o\n}").contains("still be on the way")
+}
+
+test "waiting must happen on every path" {
+    let o = "+o = Out(linux @ 1)\n"
+    assert program("$o\"a\" ~> o\n? true { <~ o }").contains("still be on the way")
+    assert program("$o\"a\" ~> o\n? true { <~ o } ! { <~ o }") == "accepted"
+    assert program("$o? true { \"a\" ~> o }").contains("still be on the way")
+    assert program("$o*i : 3 { \"a\" ~> o }").contains("still be on the way")
+    assert program("$o*i : 3 { \"a\" ~> o }\n<~ o") == "accepted"
+    assert program("$o\"a\" ~> o\n*i : 3 { <~ o }").contains("still be on the way")
+    assert program("$o*i : 3 {\n? i == 1 { !! }\n\"a\" ~> o\n}\n<~ o").contains("still be on the way")
+}
+
+test "a place that sends soon inside counts, even when it got a plain ->" {
+    let l = "+o = Out(linux @ 1)\n+l = Log(o)\n"
+    assert program("$l\"a\" -> l").contains("still be on the way")
+    assert program("$l\"a\" -> l\n<~ l") == "accepted"
+    assert program("$l\"a\" -> l\n<~ o").contains("on the way to l")
+}
+
+test "a file has one owner and only linux gives files" {
+    assert program("+a = Out(linux @ 1)\n+b = Out(linux @ 1)").contains("already owns this file")
+    assert kernel("+a = Out(machine @ 1)").contains("no blueprint")
+    assert refusal("#Out(file) <- text { text -> file }\n#Kernel(machine) { +o = Out(machine @ 1) }\n").contains("only linux")
+}
+
+test "code after a halt is refused" {
+    assert kernel("!!\n+x = 1").contains("can never run")
+}
+
+test "stack depth adds frames and return addresses along the deepest path" {
+    let frames = read_frames("Functions: [a]\nSize: 0x10\nFunctions: [b, c]\nSize: 0x20\n")
+    assert deepest("a", frames, [("a", "b"), ("b", "c")], [])? == 16 + 32 + 32 + 24
+    assert deepest("a", frames, [("a", "gone"), ("gone", "c")], [])? == 16 + 32 + 16
+    let looped = try { deepest("a", frames, [("a", "b"), ("b", "a")], [])?; false } catch { Bad { .. } => true }
+    assert looped
+}

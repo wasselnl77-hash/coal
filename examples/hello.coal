@@ -1,0 +1,19 @@
+#Serial(port) {
+    data   -> @0
+    status <- @5
+}
+
+#Screen(serial) <- text  $stack:128 $heap:0 {
+    *b : text {
+        ?? serial.status & 0x20
+        b -> serial.data
+    }
+}
+
+#Kernel(machine) {
+    +serial = Serial(machine @ 0x3F8)
+    +screen = Screen(serial)
+
+    "hello from our own language\n" -> screen
+    !!
+}

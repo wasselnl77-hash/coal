@@ -1,0 +1,6 @@
+namespace coal
+
+test "one line parses to one send" {
+    let a = parse("#Kernel(machine) {\n +x:u32 = 1\n x + 2 -> x\n}")?
+    assert a.blueprints.len() == 1 && a.blueprints[0].init.len() == 2
+}

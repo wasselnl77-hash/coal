@@ -1,0 +1,174 @@
+/// Everything a Linux program brings along, with no C library: its start, copying memory and
+/// writing to a file, now or bundled.
+namespace coal
+
+/// `coal.write` repeats short and interrupted writes. A real error ends the program with status 1,
+/// because failures cannot be caught yet and nothing may get lost silently.
+pub const LINUX_RUNTIME: str = r#"module asm ".globl _start"
+module asm ".type _start,@function"
+module asm "_start:"
+module asm "  xorl %ebp, %ebp"
+module asm "  andq $-16, %rsp"
+module asm "  call main"
+module asm "  movl %eax, %edi"
+module asm "  movl $231, %eax"
+module asm "  syscall"
+module asm "  hlt"
+
+; Small sizes copy a front and a back piece that may overlap. Both are read before either is written.
+define ptr @memcpy(ptr noalias %to, ptr noalias %from, i64 %n) noinline nounwind "no-builtins" {
+entry:
+  %c16 = icmp ult i64 %n, 16
+  br i1 %c16, label %small, label %big
+small:
+  %c8 = icmp uge i64 %n, 8
+  br i1 %c8, label %do8, label %lt8
+lt8:
+  %c4 = icmp uge i64 %n, 4
+  br i1 %c4, label %do4, label %lt4
+lt4:
+  %c2 = icmp uge i64 %n, 2
+  br i1 %c2, label %do2, label %lt2
+lt2:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %done, label %do1
+do1:
+  %one = load i8, ptr %from, align 1
+  store i8 %one, ptr %to, align 1
+  br label %done
+big:
+  %c32 = icmp ule i64 %n, 32
+  br i1 %c32, label %do16, label %gt32
+gt32:
+  %c64 = icmp ule i64 %n, 64
+  br i1 %c64, label %do32, label %many
+many:
+  %last = sub i64 %n, 64
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %many ], [ %i2, %loop ]
+  %sp = getelementptr inbounds i8, ptr %from, i64 %i
+  %dp = getelementptr inbounds i8, ptr %to, i64 %i
+  %v = load <64 x i8>, ptr %sp, align 1
+  store <64 x i8> %v, ptr %dp, align 1
+  %i2 = add nuw i64 %i, 64
+  %more = icmp ult i64 %i2, %last
+  br i1 %more, label %loop, label %tail
+tail:
+  %tsp = getelementptr inbounds i8, ptr %from, i64 %last
+  %tdp = getelementptr inbounds i8, ptr %to, i64 %last
+  %tv = load <64 x i8>, ptr %tsp, align 1
+  store <64 x i8> %tv, ptr %tdp, align 1
+  br label %done
+do8:
+  %do8.o = sub i64 %n, 8
+  %do8.a = load i64, ptr %from, align 1
+  %do8.sp = getelementptr inbounds i8, ptr %from, i64 %do8.o
+  %do8.b = load i64, ptr %do8.sp, align 1
+  %do8.dp = getelementptr inbounds i8, ptr %to, i64 %do8.o
+  store i64 %do8.a, ptr %to, align 1
+  store i64 %do8.b, ptr %do8.dp, align 1
+  ret ptr %to
+do4:
+  %do4.o = sub i64 %n, 4
+  %do4.a = load i32, ptr %from, align 1
+  %do4.sp = getelementptr inbounds i8, ptr %from, i64 %do4.o
+  %do4.b = load i32, ptr %do4.sp, align 1
+  %do4.dp = getelementptr inbounds i8, ptr %to, i64 %do4.o
+  store i32 %do4.a, ptr %to, align 1
+  store i32 %do4.b, ptr %do4.dp, align 1
+  ret ptr %to
+do2:
+  %do2.o = sub i64 %n, 2
+  %do2.a = load i16, ptr %from, align 1
+  %do2.sp = getelementptr inbounds i8, ptr %from, i64 %do2.o
+  %do2.b = load i16, ptr %do2.sp, align 1
+  %do2.dp = getelementptr inbounds i8, ptr %to, i64 %do2.o
+  store i16 %do2.a, ptr %to, align 1
+  store i16 %do2.b, ptr %do2.dp, align 1
+  ret ptr %to
+do16:
+  %do16.o = sub i64 %n, 16
+  %do16.a = load <16 x i8>, ptr %from, align 1
+  %do16.sp = getelementptr inbounds i8, ptr %from, i64 %do16.o
+  %do16.b = load <16 x i8>, ptr %do16.sp, align 1
+  %do16.dp = getelementptr inbounds i8, ptr %to, i64 %do16.o
+  store <16 x i8> %do16.a, ptr %to, align 1
+  store <16 x i8> %do16.b, ptr %do16.dp, align 1
+  ret ptr %to
+do32:
+  %do32.o = sub i64 %n, 32
+  %do32.a = load <32 x i8>, ptr %from, align 1
+  %do32.sp = getelementptr inbounds i8, ptr %from, i64 %do32.o
+  %do32.b = load <32 x i8>, ptr %do32.sp, align 1
+  %do32.dp = getelementptr inbounds i8, ptr %to, i64 %do32.o
+  store <32 x i8> %do32.a, ptr %to, align 1
+  store <32 x i8> %do32.b, ptr %do32.dp, align 1
+  ret ptr %to
+done:
+  ret ptr %to
+}
+
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+
+define internal void @coal.write(i32 %fd, ptr %from, i64 %len) noinline nounwind {
+entry:
+  br label %look
+look:
+  %p = phi ptr [ %from, %entry ], [ %p2, %more ], [ %p, %failed ]
+  %n = phi i64 [ %len, %entry ], [ %n2, %more ], [ %n, %failed ]
+  %empty = icmp eq i64 %n, 0
+  br i1 %empty, label %done, label %go
+go:
+  %got = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 1, i32 %fd, ptr %p, i64 %n)
+  %ok = icmp sgt i64 %got, 0
+  br i1 %ok, label %more, label %failed
+more:
+  %p2 = getelementptr inbounds i8, ptr %p, i64 %got
+  %n2 = sub i64 %n, %got
+  br label %look
+failed:
+  %again = icmp eq i64 %got, -4
+  br i1 %again, label %look, label %stop
+stop:
+  call void asm sideeffect "syscall", "{ax},{di},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 231, i64 1)
+  unreachable
+done:
+  ret void
+}
+
+define internal void @coal.flush(i32 %fd, ptr %used, ptr %bytes) nounwind {
+entry:
+  %n = load i64, ptr %used
+  %empty = icmp eq i64 %n, 0
+  br i1 %empty, label %done, label %go
+go:
+  call void @coal.write(i32 %fd, ptr %bytes, i64 %n)
+  store i64 0, ptr %used
+  br label %done
+done:
+  ret void
+}
+
+define internal void @coal.queue(i32 %fd, ptr %used, ptr %bytes, i64 %cap, ptr %from, i64 %len) nounwind {
+entry:
+  %n = load i64, ptr %used
+  %room = sub i64 %cap, %n
+  %fits = icmp ule i64 %len, %room
+  br i1 %fits, label %put, label %full
+full:
+  call void @coal.flush(i32 %fd, ptr %used, ptr %bytes)
+  %huge = icmp ugt i64 %len, %cap
+  br i1 %huge, label %direct, label %put
+direct:
+  call void @coal.write(i32 %fd, ptr %from, i64 %len)
+  ret void
+put:
+  %at = phi i64 [ %n, %entry ], [ 0, %full ]
+  %to = getelementptr inbounds i8, ptr %bytes, i64 %at
+  call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %from, i64 %len, i1 false)
+  %n2 = add nuw i64 %at, %len
+  store i64 %n2, ptr %used
+  ret void
+}
+"#

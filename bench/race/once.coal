@@ -1,0 +1,6 @@
+#Out(file) <- text { text -> file }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    "hello\n" -> out
+}

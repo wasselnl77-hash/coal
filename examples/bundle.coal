@@ -1,0 +1,21 @@
+// Tiny queue on purpose: messages fill it, overflow it and are bigger than it.
+#Out(file) <- text  $queue:8 { text -> file }
+
+#Twice(out) <- text {
+    text -> out
+    text -> out
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +twice = Twice(out)
+    "1 " ~> out
+    "2 " ~> out
+    "a message bigger than the queue " ~> out
+    "3 " ~> out
+    "now " -> out
+    *i : 3 { "x" ~> twice }
+    "" ~> out
+    <~ twice
+    "\n" -> out
+}

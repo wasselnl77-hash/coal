@@ -1,0 +1,43 @@
+// Everything version 1 can do: state, calculations, if/otherwise, loops, cutting numbers down.
+double <- x:u32 = x * 2
+digit <- n:u32 = (n % 10 + 48) -> u8
+
+#Serial(port) {
+    data   -> @0
+    status <- @5
+}
+
+#Letter(serial) <- c:u8 {
+    ?? serial.status & 0x20
+    c -> serial.data
+}
+
+#Number(letter) <- n:u32 {
+    ? n >= 100 { n / 100 -> digit -> letter }
+    ? n >= 10 { n / 10 -> digit -> letter }
+    n -> digit -> letter
+    10 -> letter
+}
+
+#Counter(number) {
+    +count:u32 = 0
+    <- n:u32 {
+        count + n -> count
+        count -> number
+    }
+}
+
+#Kernel(machine) {
+    +serial = Serial(machine @ 0x3F8)
+    +letter = Letter(serial)
+    +number = Number(letter)
+    +counter = Counter(number)
+
+    *b : "abc" { b -> letter }
+    10 -> letter
+    5 -> counter
+    37 -> counter
+    +x:u32 = 21 -> double
+    ? x == 42 and not false { x * 3 -> number } ! { 0 -> number }
+    !!
+}

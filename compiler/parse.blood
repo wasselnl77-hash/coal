@@ -1,0 +1,428 @@
+/// Tokens to a tree. Nodes live in one `Vec` and point at each other by index.
+namespace coal
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    // values
+    Num, Bool, Text, Name, Field, At, Bin, Not, Apply, Make,
+    // statements
+    Create, End, Send, Settle, Loop, If, Wait, Halt, Block
+}
+
+pub struct Node {
+    pub kind: Kind
+    pub pos: u64
+    pub num: u64 = 0
+    pub text: str = ""
+    pub extra: str = ""
+    pub kids: Vec<u64> = []
+}
+
+pub struct Param {
+    pub name: str
+    pub ty: str
+    pub pos: u64
+}
+
+pub struct Reg {
+    pub name: str
+    pub bits: u64
+    pub readable: bool
+    pub offset: u64
+    pub pos: u64
+}
+
+pub struct Blueprint {
+    pub name: str
+    pub pos: u64
+    pub needs: Vec<Param>
+    pub regs: Vec<Reg>
+    /// Statements that run once, at creation.
+    pub init: Vec<u64>
+    pub init_stack: Option<u64>
+    /// What runs for every message.
+    pub input: Option<Param>
+    pub body: u64
+    pub body_stack: Option<u64>
+    /// Bytes that may wait here before they are sent off (`$queue`).
+    pub queue: u64
+}
+
+pub struct Calc {
+    pub name: str
+    pub param: Param
+    pub body: u64
+    pub pos: u64
+}
+
+pub struct Ast {
+    pub nodes: Vec<Node>
+    pub blueprints: Vec<Blueprint>
+    pub calcs: Vec<Calc>
+}
+
+priv struct Parser {
+    toks: Vec<Token>
+    at: u64
+    nodes: Vec<Node>
+}
+
+priv fn Parser.pos(p: Parser) -> u64 { p.toks[p.at].pos }
+priv fn Parser.is_kind(p: Parser, k: Tok) -> bool { p.toks[p.at].kind == k }
+priv fn Parser.sym(p: Parser, s: str) -> bool { p.toks[p.at].kind is .Sym && p.toks[p.at].text == s }
+priv fn Parser.sym_at(p: Parser, ahead: u64, s: str) -> bool {
+    let i = p.at + ahead
+    i < p.toks.len() && p.toks[i].kind is .Sym && p.toks[i].text == s
+}
+priv fn Parser.no<T>(p: Parser, msg: str) -> T fails { Bad } { fail Bad { pos: p.pos(), msg: msg.clone() } }
+
+priv fn Parser.take(mut p: Parser, s: str) -> bool {
+    if p.sym(s) {
+        p.at += 1
+        return true
+    }
+    false
+}
+
+priv fn Parser.need(mut p: Parser, s: str, why: str) fails { Bad } {
+    if !p.take(s) { fail Bad { pos: p.pos(), msg: "expected $s $why" } }
+}
+
+priv fn Parser.name(mut p: Parser, why: str) -> str fails { Bad } {
+    if !p.is_kind(.Name) { fail Bad { pos: p.pos(), msg: "expected a name $why" } }
+    let t = p.toks[p.at].text.clone()
+    p.at += 1
+    t
+}
+
+priv fn Parser.add(mut p: Parser, move n: Node) -> u64 {
+    p.nodes.push(move n)
+    p.nodes.len() - 1
+}
+
+priv fn Parser.param(mut p: Parser, why: str) -> Param fails { Bad } {
+    let pos = p.pos()
+    let name = p.name(why)?
+    let ty = ""
+    if p.take(":") { ty = p.name("for the type")? }
+    Param { name, ty, pos }
+}
+
+/// `$stack:128 $heap:0 $queue:4096`; answers the stack limit and the queue size.
+priv fn Parser.costs(mut p: Parser) -> (Option<u64>, Option<u64>) fails { Bad } {
+    let stack: Option<u64> = .None
+    let queue: Option<u64> = .None
+    while p.take("$$") {
+        let pos = p.pos()
+        let what = p.name("after $$: stack, heap or queue")?
+        p.need(":", "before the limit")?
+        if !p.is_kind(.Num) { fail Bad { pos: p.pos(), msg: "a limit is a number of bytes" } }
+        let n = p.toks[p.at].num
+        p.at += 1
+        if what == "stack" { stack = .Some(n) }
+        else if what == "queue" {
+            if n == 0 || n > 16777216 { fail Bad { pos, msg: "a queue has 1 to 16777216 bytes" } }
+            queue = .Some(n)
+        }
+        else if what != "heap" { fail Bad { pos, msg: "only stack, heap and queue can be limited" } }
+    }
+    (stack, queue)
+}
+
+priv fn type_bits(name: str) -> u64 {
+    if name == "u8" { return 8 }
+    if name == "u16" { return 16 }
+    if name == "u32" { return 32 }
+    if name == "u64" { return 64 }
+    0
+}
+
+priv fn prec(op: str) -> u64 {
+    if op == "or" { return 1 }
+    if op == "and" { return 2 }
+    if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" { return 3 }
+    if op == "|" { return 4 }
+    if op == "^" { return 5 }
+    if op == "&" { return 6 }
+    if op == "<<" || op == ">>" { return 7 }
+    if op == "+" || op == "-" { return 8 }
+    if op == "*" || op == "/" || op == "%" { return 9 }
+    0
+}
+
+priv fn Parser.primary(mut p: Parser) -> u64 fails { Bad } {
+    let pos = p.pos()
+    let left: u64 = 0
+    if p.is_kind(.Num) {
+        let num = p.toks[p.at].num
+        p.at += 1
+        left = p.add(Node { kind: .Num, pos, num })
+    } else if p.is_kind(.Text) {
+        let text = p.toks[p.at].text.clone()
+        p.at += 1
+        left = p.add(Node { kind: .Text, pos, text })
+    } else if p.is_kind(.Name) {
+        let text = p.name("")?
+        if text == "true" || text == "false" {
+            let num: u64 = if text == "true" { 1 } else { 0 }
+            left = p.add(Node { kind: .Bool, pos, num })
+        } else if p.take(".") {
+            let extra = p.name("after the dot")?
+            left = p.add(Node { kind: .Field, pos, text, extra })
+        } else {
+            left = p.add(Node { kind: .Name, pos, text })
+        }
+    } else if p.take("(") {
+        left = p.value()?
+        p.need(")", "to close the bracket")?
+    } else {
+        fail Bad { pos, msg: "expected a value here" }
+    }
+    if p.sym("@") && !p.toks[p.at].first {
+        p.at += 1
+        let addr = p.primary()?
+        left = p.add(Node { kind: .At, pos, kids: [left, addr] })
+    }
+    left
+}
+
+priv fn Parser.expr(mut p: Parser, min: u64) -> u64 fails { Bad } {
+    let pos = p.pos()
+    let left: u64 = 0
+    if p.is_kind(.Name) && p.toks[p.at].text == "not" {
+        p.at += 1
+        let inner = p.expr(3)?
+        left = p.add(Node { kind: .Not, pos, kids: [inner] })
+    } else {
+        left = p.primary()?
+    }
+    while true {
+        let first = p.toks[p.at].first
+        let is_op = p.is_kind(.Sym) || p.is_kind(.Name)
+        if first || !is_op { break }
+        let op = p.toks[p.at].text.clone()
+        let level = prec(op)
+        if level == 0 || level < min { break }
+        let op_pos = p.pos()
+        p.at += 1
+        let right = p.expr(level + 1)?
+        left = p.add(Node { kind: .Bin, pos: op_pos, text: op, kids: [left, right] })
+    }
+    left
+}
+
+/// `value -> calc -> calc`, used where a value is wanted.
+priv fn Parser.value(mut p: Parser) -> u64 fails { Bad } {
+    let left = p.expr(1)?
+    while p.sym("->") {
+        let pos = p.pos()
+        p.at += 1
+        let text = p.name("of a calculation")?
+        left = p.add(Node { kind: .Apply, pos, text, kids: [left] })
+    }
+    left
+}
+
+priv fn Parser.block(mut p: Parser) -> u64 fails { Bad } {
+    let pos = p.pos()
+    p.need("{", "to open a block")?
+    let kids: Vec<u64> = []
+    while !p.sym("}") {
+        if p.is_kind(.End) { fail Bad { pos, msg: "this block is never closed, a } is missing" } }
+        kids.push(p.statement()?)
+        p.line_end()?
+    }
+    p.at += 1
+    p.add(Node { kind: .Block, pos, kids })
+}
+
+priv fn Parser.line_end(p: Parser) fails { Bad } {
+    if !p.sym("}") && !p.toks[p.at].first {
+        fail Bad { pos: p.pos(), msg: "a new statement needs its own line" }
+    }
+}
+
+priv fn Parser.statement(mut p: Parser) -> u64 fails { Bad } {
+    let pos = p.pos()
+    if p.take("+") {
+        let text = p.name("of what you create")?
+        let extra = ""
+        if p.take(":") { extra = p.name("for the type")? }
+        p.need("=", "after the name")?
+        let from = p.pos()
+        let kid: u64 = 0
+        if p.is_kind(.Name) && p.sym_at(1, "(") {
+            let made = p.name("")?
+            p.at += 1
+            let args: Vec<u64> = []
+            while !p.sym(")") {
+                args.push(p.expr(1)?)
+                if !p.take(",") { break }
+            }
+            p.need(")", "after what the place is handed")?
+            kid = p.add(Node { kind: .Make, pos: from, text: made, kids: args })
+        } else {
+            kid = p.value()?
+        }
+        return p.add(Node { kind: .Create, pos, text, extra, kids: [kid] })
+    }
+    if p.take("-") {
+        let text = p.name("of the place that ends")?
+        return p.add(Node { kind: .End, pos, text })
+    }
+    if p.take("*") {
+        let text = p.name("for each item")?
+        p.need(":", "before the list")?
+        let list = p.expr(1)?
+        let body = p.block()?
+        return p.add(Node { kind: .Loop, pos, text, kids: [list, body] })
+    }
+    if p.take("??") {
+        let cond = p.expr(1)?
+        return p.add(Node { kind: .Wait, pos, kids: [cond] })
+    }
+    if p.take("?") {
+        let cond = p.expr(1)?
+        let kids: Vec<u64> = [cond]
+        kids.push(p.block()?)
+        if p.take("!") { kids.push(p.block()?) }
+        return p.add(Node { kind: .If, pos, kids })
+    }
+    if p.take("!!") { return p.add(Node { kind: .Halt, pos }) }
+    if p.take("<~") {
+        let text = p.name("of the place to wait for")?
+        if p.sym("!") { return p.no("catching failures with ! is not built yet")? }
+        return p.add(Node { kind: .Settle, pos, text })
+    }
+    if p.is_kind(.Name) && p.toks[p.at].text == "fail" { fail Bad { pos, msg: "fail is not built yet" } }
+
+    let left = p.expr(1)?
+    if p.sym("=>") { return p.no("handing places over (=>) is not built yet")? }
+    if p.sym("=") { return p.no("there is no assignment, send the new value instead: value -> name")? }
+    if !p.sym("->") && !p.sym("~>") { return p.no("this value goes nowhere, send it with ->")? }
+    while p.sym("->") || p.sym("~>") {
+        let num: u64 = if p.sym("~>") { 1 } else { 0 }
+        p.at += 1
+        let to = p.pos()
+        let text = p.name("of the place it goes to")?
+        let extra = ""
+        if p.take(".") { extra = p.name("after the dot")? }
+        if p.sym("->") || p.sym("~>") {
+            if num == 1 { fail Bad { pos: to, msg: "nothing comes back from ~>, so nothing can be sent on" } }
+            if extra != "" { fail Bad { pos: to, msg: "a register gives nothing back, so nothing can be sent on" } }
+            left = p.add(Node { kind: .Apply, pos: to, text, kids: [left] })
+        } else {
+            if p.sym("!") { return p.no("catching failures with ! is not built yet")? }
+            return p.add(Node { kind: .Send, pos: to, num, text, extra, kids: [left] })
+        }
+    }
+    p.no("expected a place after ->")?
+}
+
+/// `data:u8 -> @0`: a name, maybe a type, an arrow and an address.
+priv fn Parser.at_register(p: Parser) -> bool {
+    if !p.is_kind(.Name) { return false }
+    let skip: u64 = if p.sym_at(1, ":") { 3 } else { 1 }
+    (p.sym_at(skip, "->") || p.sym_at(skip, "<-")) && p.sym_at(skip + 1, "@")
+}
+
+priv fn Parser.register(mut p: Parser) -> Reg fails { Bad } {
+    let pos = p.pos()
+    let name = p.name("")?
+    let bits: u64 = 8
+    if p.take(":") {
+        let ty_pos = p.pos()
+        bits = type_bits(p.name("for the type")?)
+        if bits == 0 { fail Bad { pos: ty_pos, msg: "a register is u8, u16, u32 or u64" } }
+    }
+    let readable = p.sym("<-")
+    p.at += 2
+    if !p.is_kind(.Num) { return p.no("a register needs a number as address")? }
+    let offset = p.toks[p.at].num
+    p.at += 1
+    Reg { name, bits, readable, offset, pos }
+}
+
+priv fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
+    let pos = p.pos()
+    let name = p.name("for the blueprint")?
+    let c = name.byte(0)
+    if c < 'A' || c > 'Z' { fail Bad { pos, msg: "blueprint names start with a capital letter" } }
+    let needs: Vec<Param> = []
+    if p.take("(") {
+        while !p.sym(")") {
+            needs.push(p.param("of what it needs")?)
+            if !p.take(",") { break }
+        }
+        p.need(")", "after what it needs")?
+    }
+    let regs: Vec<Reg> = []
+    let init: Vec<u64> = []
+    let input: Option<Param> = .None
+    let body: u64 = 0
+    let body_stack: Option<u64> = .None
+    let queue: u64 = 4096
+    if p.take("<-") {
+        input = .Some(p.param("for what comes in")?)
+        if p.sym("->") { return p.no("places that answer are not built yet")? }
+        let costs = p.costs()?
+        body_stack = costs.0
+        if costs.1 is .Some(q) { queue = q }
+        body = p.block()?
+        return Blueprint { name, pos, needs, regs, init, init_stack: .None, input, body, body_stack, queue }
+    }
+    let first_costs = p.costs()?
+    let init_stack = first_costs.0
+    if first_costs.1 is .Some(q) { queue = q }
+    p.need("{", "to open the blueprint")?
+    while !p.sym("}") {
+        if p.is_kind(.End) { fail Bad { pos, msg: "this blueprint is never closed, a } is missing" } }
+        if p.at_register() {
+            regs.push(p.register()?)
+        } else if p.sym("<-") {
+            if input.is_some() { return p.no("a place can only take one kind of message for now")? }
+            p.at += 1
+            input = .Some(p.param("for what comes in")?)
+            if p.sym("->") { return p.no("places that answer are not built yet")? }
+            let costs = p.costs()?
+            body_stack = costs.0
+            if costs.1 is .Some(q) { queue = q }
+            body = p.block()?
+        } else {
+            init.push(p.statement()?)
+        }
+        p.line_end()?
+    }
+    p.at += 1
+    Blueprint { name, pos, needs, regs, init, init_stack, input, body, body_stack, queue }
+}
+
+pub fn parse(src: str) -> Ast fails { Bad } {
+    let p = Parser { toks: lex(src)?, at: 0, nodes: [] }
+    let blueprints: Vec<Blueprint> = []
+    let calcs: Vec<Calc> = []
+    while !p.is_kind(.End) {
+        let pos = p.pos()
+        if p.take("#") {
+            let b = p.blueprint()?
+            for other in blueprints {
+                if other.name == b.name { fail Bad { pos, msg: "there are two blueprints with this name" } }
+            }
+            blueprints.push(move b)
+        } else if p.sym("<-") {
+            fail Bad { pos, msg: "imports are not built yet" }
+        } else {
+            let name = p.name("of a calculation, or # for a blueprint")?
+            p.need("<-", "and what comes in")?
+            let param = p.param("for what comes in")?
+            p.need("=", "and the calculation")?
+            let body = p.value()?
+            for other in calcs {
+                if other.name == name { fail Bad { pos, msg: "there are two calculations with this name" } }
+            }
+            calcs.push(Calc { name, param, body, pos })
+        }
+        if !p.toks[p.at].first { return p.no("this needs its own line")? }
+    }
+    Ast { nodes: std.mem.take(mut p.nodes), blueprints, calcs }
+}

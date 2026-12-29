@@ -1,0 +1,85 @@
+/// What runs before the kernel: 32-bit entry (PVH), identity map of the first 1 GiB, 64-bit mode.
+namespace coal
+
+/// Bytes the linker script reserves for the boot stack.
+pub const BOOT_STACK: u64 = 16384
+
+pub const BOOT_ASM: str = r#".section .note.pvh,"a",@note
+.balign 4
+.long 4
+.long 4
+.long 18
+.asciz "Xen"
+.long _start32
+.section .text.boot,"ax",@progbits
+.code32
+.globl _start32
+_start32:
+    cli
+    cld
+    movl $__stack_top, %esp
+    movl $__pt_start, %edi
+    xorl %eax, %eax
+    movl $3072, %ecx
+    rep stosl
+    movl $__pt_start, %edi
+    leal 0x1003(%edi), %eax
+    movl %eax, (%edi)
+    leal 0x2003(%edi), %eax
+    movl %eax, 0x1000(%edi)
+    movl $0x83, %eax
+    xorl %ecx, %ecx
+1:  movl %eax, 0x2000(%edi,%ecx,8)
+    addl $0x200000, %eax
+    incl %ecx
+    cmpl $512, %ecx
+    jne 1b
+    movl %edi, %cr3
+    movl %cr4, %eax
+    orl $0x20, %eax
+    movl %eax, %cr4
+    movl $0xC0000080, %ecx
+    rdmsr
+    orl $0x100, %eax
+    wrmsr
+    movl %cr0, %eax
+    orl $0x80000001, %eax
+    movl %eax, %cr0
+    lgdt gdt_ptr
+    ljmp $8, $start64
+.code64
+start64:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    xorl %eax, %eax
+    movw %ax, %fs
+    movw %ax, %gs
+    movl $__stack_top, %esp
+    xorl %ebp, %ebp
+    call kernel_main
+2:  cli
+    hlt
+    jmp 2b
+.section .rodata.boot,"a"
+.balign 8
+gdt: .quad 0, 0x00AF9A000000FFFF, 0x00CF92000000FFFF
+gdt_ptr: .word gdt_ptr - gdt - 1
+    .long gdt
+"#
+
+pub const LINK_SCRIPT: str = r#"ENTRY(_start32)
+PHDRS { text PT_LOAD FLAGS(5); ro PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); note PT_NOTE FLAGS(4); }
+SECTIONS {
+  . = 0x100000;
+  .text : { *(.text.boot) *(.text .text.*) } :text
+  . = ALIGN(4096);
+  .note.pvh : { KEEP(*(.note.pvh)) } :ro :note
+  .rodata : { *(.rodata .rodata.*) } :ro
+  . = ALIGN(4096);
+  .data : { *(.data .data.*) } :data
+  .bss : { *(.bss .bss.*) *(COMMON) . = ALIGN(4096); __pt_start = .; . += 0x3000; . += 0x4000; __stack_top = .; } :data
+  /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note.GNU-stack) *(.stack_sizes) *(.llvm_addrsig) }
+}
+"#

@@ -1,0 +1,144 @@
+/// `coal build FILE [-o OUT]`, `coal run FILE`, `coal check FILE`, `coal ir FILE`.
+namespace coal
+
+@derive(Show)
+pub struct ToolFailed { pub tool: str, pub text: str }
+
+/// `file:line:column: message` with the line and a marker under it.
+pub fn explain(file: str, src: str, b: Bad) -> str {
+    let line: u64 = 1
+    let from: u64 = 0
+    let at = if b.pos < src.len() { b.pos } else { src.len() }
+    for i in 0..at {
+        if src.byte(i) == '\n' {
+            line += 1
+            from = i + 1
+        }
+    }
+    let to = from
+    while to < src.len() && src.byte(to) != '\n' { to += 1 }
+    let mark = ""
+    for i in from..at { mark.push(if src.byte(i) == '\t' { "\t" } else { " " }) }
+    "$file:$line:${at - from + 1}: ${b.msg}\n    ${src[from..to]}\n    $mark^\n"
+}
+
+priv fn tool(argv: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, ToolFailed } {
+    let name = argv[0].clone()
+    let cmd = std.sys.argv_command(argv)
+    // `argv_command` throws standard output away unless told otherwise.
+    cmd.stdout = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { fail ToolFailed { tool: name, text: "${out.stdout}${out.stderr}" } }
+    out.stdout.clone()
+}
+
+/// Checks every `$stack` limit of the object file at `obj`.
+priv fn prove(p: Program, obj: str) -> Map<str, u64>
+    needs { std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
+    let frames = read_frames(tool(["llvm-readobj", "--stack-sizes", obj.clone()])?)
+    trust(frames, p)?
+    for l in p.limits {
+        let most = deepest(l.func, frames, p.calls, [])?
+        if most > l.max { fail Bad { pos: l.pos, msg: "${l.label} may use $most bytes of stack, but its limit is ${l.max}" } }
+    }
+    frames
+}
+
+/// Builds a normal Linux program for this very computer.
+priv fn build_linux(p: Program, out: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
+    let dir = "$out.parts"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/main.ll", p.ir)?
+    // Without a C library around it, tightly packed code can put a hot loop at a slow address.
+    let _ = tool(["clang", "-O3", "-march=native", "-falign-loops=64", "-fstack-size-section", "-Wno-override-module",
+        "-c", "$dir/main.ll", "-o", "$dir/main.o"])?
+    let _ = prove(p, "$dir/main.o")?
+    let _ = tool(["ld.lld", "-static", "--gc-sections", "-z", "noseparate-code", "--build-id=none",
+        "$dir/main.o", "-o", out.clone()])?
+}
+
+/// Builds `src` into a bootable kernel at `out`; answers the most stack it can use.
+priv fn build(p: Program, out: str) -> u64
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
+    let dir = "$out.parts"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/kernel.ll", p.ir)?
+    std.sys.write_text("$dir/boot.S", BOOT_ASM)?
+    std.sys.write_text("$dir/link.ld", LINK_SCRIPT)?
+    let target = "--target=x86_64-unknown-none-elf"
+    let _ = tool(["clang", target.clone(), "-c", "$dir/boot.S", "-o", "$dir/boot.o"])?
+    let _ = tool(["clang", target, "-O2", "-ffreestanding", "-mno-red-zone", "-fstack-size-section",
+        "-Wno-override-module", "-c", "$dir/kernel.ll", "-o", "$dir/kernel.o"])?
+    let frames = prove(p, "$dir/kernel.o")?
+    let most = deepest("kernel_main", frames, p.calls, [])?
+    if most > BOOT_STACK { fail Bad { pos: 0, msg: "the kernel may use $most bytes of stack, but it only has $BOOT_STACK" } }
+    let _ = tool(["ld.lld", "-T", "$dir/link.ld", "$dir/boot.o", "$dir/kernel.o", "-o", out.clone()])?
+    most
+}
+
+priv const USAGE: str = "coal build FILE [-o OUT]    make a bootable kernel or a Linux program\ncoal run FILE [SECONDS]     build it and run it, kernels in QEMU\ncoal check FILE             only look for mistakes\ncoal ir FILE                show the LLVM code\n"
+
+priv fn work(args: Vec<str>, src: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ToolFailed, Bad } {
+    let verb = args[0].clone()
+    let file = args[1].clone()
+    let p = compile(src)?
+    if verb == "ir" {
+        std.sys.Stdio.write_out(p.ir)?
+        return 0
+    }
+    if verb == "check" {
+        std.sys.Stdio.write_out("$file: ok\n")?
+        return 0
+    }
+    let out = if file.ends_with(".coal") { "${file[0..file.len() - 5]}${if p.linux { "" } else { ".elf" }}" } else { "$file.elf" }
+    if verb == "build" && args.len() == 4 && args[2] == "-o" { out = args[3].clone() }
+    if p.linux {
+        build_linux(p, out)?
+        std.sys.Stdio.eprintln("built $out")
+        if verb == "run" {
+            let cmd = std.sys.command(if out.contains("/") { out.clone() } else { "./$out" })
+            cmd.stdout = .Inherit
+            cmd.stderr = .Inherit
+            let r = std.sys.Process.run_status(cmd)?
+            return if r.status is .Code(0) { 0 } else { 1 }
+        }
+        return 0
+    }
+    let most = build(p, out)?
+    std.sys.Stdio.eprintln("built $out, stack proven: at most $most of $BOOT_STACK bytes")
+    if verb == "run" {
+        let seconds = if args.len() > 2 { args[2].clone() } else { "3" }
+        let cmd = std.sys.argv_command(["timeout", seconds, "qemu-system-x86_64",
+            "-kernel", out.clone(), "-m", "16", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot"])
+        cmd.stdout = .Capture
+        let r = std.sys.Process.run_status(cmd)?
+        std.sys.Stdio.write_out(r.stdout)?
+        // `timeout` ends a halted kernel with 124; QEMU leaving earlier means the kernel crashed.
+        if !(r.status is .Code(124)) {
+            std.sys.Stdio.eprintln("the machine reset or QEMU failed\n${r.stderr}")
+            return 1
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let known = args.len() >= 2 && (args[0] == "build" || args[0] == "run" || args[0] == "check" || args[0] == "ir")
+    if !known {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let src = std.sys.Fs.read_text(args[1]) ?? "\0"
+    if src == "\0" {
+        std.sys.Stdio.eprintln("cannot read ${args[1]}")
+        return 2
+    }
+    work(args, src) catch {
+        Bad { pos, msg } => { std.sys.Stdio.eprintln(explain(args[1], src, Bad { pos, msg })); 1 },
+        ToolFailed { tool, text } => { std.sys.Stdio.eprintln("$tool failed:\n$text"); 3 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot use $path"); 3 },
+    }
+}

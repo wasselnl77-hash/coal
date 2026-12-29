@@ -1,0 +1,15 @@
+# downloaded or built, see test.sh
+toolchain/v*/
+toolchain/dl/
+toolchain/cache/
+toolchain/bin/
+toolchain/current
+compiler/coal
+*.elf
+*.parts/
+examples/bundle
+bench/work/
+bench/race/*_coal
+bench/race/*_c
+bench/race/*_cstatic
+__pycache__/
