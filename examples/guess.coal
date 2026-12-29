@@ -1,0 +1,44 @@
+// Number guessing game: the program thinks of a number, you guess it.
+<- io { Out, Lines }
+<- num { number }
+<- text { trim }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +in = Lines[64](linux @ 0)
+    +target = linux.random.next % 100 + 1
+    +tries:u64 = 0
+
+    "I am thinking of a number from 1 to 100.\n" -> out
+
+    * in.next {
+        "Your guess: " -> out
+
+        // Not a number: say so and go on to the next line.
+        +guess = in.line -> trim -> number ! {
+            "That is not a number.\n" -> out
+            next
+        }
+
+        ? guess < 1 or guess > 100 {
+            "It is between 1 and 100.\n" -> out
+            next
+        }
+
+        tries + 1 -> tries
+
+        ? guess == target {
+            "Correct! You needed " -> out
+            tries -> out.number
+            ? tries == 1 { " try.\n" -> out } ! { " tries.\n" -> out }
+            !!
+        }
+        ! ? guess < target { "Higher.\n" -> out }
+        ! { "Lower.\n" -> out }
+    }
+
+    "No more guesses. The number was " -> out
+    target -> out.number
+    "\n" -> out
+    !! 1
+}

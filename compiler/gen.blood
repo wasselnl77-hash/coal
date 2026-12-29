@@ -938,7 +938,8 @@ fn Cg.settle(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     if !(f.scope[i].role is .Place | .Group) { bad<()>(pos, "$name is not a place, so nothing is on the way to it")? }
     let why = g.settle_local(mut f, i)?
     f.mark(name, false)
-    g.check(mut f, why, pos)?
+    // Without files there is nothing that could go wrong on the way.
+    if g.linux { g.check(mut f, why, pos)? }
 }
 
 /// Ends a place, or someone in a group.

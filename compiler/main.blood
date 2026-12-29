@@ -31,12 +31,12 @@ test "double" {
 }
 "#
 
-const NEW_KERNEL: str = r#"<- dev { Vga, Cursor, Screen, Keyboard, english }
+const NEW_KERNEL: str = r#"<- dev { Vga, Cursor, Window, Keyboard, english }
 
 #Kernel(machine) {
     +vga = Vga(machine @ 0xB8000)
     +cursor = Cursor(machine @ 0x3D4)
-    +screen = Screen(vga, cursor)
+    +screen = Window(vga, 0, 0, 80, 25)
     +keyboard = Keyboard(machine @ 0x60)
 
     "\fhello from NAME, type something\n" -> screen.text
@@ -44,6 +44,7 @@ const NEW_KERNEL: str = r#"<- dev { Vga, Cursor, Screen, Keyboard, english }
         ?? keyboard.status & 1
         +key = keyboard.code
         ? key < 58 and (key -> english) != 0 { key -> english -> screen }
+        screen.place -> cursor
     }
 }
 "#

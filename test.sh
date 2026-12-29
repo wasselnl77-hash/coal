@@ -17,14 +17,24 @@ rm -f /tmp/coal-words.$$
 k=$(mktemp -d); printf '#Kernel(machine) {\n    +a:u8[4] = 0\n    *i : 9 { 1 -> a[i] }\n    !!\n}\n' > "$k/past.coal"
 case "$(compiler/coal run "$k/past.coal" 2>/dev/null)" in *"past.coal:3: this reaches past the end"*) echo "ok   a kernel stops there too";; *) echo "FAIL kernel past the end"; bad=1;; esac
 rm -r "$k"
-compiler/coal build os/main.coal && python3 os/test.py || bad=1
+for f in tests/language lib/num lib/text lib/data lib/io lib/hash os/shell; do
+    if out=$(compiler/coal test $f.coal 2>&1); then echo "ok   $f: $(echo "$out" | grep -c '^ok') tests"; else echo "FAIL $f"; echo "$out" | grep -v '^ok'; bad=1; fi
+done
+compiler/coal build os/main.coal 2>/dev/null && python3 os/test.py || bad=1
+compiler/coal image os/main.coal 2>/dev/null && out=$(python3 os/test.py "$PWD/os/main.img") && echo "ok   the same from a bare disk" || { echo "FAIL disk image"; echo "$out"; bad=1; }
+python3 tests/fuzz.py 400 $RANDOM && echo "ok   damaged programs" || bad=1
 t=$(mktemp -d); trap 'rm -r "$t"' EXIT
 sed 's/\$stack:128/$stack:4/' examples/hello.coal > "$t/tight.coal"
 case "$(compiler/coal build "$t/tight.coal" 2>&1)" in *"limit is 4"*) echo "ok   stack limit refused";; *) echo "FAIL stack limit"; bad=1;; esac
 [ -e "$t/tight.elf" ] && { echo "FAIL a refused kernel was written"; bad=1; }
 compiler/coal build examples/bundle.coal -o "$t/m" 2>/dev/null
-llvm-objcopy --redefine-sym memcpy=coal_memcpy --redefine-sym main=coal_main --redefine-sym _start=coal_start "$t/m.parts/main.o" "$t/m.o" &&
+compiler/coal ir examples/bundle.coal > "$t/m.ll" && clang -O3 -march=native -Wno-override-module -c "$t/m.ll" -o "$t/raw.o" &&
+    llvm-objcopy --redefine-sym memcpy=coal_memcpy --redefine-sym memset=coal_memset --redefine-sym main=coal_main --redefine-sym _start=coal_start "$t/raw.o" "$t/m.o" &&
     clang -O1 compiler/memcpy_test.c "$t/m.o" -o "$t/mtest" && "$t/mtest" && echo "ok   memory copy" || { echo "FAIL memory copy"; bad=1; }
 [ -z "$(llvm-readelf -d "$t/m" | grep NEEDED)" ] && ! llvm-readelf -l "$t/m" | grep -q INTERP && echo "ok   no C library inside" || { echo "FAIL C library"; bad=1; }
 compiler/coal build examples/bundle.coal -o "$t/bundle" 2>/dev/null; "$t/bundle" > /dev/full; [ $? = 1 ] && echo "ok   full disk is noticed" || { echo "FAIL full disk"; bad=1; }
+head -c 300000 /dev/urandom > "$t/a"; compiler/coal build examples/copy.coal -o "$t/copy" 2>/dev/null; "$t/copy" "$t/a" "$t/b" && cmp "$t/a" "$t/b" && echo "ok   copying a file" || { echo "FAIL copy"; bad=1; }
+expect "reading what is typed" $'HALLO\nDU' "$(printf 'hallo\ndu\n' | compiler/coal run examples/shout.coal)"
+(cd "$t" && coal new one 2>/dev/null && [ "$(coal run one/main.coal)" = $'hello from one\n42' ] && coal new two kernel 2>/dev/null && coal build two/main.coal 2>/dev/null) && echo "ok   new projects" || { echo "FAIL new projects"; bad=1; }
+for f in lib/*.coal os/*.coal examples/*.coal tests/*.coal; do cp "$f" "$t/fmt.coal"; coal fmt "$t/fmt.coal" 2>/dev/null; cmp -s "$f" "$t/fmt.coal" || { echo "FAIL $f is not tidy"; bad=1; }; done
 exit $bad
