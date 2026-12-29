@@ -1,98 +1,102 @@
 // Snake. The screen is also the game's memory: a cell that is not empty is deadly,
 // unless it holds the food.
-<- dev { Vga }
+<- dev { Vga, up, down_key, left_key, right_key }
 
-#Snake(vga) {
+empty = 0x0720
+wall = 0x08DB
+skin = 0x0ADB
+apple = 0x0C04
+
+#Snake(vga, random) {
     +body:u16[1024] = 0
     +head:u64 = 0
     +tail:u64 = 0
     +spot:u16 = 0
-    +step:u16 = 1      // added every beat: 1 right, 80 down, 65535 left, 65456 up (numbers wrap)
+    +step:i16 = 1
     +turned = false
     +grow:u64 = 0
-    +luck:u32 = 1
-    +score:u64 = 0
+    +points:u64 = 0
 
-    // 0 is a beat of the clock, 1 starts a new game, letters steer.
-    // Answers whether the game goes on.
-    <- key:u8 -> alive:bool {
-        true -> alive
-        luck * 1103515245 + 12345 + key -> luck
-        +food = false
-
-        ? key == 1 {
-            *i : 2000 { 0x0720 -> vga.show[i] }
-            *i : 80 {
-                0x08DB -> vga.show[i]
-                0x08DB -> vga.show[1920 + i]
-            }
-            *i : 25 {
-                0x08DB -> vga.show[i * 80]
-                0x08DB -> vga.show[i * 80 + 79]
-            }
-            0 -> head
-            0 -> tail
-            0 -> score
-            4 -> grow
-            1 -> step
-            980 -> spot
-            spot -> body[0]
-            0x0ADB -> vga.show[spot]
-            true -> food
-        }
-
-        // One turn per beat, and never straight back.
-        ? not turned {
-            true -> turned
-            ? key == 'w' and step != 80 { 65456 -> step }
-            ! ? key == 's' and step != 65456 { 80 -> step }
-            ! ? key == 'a' and step != 1 { 65535 -> step }
-            ! ? key == 'd' and step != 65535 { 1 -> step }
-            ! { false -> turned }
-        }
-
-        ? key == 0 {
-            false -> turned
-            ? grow > 0 and head - tail < 1000 { grow - 1 -> grow }
-            ! {
-                0x0720 -> vga.show[body[tail % 1024]]
-                tail + 1 -> tail
-            }
-            spot + step -> spot
-            +next = vga.seen[spot]
-            ? next == 0x0C04 {
-                score + 1 -> score
-                grow + 3 -> grow
-                true -> food
-            }
-            ? next != 0x0720 and next != 0x0C04 { false -> alive }
-            ! {
-                head + 1 -> head
-                spot -> body[head % 1024]
-                0x0ADB -> vga.show[spot]
+    // Somewhere empty. After 200 misses the next one is just eaten a bit later.
+    feed <- {
+        *i : 200 {
+            +cell = random.next % 2000
+            ? vga.seen[cell] == empty {
+                apple -> vga.show[cell]
+                done
             }
         }
+    }
 
-        // Somewhere empty. After 200 misses the next beat simply has no food.
-        ? food {
-            +placed = false
-            *i : 200 {
-                ? not placed {
-                    luck * 1103515245 + 12345 -> luck
-                    +cell = (luck >> 8) % 2000
-                    ? vga.seen[cell] == 0x0720 {
-                        0x0C04 -> vga.show[cell]
-                        true -> placed
-                    }
-                }
-            }
-        }
-
-        // Score in the top wall
-        +rest = score
+    // The points in the top wall
+    show <- {
+        +rest = points
         *i : 4 {
-            0x0F00 | (rest % 10 + '0') -> u16 -> vga.show[42 - i]
+            0x0F00 | rest % 10 + '0' -> u16 -> vga.show[42 - i]
             rest / 10 -> rest
         }
     }
+
+    start <- {
+        *i : 2000 { empty -> vga.show[i] }
+        *i : 80 {
+            wall -> vga.show[i]
+            wall -> vga.show[1920 + i]
+        }
+        *i : 25 {
+            wall -> vga.show[i * 80]
+            wall -> vga.show[i * 80 + 79]
+        }
+        0 -> head
+        0 -> tail
+        0 -> points
+        4 -> grow
+        1 -> step
+        980 -> spot
+        spot -> body[0]
+        skin -> vga.show[spot]
+        -> feed
+        -> show
+    }
+
+    // One turn per beat, and never straight back.
+    <- key:u8 {
+        ? turned { done }
+        +to:i16 = 0
+        ? key == 'w' or key == up { -80 -> to }
+        ? key == 's' or key == down_key { 80 -> to }
+        ? key == 'a' or key == left_key { -1 -> to }
+        ? key == 'd' or key == right_key { 1 -> to }
+        ? to != 0 and to != -step {
+            to -> step
+            true -> turned
+        }
+    }
+
+    // One step further. Answers whether the game goes on.
+    beat -> alive:bool {
+        true -> alive
+        false -> turned
+        ? grow > 0 and head - tail < 1000 { grow - 1 -> grow }
+        ! {
+            empty -> vga.show[body[tail % 1024]]
+            tail + 1 -> tail
+        }
+        ((spot -> i16) + step) -> u16 -> spot
+        +ahead = vga.seen[spot]
+        ? ahead != empty and ahead != apple {
+            false -> alive
+            done
+        }
+        head + 1 -> head
+        spot -> body[head % 1024]
+        skin -> vga.show[spot]
+        ? ahead == apple {
+            points + 1 -> points
+            grow + 3 -> grow
+            -> feed
+            -> show
+        }
+    }
+    score -> n:u64 { points -> n }
 }

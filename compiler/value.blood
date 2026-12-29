@@ -44,13 +44,25 @@ fn Cg.truth(g: Cg, mut f: Fx, v: Val, pos: u64) -> str fails { Bad } {
     }
 }
 
+/// `ty`, or the next bigger type that has room for the number `v` written in the code.
+fn roomy(ty: Ty, v: Val) -> Ty {
+    for bits in [8u64, 16, 32, 64] {
+        if ty is .Int(b) { if bits >= b && !v.neg && v.num <= max_of(bits) { return .Int(bits) } }
+        if ty is .Sig(b) {
+            let edge = 1u64 << (bits - 1)
+            if bits >= b && (v.num < edge || (v.neg && v.num == edge)) { return .Sig(bits) }
+        }
+    }
+    ty
+}
+
 /// The number type both sides fit in.
 fn Cg.meet(g: Cg, l: Val, r: Val, op: str, pos: u64) -> Ty fails { Bad } {
     for t in [l.ty, r.ty] {
         if !(t is .Int(_) | .Sig(_) | .Lit) { bad<()>(pos, "$op works on numbers, not on ${g.show_ty(t)}")? }
     }
-    if l.ty is .Lit { return if r.ty is .Lit { if l.neg || r.neg { .Sig(64) } else { .Int(64) } } else { r.ty } }
-    if r.ty is .Lit { return l.ty }
+    if l.ty is .Lit { return if r.ty is .Lit { if l.neg || r.neg { .Sig(64) } else { .Int(64) } } else { roomy(r.ty, l) } }
+    if r.ty is .Lit { return roomy(l.ty, r) }
     if l.ty is .Int(a) { if r.ty is .Int(b) { return .Int(if a > b { a } else { b }) } }
     if l.ty is .Sig(a) { if r.ty is .Sig(b) { return .Sig(if a > b { a } else { b }) } }
     if l.ty is .Int(a) { if r.ty is .Sig(b) { if a < b { return r.ty } } }
@@ -581,6 +593,14 @@ fn Cg.item(mut g: Cg, mut f: Fx, array: u64, index: u64, pos: u64) -> str fails 
     f.let("getelementptr inbounds [$count x ${mem_ty(f.scope[array].ty)}], ptr ${f.scope[array].a}, i64 0, i64 $i")
 }
 
+/// The value of `n`, which is going to be a `want`: numbers that are chosen between become that right away.
+fn Cg.expr_for(mut g: Cg, mut f: Fx, n: u64, want: Ty) -> Val fails { Bad } {
+    f.hint = if want is .Int(_) | .Sig(_) && g.ast.nodes[n].kind is .Choose { .Some(want) } else { .None }
+    let v = g.expr(mut f, n)?
+    f.hint = .None
+    v
+}
+
 /// The common type of two values that stand for the same thing.
 fn Cg.common(g: Cg, a: Val, b: Val, pos: u64) -> Ty fails { Bad } {
     if a.ty == b.ty && !(a.ty is .Lit) { return a.ty }
@@ -592,6 +612,8 @@ fn Cg.common(g: Cg, a: Val, b: Val, pos: u64) -> Ty fails { Bad } {
 fn Cg.choose(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
     let pos = g.ast.nodes[n].pos
     let kids = g.ast.nodes[n].kids.clone()
+    let hint = f.hint
+    f.hint = .None
     let c = g.expr(mut f, kids[0])?
     let t = g.truth(mut f, c, pos)?
     if t == "true" { return g.expr(mut f, kids[1])? }
@@ -605,11 +627,14 @@ fn Cg.choose(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
     let join = f.label("join")
     f.put("br i1 $t, label %$yes, label %$no")
     f.start(yes)
+    if g.ast.nodes[kids[1]].kind is .Choose { f.hint = hint }
     let a = g.expr(mut f, kids[1])?
     f.jump(keep_a)
     f.start(no)
+    f.hint = if g.ast.nodes[kids[2]].kind is .Choose { hint } else { .None }
     let b = g.expr(mut f, kids[2])?
     f.jump(keep_b)
+    f.hint = hint
     let out = g.join_values(mut f, a, b, keep_a, keep_b, join, pos)?
     f.lean = leaned
     out
@@ -625,7 +650,11 @@ fn Ast.below_zero(a: Ast, n: u64) -> bool {
 /// Both ways are written; each stores its value and goes on together.
 fn Cg.join_values(mut g: Cg, mut f: Fx, a: Val, b: Val, keep_a: str, keep_b: str, join: str, pos: u64) -> Val fails { Bad } {
     let ty = g.common(a, b, pos)?
-    if a.ty is .Lit && b.ty is .Lit && f.lean { ty = .Sig(64) }
+    if a.ty is .Lit && b.ty is .Lit {
+        if f.lean { ty = .Sig(64) }
+        if f.hint is .Some(want) { ty = want }
+    }
+    f.hint = .None
     if !(ty is .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(pos, "${g.show_ty(ty)} cannot be chosen like this")? }
     let slot = f.slot(mem_ty(ty))
     f.start(keep_a)
@@ -697,7 +726,7 @@ fn Cg.arguments(mut g: Cg, mut f: Fx, inputs: Vec<Param>, me: Option<u64>, value
     for k in 0..given.len() {
         let want = g.param_ty(inputs[k], me)?
         let at = g.ast.nodes[given[k]].pos
-        let v = g.expr(mut f, given[k])?
+        let v = g.expr_for(mut f, given[k], want)?
         let x = g.fit(mut f, v, want, if given.len() == 1 { pos } else { at })?
         if x.local { local = true }
         if args != "" { args.push(", ") }

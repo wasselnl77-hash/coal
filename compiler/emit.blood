@@ -92,6 +92,8 @@ struct Fx {
     fails: bool = false
     /// Numbers that are chosen between become signed, because one of them is below zero.
     lean: bool = false
+    /// What the numbers being chosen between are for.
+    hint: Option<Ty> = .None
     catches: Vec<Catching> = []
     loops: Vec<LoopAt> = []
 }

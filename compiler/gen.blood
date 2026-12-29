@@ -56,6 +56,11 @@ fn Cg.has_register(g: Cg, b: u64, name: str) -> bool {
     false
 }
 
+fn Cg.reg_ty(g: Cg, b: u64, name: str) -> Ty {
+    for r in g.ast.blueprints[b].regs { if r.name == name { return .Int(r.bits) } }
+    .Lit
+}
+
 fn Cg.show_ty(g: Cg, t: Ty) -> str {
     match t {
         .Lit => "a number",
@@ -252,9 +257,11 @@ fn Cg.calc(mut g: Cg, c: u64, pos: u64) -> Called fails { Bad } {
         g.block(mut f, body)?
         if !f.done && !f.answered { bad<()>(at, "$name does not answer on every path")? }
     } else {
-        let v = g.expr(mut f, body)?
+        let wanted: Ty = .Lit
+        if output is .Some(p) { wanted = g.param_ty(p, .None)? }
+        let v = g.expr_for(mut f, body, wanted)?
         let ty: Ty = if v.ty is .Lit { if v.neg { .Sig(64) } else { .Int(64) } } else { v.ty }
-        if output is .Some(p) { ty = g.param_ty(p, .None)? }
+        if output.is_some() { ty = wanted }
         if !(ty is .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(at, "a calculation gives back a number, true or false, or text")? }
         let x = g.fit(mut f, v, ty, g.ast.nodes[body].pos)?
         let slot = f.slot(mem_ty(ty))
@@ -538,7 +545,7 @@ fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     if g.ast.nodes[kid].kind is .Nothing { bad<()>(pos, "expected = and what $name starts with")? }
     if g.ast.nodes[kid].kind is .List { return g.create_list(mut f, name, kid, ty, if counted { count } else { 0 }, depth, pos)? }
     if sized && !counted { bad<()>(pos, "[] counts the items of a list, like [1, 2, 3]")? }
-    let v = g.expr(mut f, kid)?
+    let v = g.expr_for(mut f, kid, ty)?
     if ty is .Lit { ty = if v.ty is .Lit { if v.neg { .Sig(64) } else { .Int(64) } } else { v.ty } }
     if !(ty is .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(pos, "${g.show_ty(ty)} cannot be kept under a name")? }
     let x = g.fit(mut f, v, ty, pos)?
@@ -641,7 +648,7 @@ fn Cg.send(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
         .Calc(_) => bad(pos, "the answer of $name goes nowhere, send it on")?,
         .Reg(b, ptr, reg, index) => {
             if asked { bad<()>(pos, "a register is hardware and gets everything right away, use ->")? }
-            let v = g.expr(mut f, value)?
+            let v = g.expr_for(mut f, value, g.reg_ty(b, reg))?
             let r = g.register(mut f, b, ptr, reg, index, pos)?
             g.write_register(mut f, r, v, reg, pos)?
         },
@@ -671,7 +678,7 @@ fn Cg.send_local(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64, asked: bool,
     if asked && !(ty is .File) { bad<()>(pos, "$name changes right away, use ->")? }
     if f.scope[i].role is .Array {
         if how == TO_ITEM {
-            let v = g.expr(mut f, value)?
+            let v = g.expr_for(mut f, value, ty)?
             let x = g.fit(mut f, v, ty, pos)?
             if ty is .Text && !x.fixed { bad<()>(pos, "$name can only hold text that never changes")? }
             let item = g.item(mut f, i, kids[0], pos)?
@@ -682,7 +689,7 @@ fn Cg.send_local(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64, asked: bool,
         return g.copy_in(mut f, value, i, to)?
     }
     if how != TO_PLAIN { bad<()>(pos, "$name is not an array")? }
-    let v = g.expr(mut f, value)?
+    let v = g.expr_for(mut f, value, ty)?
     match f.scope[i].role {
         .Answer => {
             let x = g.fit(mut f, v, ty, pos)?

@@ -1,49 +1,37 @@
 // A small operating system in Coal. Everything it can touch is created right here.
-<- dev { Vga, Cursor, Screen, Keyboard, Clock, Timer, german, german_shift, english, english_shift }
-<- text { Print, Number }
-<- snake { Snake }
+<- dev { Vga, Cursor, Keyboard, Calendar, Pci, Letters }
 <- shell { Shell, Power }
-
-// Key presses to letters.
-#Keys(shell) {
-    +shift = false
-    +us = false
-
-    <- code:u8 {
-        ? code == 0x2A or code == 0x36 { true -> shift }
-        ! ? code == 0xAA or code == 0xB6 { false -> shift }
-        ! ? code == 0x3B { not us -> us }
-        ! ? code < 58 {
-            +letter:u8 = 0
-            ? us {
-                ? shift { code -> english_shift -> letter } ! { code -> english -> letter }
-            }
-            ! {
-                ? shift { code -> german_shift -> letter } ! { code -> german -> letter }
-            }
-            ? letter != 0 { letter -> shell }
-        }
-    }
-}
 
 #Kernel(machine) {
     +vga = Vga(machine @ 0xB8000)
     +cursor = Cursor(machine @ 0x3D4)
-    +screen = Screen(vga, cursor)
-    +print = Print(screen)
-    +number = Number(screen)
     +keyboard = Keyboard(machine @ 0x60)
-    +clock = Clock(machine @ 0x70)
-    +timer = Timer(machine @ 0x40)
+    +calendar = Calendar(machine @ 0x70)
+    +pci = Pci(machine @ 0xCF8)
     +power = Power(machine @ 0x604)
-    +snake = Snake(vga)
-    +shell = Shell(screen, print, number, clock, keyboard, power, snake, machine.size)
-    +keys = Keys(shell)
+    +shell = Shell(vga, cursor, calendar, pci, keyboard, power, machine.clock, machine.random, machine.size)
+    +letters = Letters()
 
-    "\fCOAL\n\ntype help\n\n> " -> print
+    -> shell.start
+    "type help\n\n" -> shell.say
+    -> shell.ask
 
+    +next_beat = 0
+    +next_step = 0
     * {
-        ? keyboard.status & 1 { keyboard.code -> keys }
-        ? (2 -> timer) { 0 -> shell }
+        // The processor sleeps here until a key is pressed or it is time for something.
+        ?? keyboard.status & 1 or machine.clock.ms >= next_beat or machine.clock.ms >= next_step
+        ? keyboard.status & 1 {
+            +letter = keyboard.code -> letters
+            ? letter != 0 { letter -> shell }
+        }
+        ? machine.clock.ms >= next_beat {
+            machine.clock.ms + 40 -> next_beat
+            -> shell.beat
+        }
+        ? machine.clock.ms >= next_step {
+            machine.clock.ms + 110 -> next_step
+            -> shell.game
+        }
     }
 }

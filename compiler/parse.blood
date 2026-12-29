@@ -527,8 +527,9 @@ fn Parser.alone(p: Parser) -> bool { p.at + 1 >= p.toks.len() || p.toks[p.at + 1
 fn Parser.statement(mut p: Parser) -> u64 fails { Bad } {
     let pos = p.pos()
     if p.take("+") { return p.create(pos)? }
-    // `-x` ends x, but `-1 -> y` sends a number.
-    if p.sym("-") && !p.kind_at(1, .Num) {
+    // `-x` alone ends x, `-x -> y` sends a number.
+    let alone = p.at + 2 >= p.toks.len() || p.toks[p.at + 2].first || p.sym_at(2, "}") || p.sym_at(2, "[")
+    if p.sym("-") && !p.kind_at(1, .Num) && alone {
         p.at += 1
         let text = p.name("of the place that ends")?
         let kids: Vec<u64> = []

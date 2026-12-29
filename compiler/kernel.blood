@@ -62,9 +62,32 @@ define void @coal.trap(i64 %which) noinline cold ATTRS {
   unreachable
 }
 
-; Between two looks of ??: short breaks first, then sleep until the next interrupt.
+@coal.rest.since = internal global i64 0
+
+define internal i64 @coal.cycles() alwaysinline ATTRS {
+  %c = call { i32, i32 } asm sideeffect "rdtsc", "={ax},={dx},~{dirflag},~{fpsr},~{flags}"()
+  %lo = extractvalue { i32, i32 } %c, 0
+  %hi = extractvalue { i32, i32 } %c, 1
+  %l = zext i32 %lo to i64
+  %h = zext i32 %hi to i64
+  %u = shl i64 %h, 32
+  %r = or i64 %u, %l
+  ret i64 %r
+}
+
+; Between two looks of ??: short breaks for about a tenth of a millisecond, because hardware often
+; answers right away. Then sleep until the next interrupt.
 define internal void @coal.rest(i64 %round) noinline ATTRS {
-  %early = icmp ult i64 %round, 4000
+  %now = call i64 @coal.cycles()
+  %first = icmp eq i64 %round, 0
+  br i1 %first, label %begin, label %look
+begin:
+  store i64 %now, ptr @coal.rest.since
+  br label %short
+look:
+  %since = load i64, ptr @coal.rest.since
+  %gone = sub i64 %now, %since
+  %early = icmp ult i64 %gone, 300000
   br i1 %early, label %short, label %long
 short:
   call void asm sideeffect "pause", "~{memory},~{dirflag},~{fpsr},~{flags}"()

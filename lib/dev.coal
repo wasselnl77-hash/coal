@@ -5,6 +5,12 @@
 #Serial(port) {
     data   -> @0
     status <- @5
+    <- text {
+        *b : text {
+            ?? status & 0x20
+            b -> data
+        }
+    }
 }
 
 // Text screen of 80 x 25 cells, machine @ 0xB8000. A cell is color * 256 + letter.
@@ -14,44 +20,79 @@
     seen:u16[2000] <- @0
 }
 
-// The blinking cursor, machine @ 0x3D4
+// The blinking cursor, machine @ 0x3D4. 0 to 1999, or 2000 to hide it.
 #Cursor(port) {
     pick  -> @0
     value -> @1
+    <- at:u64 {
+        14 -> pick
+        at >> 8 -> u8 -> value
+        15 -> pick
+        at -> u8 -> value
+    }
 }
 
-// Writes letters one after another. '\n' starts a line, '\b' takes one back, '\f' clears.
-#Screen(vga, cursor) {
-    +at:u16 = 0
+// A part of the screen that is written like paper: letters one after another, and when it is
+// full everything moves up. '\n' starts a line, '\b' takes a letter back, '\f' clears.
+#Window(vga, left:u64, top:u64, width:u64, height:u64) {
+    +x:u64 = 0
+    +y:u64 = 0
     +color:u16 = 0x0700
 
-    <- c:u8  $stack:128 {
-        ? c == '\n' { at / 80 * 80 + 80 -> at }
-        ! ? c == '\f' {
-            *i : 2000 { color | ' ' -> vga.show[i] }
-            0 -> at
+    cell <- (cx:u64, cy:u64, what:u16) {
+        ? cx < width and cy < height { what -> vga.show[(top + cy) * 80 + left + cx] }
+    }
+    clear <- {
+        *cy : height { *cx : width { color | ' ' -> vga.show[(top + cy) * 80 + left + cx] } }
+        0 -> x
+        0 -> y
+    }
+    down <- {
+        0 -> x
+        ? y + 1 < height {
+            y + 1 -> y
+            done
         }
+        *cy : height - 1 {
+            *cx : width { vga.seen[(top + cy + 1) * 80 + left + cx] -> vga.show[(top + cy) * 80 + left + cx] }
+        }
+        *cx : width { color | ' ' -> vga.show[(top + height - 1) * 80 + left + cx] }
+    }
+    letter <- c:u8 {
+        ? c == '\n' { -> down }
+        ! ? c == '\f' { -> clear }
         ! ? c == '\b' {
-            ? at > 0 {
-                at - 1 -> at
-                color | ' ' -> vga.show[at]
+            ? x > 0 { x - 1 -> x }
+            ! ? y > 0 {
+                y - 1 -> y
+                width - 1 -> x
             }
+            (x, y, color | ' ') -> cell
         }
         ! {
-            color | c -> vga.show[at]
-            at + 1 -> at
+            (x, y, color | c) -> cell
+            x + 1 -> x
+            ? x == width { -> down }
         }
-        // Full: everything moves up one line.
-        ? at >= 2000 {
-            *i : 1920 { vga.seen[i + 80] -> vga.show[i] }
-            *i : 80 { color | ' ' -> vga.show[1920 + i] }
-            1920 -> at
-        }
-        14 -> cursor.pick
-        (at >> 8) -> u8 -> cursor.value
-        15 -> cursor.pick
-        at -> u8 -> cursor.value
     }
+    <- c:u8 { c -> letter }
+    text <- text { *b : text { b -> letter } }
+    number <- n:u64 {
+        +digits:u8[20] = '0'
+        +rest = n
+        +first = 20
+        * {
+            first - 1 -> first
+            (rest % 10 + '0') -> u8 -> digits[first]
+            rest / 10 -> rest
+            ? rest == 0 { leave }
+        }
+        digits[first..] -> text
+    }
+    // Colors like 0x0A00: light green on black
+    paint <- c:u16 { c & 0xFF00 -> color }
+    // Where the next letter goes, for the cursor
+    place -> at:u64 { (top + y) * 80 + left + x -> at }
 }
 
 // Keyboard, machine @ 0x60
@@ -62,41 +103,26 @@
 }
 
 // Date and time chip, machine @ 0x70
-#Clock(port) {
+#Calendar(port) {
     pick  -> @0
     value <- @1
+    // 0 seconds, 2 minutes, 4 hours, 7 day, 8 month, 9 year
+    <- which:u8 -> n:u64 {
+        which -> pick
+        +b = value
+        // The chip counts 7 as 0x07 and 42 as 0x42.
+        (b >> 4) * 10 + (b & 15) -> n
+    }
 }
 
-// The chip counts 7 as 0x07 and 42 as 0x42
-decimal <- b:u8 = (b >> 4) * 10 + (b & 15)
-
-// Beats about 18 times a second, machine @ 0x40. Ask at least that often:
-// it answers true once every `every` beats.
-#Timer(port) {
-    count   <- @0
-    start   -> @0
-    command -> @3
-    +last:u16 = 0
-    +beats:u64 = 0
-    0x34 -> command
-    0 -> start
-    0 -> start
-
-    <- every:u64 -> now:bool {
-        0 -> command
-        +low:u16 = count
-        +high:u16 = count
-        +left = high << 8 | low
-        false -> now
-        // It counts down, so a bigger number means it started over.
-        ? left > last {
-            beats + 1 -> beats
-            ? beats >= every {
-                0 -> beats
-                true -> now
-            }
-        }
-        left -> last
+// Everything plugged into the PCI bus, machine @ 0xCF8
+#Pci(port) {
+    pick:u32  -> @0
+    value:u32 <- @4
+    // Vendor in the lower, device in the upper half; 0xFFFFFFFF when nobody is there
+    <- (bus:u32, slot:u32, field:u32) -> n:u32 {
+        0x80000000 | bus << 16 | slot << 11 | field & 0xFC -> pick
+        value -> n
     }
 }
 
@@ -105,3 +131,33 @@ english <- code:u8 = "\0\01234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbn
 english_shift <- code:u8 = "\0\0!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 \0\0\0\0\0\0"[code & 63]
 german <- code:u8 = "\0\01234567890\0'\b\tqwertzuiop\0+\n\0asdfghjkl\0\0^\0#yxcvbnm,.-\0*\0 \0\0\0\0\0\0"[code & 63]
 german_shift <- code:u8 = "\0\0!\"\0$%&/()=?`\b\tQWERTZUIOP\0*\n\0ASDFGHJKL\0\0\0\0'YXCVBNM;:_\0*\0 \0\0\0\0\0\0"[code & 63]
+
+up = 1
+down_key = 2
+left_key = 3
+right_key = 4
+
+// Remembers shift and the language of the keyboard. Answers a letter, up, down, left, right, or 0.
+#Letters {
+    +shift = false
+    +us = false
+    +far = false
+    <- code:u8 -> letter:u8 {
+        0 -> letter
+        +was_far = far
+        code == 0xE0 -> far
+        ? code == 0x2A or code == 0x36 { true -> shift }
+        ! ? code == 0xAA or code == 0xB6 { false -> shift }
+        ! ? code == 0x3B { not us -> us }
+        ! ? code == 0x48 { up -> letter }
+        ! ? code == 0x50 { down_key -> letter }
+        ! ? code == 0x4B { left_key -> letter }
+        ! ? code == 0x4D { right_key -> letter }
+        ! ? code < 58 and not was_far {
+            ? us and shift { code -> english_shift -> letter }
+            ! ? us { code -> english -> letter }
+            ! ? shift { code -> german_shift -> letter }
+            ! { code -> german -> letter }
+        }
+    }
+}
