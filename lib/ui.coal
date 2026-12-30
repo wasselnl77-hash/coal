@@ -38,6 +38,12 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
     +used:u64 = 0
     +caret:u64 = 0
     +edits:u64 = 0
+    // The other end of what is marked, and the first byte that is shown
+    +mark:u64 = 0
+    +view:u64 = 0
+    +last_press:u64 = 0
+    +last_field:u64 = 0
+    +whole_word = false
 
     +back:u32 = 0x000000
     +front:u32 = 0xFFFFFF
@@ -111,7 +117,7 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
                 s.look -> look
             }
         }
-        ? e.x < wide { look -> window.look }
+        ? e.x < 1000000 { look -> window.look }
     }
     event -> what:Event { e -> what }
     // Whether this key was pressed, and not written into a field
@@ -250,6 +256,42 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
         *i : at..used - n { edit[i + n] -> edit[i] }
         used - n -> used
     }
+    // Whether this byte is inside a word
+    in_word <- at:u64 -> yes:bool {
+        +c = edit[at]
+        c >= '0' and c <= '9' or c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_' or c >= 0x80 -> yes
+    }
+    word_left <- at:u64 -> to:u64 {
+        at -> to
+        * to > 0 and not (to - 1 -> in_word) { to - 1 -> to }
+        * to > 0 and (to - 1 -> in_word) { to - 1 -> to }
+    }
+    word_right <- at:u64 -> to:u64 {
+        at -> to
+        * to < used and not (to -> in_word) { to + 1 -> to }
+        * to < used and (to -> in_word) { to + 1 -> to }
+    }
+    // The marked part goes away, and whether there was one
+    cut_mark -> yes:bool {
+        +from = caret < mark ? caret ! mark
+        +to = caret < mark ? mark ! caret
+        from != to -> yes
+        (from, to - from) -> cut_out
+        from -> caret
+        from -> mark
+    }
+    // As much of it as fits, on one line
+    insert <- (new:text, most:u64) {
+        +was = cut_mark
+        +most_here = most < 1024 ? most ! 1024
+        +n = used >= most_here ? 0 ! most_here - used
+        ? n < new.length { * n > 0 and new[n] & 0xC0 == 0x80 { n - 1 -> n } } ! { new.length -> n }
+        *i : used - caret { edit[used - 1 - i] -> edit[used - 1 - i + n] }
+        *i : n { new[i] < ' ' ? ' ' ! new[i] -> edit[caret + i] }
+        used + n -> used
+        caret + n -> caret
+        caret -> mark
+    }
     // A text to write in, `most` bytes at most
     field <- (x:u64, y:u64, w:u64, is:text, most:u64) -> now:text {
         +h = 32
@@ -262,56 +304,107 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
             is.length < 1024 ? is.length ! 1024 -> used
             is[0..used] -> edit[0..used]
             used -> caret
+            0 -> mark
+            0 -> view
         }
         ? not mine and edits == id { 0 -> edits }
         ? mine and e.what == key {
             // What was drawn above may show this text, too
             true -> stale
             +code = e.key
-            ? code == left_key { caret - (caret -> before) -> caret }
-            ! ? code == right_key { caret + (caret -> behind) -> caret }
+            +low = caret < mark ? caret ! mark
+            +top = caret < mark ? mark ! caret
+            +letter = e.letter >= 'A' and e.letter <= 'Z' ? e.letter + 32 ! e.letter
+            +moves = true
+            ? code == left_key { (e.ctrl ? (caret -> word_left) ! low != top and not e.shift ? low ! caret - (caret -> before)) -> caret }
+            ! ? code == right_key { (e.ctrl ? (caret -> word_right) ! low != top and not e.shift ? top ! caret + (caret -> behind)) -> caret }
             ! ? code == home_key { 0 -> caret }
             ! ? code == end_key { used -> caret }
+            ! { false -> moves }
+            ? moves { ? not e.shift { caret -> mark } }
             ! ? code == back_key {
-                +n = caret -> before
-                caret - n -> caret
-                (caret, n) -> cut_out
-            }
-            ! ? code == delete_key { (caret, caret -> behind) -> cut_out }
-            ! ? e.letter >= 32 and not e.ctrl and not e.alt and code != tab_key {
-                +new = "\(e.letter:letter)"
-                +most_here = most < 1024 ? most ! 1024
-                ? used + new.length <= most_here {
-                    *i : used - caret { edit[used - 1 - i] -> edit[used - 1 - i + new.length] }
-                    new -> edit[caret..caret + new.length]
-                    used + new.length -> used
-                    caret + new.length -> caret
+                ? not cut_mark {
+                    +n = e.ctrl ? caret - (caret -> word_left) ! (caret -> before)
+                    caret - n -> caret
+                    caret -> mark
+                    (caret, n) -> cut_out
                 }
+            }
+            ! ? code == delete_key { ? not cut_mark { (caret, e.ctrl ? (caret -> word_right) - caret ! (caret -> behind)) -> cut_out } }
+            ! ? e.ctrl and not e.alt {
+                ? letter == 'a' {
+                    0 -> mark
+                    used -> caret
+                }
+                ? (letter == 'c' or letter == 'x') and low != top {
+                    edit[low..top] -> window.copy
+                    ? letter == 'x' { +was = cut_mark }
+                }
+                ? letter == 'v' { (window.paste, most) -> insert }
+                letter == 'a' or letter == 'c' or letter == 'x' or letter == 'v' -> typed
+            }
+            ! ? e.letter >= 32 and not e.alt and code != tab_key {
+                ("\(e.letter:letter)", most) -> insert
                 true -> typed
             }
         }
-        ? mine { edit[0..used] -> now } ! { is -> now }
-        // The end that fits, or more of it when the place to write is further left
-        +from = 0
-        +stop = mine ? caret ! now.length
-        * from < stop and ((normal, now[from..stop]) -> window.width) + 4 > w {
-            from + 1 -> from
-            * from < stop and now[from] & 0xC0 == 0x80 { from + 1 -> from }
+        ? mine and held == id and e.x < 1000000 {
+            // To where the mouse is, and everything on the way there is marked
+            +to = view
+            ? e.x < x { view - (view -> before) -> to }
+            * to < used {
+                +n = to -> behind
+                +left = (normal, edit[view..to]) -> window.width
+                +next_left = (normal, edit[view..to + n]) -> window.width
+                ? x + (left + next_left) / 2 >= e.x or next_left > w + 16 { leave }
+                to + n -> to
+            }
+            ? to != caret and not whole_word { true -> stale }
+            ? e.what == pressed or not whole_word { to -> caret }
+            ? e.what == pressed {
+                +ms = window.ms
+                ? ms - last_press < 400 and id == last_field {
+                    // Twice is the whole word
+                    * caret < used and (caret -> in_word) { caret + 1 -> caret }
+                    caret -> mark
+                    * mark > 0 and (mark - 1 -> in_word) { mark - 1 -> mark }
+                    true -> whole_word
+                } ! {
+                    ? not e.shift { caret -> mark }
+                    false -> whole_word
+                }
+                ms -> last_press
+                id -> last_field
+            }
         }
-        +to = stop
+        ? mine { edit[0..used] -> now } ! { is -> now }
+        +from = 0
+        ? mine {
+            // The part that is shown stays where it is, as long as the end of the marked part is in it
+            ? caret < view { caret -> view }
+            * view < caret and ((normal, edit[view..caret]) -> window.width) + 4 > w { view + (view -> behind) -> view }
+            * view > 0 and ((normal, edit[view - (view -> before)..used]) -> window.width) + 4 <= w { view - (view -> before) -> view }
+            view -> from
+        }
+        +to = from
         * to < now.length {
             +more = to + 1
             * more < now.length and now[more] & 0xC0 == 0x80 { more + 1 -> more }
             ? ((normal, now[from..more]) -> window.width) + 4 > w { leave }
             more -> to
         }
-        ? mine and hit and e.x < 1000000 {
-            // To where the mouse is
-            from -> caret
-            * caret < to and x + ((normal, now[from..caret]) -> window.width) + 4 < e.x { caret + (caret -> behind) -> caret }
-        }
         (x, y + 5, normal, front, now[from..to]) -> window.write
         (x, y + h - 1, w, 1, mine ? front ! ((x, y) -> is_hot) ? quiet ! edge) -> window.box
-        ? mine and caret >= from { (x + ((normal, now[from..caret]) -> window.width), y + 4, 1, 22, front) -> window.box }
+        ? mine {
+            +low = caret < mark ? caret ! mark
+            +top = caret < mark ? mark ! caret
+            ? low < from { from -> low }
+            ? top > to { to -> top }
+            +left = x + ((normal, now[from..low < to ? low ! to]) -> window.width)
+            ? low < top {
+                (left, y + 3, (normal, now[low..top]) -> window.width, 24, front) -> window.box
+                (left, y + 5, normal, back, now[low..top]) -> window.write
+            } ! ? caret == mark { (left, y + 4, 1, 22, front) -> window.box }
+        }
     }
 }

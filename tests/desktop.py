@@ -1,7 +1,7 @@
 """A pretend Wayland desktop for one program: it checks what the program says, sends it a mouse and keys, and keeps its picture."""
 import os, socket, struct, subprocess, sys, tempfile, time, zlib, array, ctypes
 
-GLOBALS = [("wl_compositor", 4), ("wl_shm", 1), ("xdg_wm_base", 2), ("wl_seat", 7), ("zxdg_decoration_manager_v1", 1), ("wp_cursor_shape_manager_v1", 1), ("wl_output", 4)]
+GLOBALS = [("wl_compositor", 4), ("wl_shm", 1), ("xdg_wm_base", 2), ("wl_seat", 7), ("zxdg_decoration_manager_v1", 1), ("wp_cursor_shape_manager_v1", 1), ("wl_output", 4), ("wl_data_device_manager", 3)]
 
 def keymap(layout=b"de"):
     """The text a real desktop sends, made by the library all of them use."""
@@ -14,13 +14,14 @@ def keymap(layout=b"de"):
     return x.xkb_keymap_get_as_string(x.xkb_keymap_new_from_names(x.xkb_context_new(0), ctypes.byref(Names(b"evdev", b"pc105", layout, b"", b"")), 0), 1)
 
 class Desktop:
-    def __init__(self, argv, layout=b"de", bars=True, **more):
+    def __init__(self, argv, layout=b"de", bars=True, shapes=True, **more):
         self.dir = tempfile.mkdtemp()
         s = socket.socket(socket.AF_UNIX); s.bind(self.dir + "/wayland-t"); s.listen(1)
         env = dict(os.environ, XDG_RUNTIME_DIR=self.dir, WAYLAND_DISPLAY="wayland-t", **more.pop("env", {}))
         self.program = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **more)
         s.settimeout(5); self.sock, _ = s.accept(); self.sock.settimeout(5)
-        self.layout, self.bars = layout, bars
+        self.layout, self.bars, self.shapes = layout, bars, shapes
+        self.asked = []; self.offer = 0xFF000000; self.theirs = b""; self.source = 0; self.kinds = {}; self.arrow = False; self.limits = {}
         self.what = {1: "wl_display"}; self.data = b""; self.fds = []; self.shows = 0; self.pool = None; self.title = self.app = None
         self.size = None; self.cursor = 0; self.damage = []; self.gone = False; self.serial = 100
         self.ids = {}
@@ -52,7 +53,7 @@ class Desktop:
         t = b[at + 4:at + 4 + n]; assert t.endswith(b"\0"), "a text without its end"
         return t[:-1].decode(), at + 4 + n + (-n % 4)
     def new(self, i, kind):
-        assert i not in self.what and i == max(self.what) + 1, f"{i} is no good number for a new {kind}"
+        assert i not in self.what and i == max(k for k in self.what if k < 0xFF000000) + 1, f"{i} is no good number for a new {kind}"
         self.what[i] = kind; self.ids[kind] = i
     def request(self, obj, op, b):
         kind = self.what[obj]; u = lambda k: struct.unpack_from("<I", b, k * 4)[0]
@@ -60,7 +61,7 @@ class Desktop:
         elif kind == "wl_display" and op == 1:
             self.new(u(0), "wl_registry")
             for k, (name, v) in enumerate(GLOBALS):
-                if self.bars or "decoration" not in name: self.event(u(0), 0, struct.pack("<I", k + 1) + self.string(name) + struct.pack("<I", v))
+                if (self.bars or "decoration" not in name) and (self.shapes or "cursor" not in name): self.event(u(0), 0, struct.pack("<I", k + 1) + self.string(name) + struct.pack("<I", v))
         elif kind == "wl_registry":
             name, at = self.text_at(b, 4); v, i = struct.unpack_from("<II", b, at)
             assert GLOBALS[u(0) - 1][0] == name and v <= GLOBALS[u(0) - 1][1]
@@ -72,15 +73,30 @@ class Desktop:
             self.new(u(0), "wl_shm_pool"); self.pool = (self.fds.pop(0), u(1))
             assert os.fstat(self.pool[0]).st_size >= self.pool[1]
         elif (kind, op) == ("wl_shm_pool", 0):
-            self.new(u(0), "wl_buffer"); self.size = (u(2), u(3)); assert u(4) == u(2) * 4 and u(1) + u(4) * u(3) <= self.pool[1] and u(5) == 1
-        elif (kind, op) == ("xdg_wm_base", 2): self.new(u(0), "xdg_surface")
+            self.new(u(0), "wl_buffer"); assert u(4) == u(2) * 4 and u(1) + u(4) * u(3) <= self.pool[1]
+            if u(5) == 1: self.size = (u(2), u(3)); assert u(1) == 0
+        elif (kind, op) == ("wl_buffer", 0): assert self.attached != obj; self.what[obj] = "gone"
+        elif (kind, op) == ("xdg_wm_base", 2): self.new(u(0), "xdg_surface"); self.ids["xdg_for"] = u(1)
         elif (kind, op) == ("xdg_wm_base", 3): self.pong = u(0)
         elif (kind, op) == ("xdg_surface", 1): self.new(u(0), "xdg_toplevel")
         elif (kind, op) == ("xdg_surface", 4): self.configured = u(0)
         elif (kind, op) == ("xdg_toplevel", 2): self.title = self.text_at(b, 0)[0]
         elif (kind, op) == ("xdg_toplevel", 3): self.app = self.text_at(b, 0)[0]
         elif (kind, op) == ("xdg_toplevel", 5): self.dragged = u(1)
-        elif kind == "xdg_toplevel" and op in (7, 8): assert (u(0), u(1)) == self.size
+        elif (kind, op) == ("xdg_toplevel", 6): self.dragged = u(1); self.asked.append(("resize", u(2)))
+        elif kind == "xdg_toplevel" and op in (7, 8): self.limits[op] = (u(0), u(1))
+        elif kind == "xdg_toplevel" and op in (9, 10, 13): self.asked.append({9: "big", 10: "small again", 13: "away"}[op])
+        elif (kind, op) == ("wl_data_device_manager", 0): self.new(u(0), "source"); self.source = u(0); self.kinds[u(0)] = []
+        elif (kind, op) == ("wl_data_device_manager", 1): self.new(u(0), "device")
+        elif (kind, op) == ("source", 0): self.kinds[obj].append(self.text_at(b, 0)[0])
+        elif (kind, op) == ("source", 1): self.what[obj] = "gone"
+        elif (kind, op) == ("device", 1): assert self.serial - 1 <= u(1) <= self.serial, "copying needs the last key or button"; self.selected = u(0)
+        elif (kind, op) == ("offer", 1):
+            assert obj == self.offer and self.text_at(b, 0)[0] == "text/plain;charset=utf-8"
+            f = self.fds.pop(0)
+            if self.theirs is not None: os.write(f, self.theirs); os.close(f)
+        elif (kind, op) == ("offer", 2): self.what[obj] = "gone"
+        elif (kind, op) == ("wl_pointer", 0): self.arrow = self.what[u(1)] == "wl_surface"
         elif (kind, op) == ("zxdg_decoration_manager_v1", 1): self.new(u(0), "decoration")
         elif (kind, op) == ("wl_seat", 0): self.new(u(0), "wl_pointer")
         elif (kind, op) == ("wl_seat", 1):
@@ -92,8 +108,9 @@ class Desktop:
         elif (kind, op) == ("wl_surface", 1): self.attached = u(0)
         elif (kind, op) == ("wl_surface", 9): self.damage.append(struct.unpack("<4I", b))
         elif (kind, op) == ("wl_surface", 6):
+            if obj != self.ids["xdg_for"]: return
             if not hasattr(self, "first"): self.first = 1; self.event(self.ids["xdg_toplevel"], 0, struct.pack("<III", 0, 0, 0)); self.event(self.ids["xdg_surface"], 0, struct.pack("<I", 7))
-            else: assert self.configured == 7; self.shows += 1
+            else: assert self.configured >= 7; self.shows += 1
         elif (kind, op) == ("decoration", 1): assert u(0) == 2
         else: raise AssertionError(f"unknown request {op} to {kind}")
     def fixed(self, *xy): return b"".join(struct.pack("<i", round(v * 256)) for v in xy)
@@ -105,8 +122,26 @@ class Desktop:
     def mods(self, held, group=0): self.event(self.ids["wl_keyboard"], 4, struct.pack("<IIIII", 1, held, 0, 0, group))
     def key(self, code, held=0):
         self.mods(held)
-        for down in (1, 0): self.event(self.ids["wl_keyboard"], 3, struct.pack("<IIII", 1, 1, code, down))
+        for down in (1, 0): self.serial += 1; self.event(self.ids["wl_keyboard"], 3, struct.pack("<IIII", self.serial, 1, code, down))
         self.mods(0); self.read(0.1)
+    def resize(self, w, h, *states):
+        """What a desktop says when somebody pulls at the edge."""
+        self.configures = getattr(self, "configures", 7) + 1
+        self.event(self.ids["xdg_toplevel"], 0, struct.pack("<III", w, h, 4 * len(states)) + b"".join(struct.pack("<I", s) for s in states))
+        self.event(self.ids["xdg_surface"], 0, struct.pack("<I", self.configures)); self.read(0.2); assert self.configured == self.configures
+    def pasted(self, kind="UTF8_STRING"):
+        """What another program gets when it pastes."""
+        assert kind in self.kinds[self.selected]
+        r, w = os.pipe(); self.event(self.selected, 1, self.string(kind), w); os.close(w); t = b""
+        while part := os.read(r, 65536): t += part
+        os.close(r); return t.decode()
+    def copied(self, t, kinds=("image/png", "UTF8_STRING", "text/plain;charset=utf-8", "text/plain")):
+        """Another program copied something."""
+        if self.source and self.what[self.source] == "source": self.event(self.source, 2)
+        self.theirs = t.encode() if t is not None else None; self.offer += 1; self.what[self.offer] = "offer"; d = self.ids["device"]
+        self.event(d, 0, struct.pack("<I", self.offer))
+        for k in kinds: self.event(self.offer, 0, self.string(k))
+        self.event(d, 5, struct.pack("<I", self.offer)); self.read(0.1)
     def ping(self): self.event(self.ids["xdg_wm_base"], 0, struct.pack("<I", 4242)); self.read(0.1); return getattr(self, "pong", 0) == 4242
     def close(self): self.event(self.ids["xdg_toplevel"], 1); self.read(0.5)
     def pixels(self): return os.pread(self.pool[0], self.size[0] * self.size[1] * 4, 0)

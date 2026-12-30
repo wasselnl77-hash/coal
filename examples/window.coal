@@ -4,7 +4,8 @@
 <- window { Window, esc_key }
 
 #Main(linux) {
-    +w = Window[480, 360](linux)
+    +w = Window[1920, 1200](linux)
+    (480, 360) -> w.resizable
     "Coal" -> w.open
     +ui = Ui(w)
 
@@ -13,14 +14,15 @@
     +much = 30
     +loud = false
     +times = 0
+    (400, 340) -> w.smallest
     * ui.next {
         -> ui.clear
         (32, 24, big, 0xFFFFFF, name.length > 0 ? "Hello \(name)" ! "Who is there?") -> w.write
-        (32, 78, 200, name, 40) -> ui.field -> name
-        (32, 130, 416, "Small|Medium|Big", size) -> ui.choice -> size
+        (32, 78, w.wide_now - 64, name, 40) -> ui.field -> name
+        (32, 130, w.wide_now - 64, "Small|Medium|Big", size) -> ui.choice -> size
 
-        (32, 188, 300, much, 100) -> ui.slider -> much
-        (448, 188, normal, 0x8C8C8C, "\(much)%") -> w.right
+        (32, 188, w.wide_now - 180, much, 100) -> ui.slider -> much
+        (w.wide_now - 32, 188, normal, 0x8C8C8C, "\(much)%") -> w.right
         (32, 228, "Loud", loud) -> ui.check -> loud
 
         ? (32, 284, 200, 44, "Count to \(times + 1)") -> ui.main_button { times + 1 -> times }
