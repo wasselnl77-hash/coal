@@ -5,6 +5,11 @@ set -euo pipefail
 open=no
 [ "${1:-}" = --open ] && { open=yes; shift; }
 here="$(cd "$(dirname "$0")/.." && pwd)"
+# Clang and QEMU may live in a distrobox: its name stands in toolchain/box, then everything happens in there.
+if [ -s "$here/toolchain/box" ] && [ ! -e /run/.containerenv ]; then
+    [ $open = no ] || set -- --open "$@"
+    exec distrobox enter "$(cat "$here/toolchain/box")" -- "$here/os/build.sh" "$@"
+fi
 out="$(realpath -m "${1:-$here/coal-os.img}")"
 . "$here/toolchain/env.sh"
 work="$(mktemp -d)"
