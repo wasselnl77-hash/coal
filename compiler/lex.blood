@@ -18,6 +18,15 @@ pub struct Token {
 pub struct Bad {
     pub pos: u64
     pub msg: str
+    /// The other mistakes, if there are more.
+    pub more: Vec<(u64, str)> = []
+}
+
+/// Several mistakes as one failure.
+pub fn together(all: Vec<(u64, str)>) -> Bad {
+    let out = Bad { pos: all[0].0, msg: all[0].1.clone() }
+    for k in 1..all.len() { out.more.push(all[k].clone()) }
+    out
 }
 
 priv const PAIRS: [str; 14] = ["..", "??", "!!", "->", "~>", "<~", "<-", "=>", "==", "!=", "<=", ">=", "<<", ">>"]

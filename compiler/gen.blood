@@ -30,6 +30,27 @@ struct Cg {
     linux: bool = false
     /// Whether `~>` appears anywhere; without it no place carries a queue.
     bundles: bool = false
+    /// Every mistake so far, and names that do not exist because of one.
+    mistakes: Vec<Bad> = []
+    lost: Vec<str> = []
+    wrong_consts: Vec<str> = []
+}
+
+/// What a mistake is called when it was already told somewhere else.
+const TOLD: str = ""
+
+/// Notes a mistake, so the rest can still be looked at.
+fn Cg.note(mut g: Cg, b: Bad) {
+    if b.msg == TOLD || g.mistakes.len() >= 20 { return }
+    for m in g.mistakes { if m.pos == b.pos { return } }
+    g.mistakes.push(b.clone())
+}
+
+/// Whether `n` uses something that is only missing because of an earlier mistake.
+fn Cg.uses_lost(g: Cg, n: u64) -> bool {
+    if g.ast.nodes[n].kind is .Name | .To | .Settle | .End && g.lost.contains(g.ast.nodes[n].text) { return true }
+    for k in g.ast.nodes[n].kids { if g.uses_lost(k) { return true } }
+    false
 }
 
 const KERNEL_ATTRS: str = "nounwind noredzone \"no-builtins\" \"target-cpu\"=\"x86-64\" \"target-features\"=\"-mmx,-sse,-sse2,-x87,+soft-float\""
@@ -287,6 +308,7 @@ fn Cg.finish(mut g: Cg, mut f: Fx, params: str, more: str, must_fail: bool = fal
 /// The function if it is finished; refuses to start one that is still being written.
 fn Cg.known(mut g: Cg, func: str, label: str, pos: u64) -> Option<Called> fails { Bad } {
     if g.funcs.lookup(func) is .Some(c) {
+        if c.broken { bad<()>(pos, TOLD)? }
         if c.busy { bad<()>(pos, "$label ends up sending to itself, and recursion has no stack limit")? }
         return .Some(c)
     }
@@ -324,6 +346,18 @@ fn Cg.expect_answer(mut g: Cg, mut f: Fx, output: Option<Param>, me: Option<u64>
 fn Cg.calc(mut g: Cg, c: u64, pos: u64) -> Called fails { Bad } {
     let name = g.ast.calcs[c].name.clone()
     if g.known("calc.$name", name, pos)? is .Some(done) { return done }
+    g.written_calc(c) catch { Bad { pos: at, msg } => g.gave_up("calc.$name", Bad { pos: at, msg }, pos)? }
+}
+
+/// A function that has a mistake: it is told once, and whoever uses the function is not to blame.
+fn Cg.gave_up(mut g: Cg, func: str, b: Bad, pos: u64) -> Called fails { Bad } {
+    g.note(b)
+    g.funcs.insert(func.clone(), Called { func: func.clone(), broken: true })
+    bad(pos, TOLD)?
+}
+
+fn Cg.written_calc(mut g: Cg, c: u64) -> Called fails { Bad } {
+    let name = g.ast.calcs[c].name.clone()
     let f = Fx { name: "calc.$name" }
     let inputs = g.ast.calcs[c].inputs.clone()
     let params = g.take_in(mut f, inputs, .None)?
@@ -1526,13 +1560,45 @@ fn Cg.go_out(mut g: Cg, mut f: Fx, keep: u64, pos: u64) fails { Bad } {
     if f.shut(keep) { g.calls.push((f.name.clone(), "coal.close")) }
 }
 
+/// Writes a statement. When it has a mistake, that is noted and the next one is looked at.
+fn Cg.try_statement(mut g: Cg, mut f: Fx, n: u64) {
+    let kept = f.scope.len()
+    let depth = f.depth
+    let catches = f.catches.clone()
+    let loops = f.loops.clone()
+    let here = f.here.clone()
+    let scope = f.scope.clone()
+    let me = f.me
+    g.statement(mut f, n) catch {
+        Bad { pos, msg } => {
+            let said = if me is .Some(b) && msg != TOLD { g.with_types(b, msg) } else { msg.clone() }
+            if !g.uses_lost(n) { g.note(Bad { pos, msg: said }) }
+            f.scope = if f.scope.len() < kept { scope } else { f.scope }
+            f.scope.truncate(kept)
+            f.depth = depth
+            f.catches = catches
+            f.loops = loops
+            f.here = here
+            f.me = me
+            f.lean = false
+            f.hint = .None
+            f.done = false
+            f.answered = true
+            f.wrecked = true
+            // What should have been created is missing from here on.
+            let at = if g.ast.nodes[n].kind is .Catch { g.ast.nodes[n].kids[0] } else { n }
+            if g.ast.nodes[at].kind is .Create { g.lost.push(g.ast.nodes[at].text.clone()) }
+        },
+    }
+}
+
 fn Cg.block(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     let kids = g.ast.nodes[n].kids.clone()
     let keep = f.scope.len()
     f.depth += 1
     let outside = f.here.clone()
     f.here = kids.clone()
-    for k in kids { g.statement(mut f, k)? }
+    for k in kids { g.try_statement(mut f, k) }
     f.here = move outside
     f.depth -= 1
     if !f.done { g.go_out(mut f, keep, g.ast.nodes[n].pos)? }
@@ -1920,7 +1986,7 @@ fn Cg.written_creator(mut g: Cg, b: u64, pos: u64) -> Called fails { Bad } {
         g.need_local(mut f, name, ty, "%need$k", "%need$k.len", at)?
     }
     let init = g.ast.blueprints[b].init.clone()
-    for n in init { g.statement(mut f, n)? }
+    for n in init { g.try_statement(mut f, n) }
     if g.has_queue(b)? {
         let k = g.fields[b].len()
         g.queue_at[b] = k
@@ -1950,11 +2016,26 @@ fn Cg.with_types(g: Cg, b: u64, msg: str) -> str {
 }
 
 fn Cg.creator(mut g: Cg, b: u64, pos: u64) -> Called fails { Bad } {
-    g.written_creator(b, pos) catch { Bad { pos: at, msg } => fail Bad { pos: at, msg: g.with_types(b, msg) } }
+    let func = "${g.ast.blueprints[b].name}.new"
+    let mine = !g.funcs.contains(func)
+    g.written_creator(b, pos) catch {
+        Bad { pos: at, msg } => {
+            let told = Bad { pos: at, msg: if msg == TOLD { msg } else { g.with_types(b, msg) } }
+            if mine { g.gave_up(func, told, pos)? } else { fail told }
+        },
+    }
 }
 
 fn Cg.door(mut g: Cg, b: u64, d: u64, soon: bool, pos: u64) -> Called fails { Bad } {
-    g.written_door(b, d, soon, pos) catch { Bad { pos: at, msg } => fail Bad { pos: at, msg: g.with_types(b, msg) } }
+    let which = g.ast.blueprints[b].doors[d].name.clone()
+    let func = "${g.ast.blueprints[b].name}${if which == "" { "" } else { ".$which" }}.${if soon { "soon" } else { "in" }}"
+    let mine = !g.funcs.contains(func)
+    g.written_door(b, d, soon, pos) catch {
+        Bad { pos: at, msg } => {
+            let told = Bad { pos: at, msg: if msg == TOLD { msg } else { g.with_types(b, msg) } }
+            if mine { g.gave_up(func, told, pos)? } else { fail told }
+        },
+    }
 }
 
 /// Door `d` of blueprint `b`: one version for `->`, one for `~>`.
@@ -2020,7 +2101,7 @@ fn Cg.root(mut g: Cg, b: u64) fails { Bad } {
     f.scope.push(Local { name: g.ast.blueprints[b].needs[0].name.clone(), role: .Machine, ty: needs, a: "" })
     let init = g.ast.blueprints[b].init.clone()
     f.here = init.clone()
-    for n in init { g.statement(mut f, n)? }
+    for n in init { g.try_statement(mut f, n) }
     if !f.done {
         f.all_arrived(0, pos)?
         f.jump("finish")
@@ -2063,6 +2144,15 @@ fn Cg.wants_machine(mut g: Cg, b: u64, deep: u64 = 0) -> bool fails { Bad } {
     false
 }
 
+fn Cg.look_at_const(mut g: Cg, c: u64, pos: u64) fails { Bad } {
+    if g.ast.nodes[g.ast.consts[c].body].kind is .List {
+        let _ = g.table(c)?
+        return
+    }
+    let f = Fx { name: "constant" }
+    let _ = g.constant(mut f, c, pos)?
+}
+
 /// Checks a joined program and writes its IR.
 pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false, only_look: bool = false) -> Program fails { Bad } {
     let g = Cg { ast: move ast, sources: sources.clone(), funcs: Map.new(), tables: Map.new() }
@@ -2082,29 +2172,28 @@ pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false, only_l
     // Everything is compiled, also what nobody uses: a mistake is a mistake.
     for c in 0..g.ast.calcs.len() {
         let pos = g.ast.calcs[c].pos
-        let _ = g.calc(c, pos)?
+        let _ = g.calc(c, pos) catch { b => { g.note(b); continue } }
     }
     for c in 0..g.ast.consts.len() {
         let pos = g.ast.consts[c].pos
-        if g.ast.nodes[g.ast.consts[c].body].kind is .List { let _ = g.table(c)? }
-        else {
-            let f = Fx { name: "constant" }
-            let _ = g.constant(mut f, c, pos)?
-        }
+        g.look_at_const(c, pos) catch { b => { g.note(b); g.wrong_consts.push(g.ast.consts[c].name.clone()) } }
     }
     for b in 0..count {
         if root == Option.Some(b) || g.ast.blueprints[b].takes.len() > 0 { continue }
         // A Linux program has no machine to hand out, so nobody can ever create this one there.
         if g.linux && g.wants_machine(b)? { continue }
         let pos = g.ast.blueprints[b].pos
-        let _ = g.creator(b, pos)?
+        let _ = g.creator(b, pos) catch { e => { g.note(e); continue } }
         for d in 0..g.ast.blueprints[b].doors.len() {
             let at = g.ast.blueprints[b].doors[d].pos
-            let _ = g.door(b, d, false, at)?
-            if g.bundles { let _ = g.door(b, d, true, at)? }
+            let _ = g.door(b, d, false, at) catch { e => { g.note(e); continue } }
+            if g.bundles { let _ = g.door(b, d, true, at) catch { e => { g.note(e); continue } } }
         }
     }
-    if tests { g.test_runner()? } else if root is .Some(r) { g.root(r)? }
+    try { if tests { g.test_runner()? } else if root is .Some(r) { g.root(r)? } } catch { Bad { pos, msg } => g.note(Bad { pos, msg }) }
+    if g.mistakes.len() > 0 {
+        fail together([(m.pos, m.msg.clone()) for m in g.mistakes])
+    }
     let ir = if g.linux { "target triple = \"x86_64-unknown-linux-gnu\"\n\n" } else { "target triple = \"x86_64-unknown-none-elf\"\n\n" }
     ir.push("%text = type { ptr, i64 }\n")
     for i in 0..g.parts.len() {

@@ -328,3 +328,40 @@ test "a finished program does not tell in whose folders it was built" {
     let ir = try { compile_all([Source { module: "", path: "/home/ada/secret/work/a.coal", text: src.clone(), base: 0 }])?.ir } catch { Bad { msg } => msg }
     assert ir.contains("work/a.coal:3") && !ir.contains("ada") && !ir.contains("secret")
 }
+
+test "every mistake is told, but only once" {
+    let src = "lim = nope + 1\nuse <- x:u64 -> y:u64 { lim + x -> y }\n#Main(linux) {\n +v = missing\n v + 1 -> v\n 5 -> b\n +w:u8 = 300\n +z = w\n}\n"
+    let sources: Vec<Source> = [Source { module: "", path: "a.coal", text: src.clone(), base: 0 }]
+    let shown = try { let _ = compile_all(sources)?; "" } catch { Bad { pos, msg, more } => explain(sources, Bad { pos, msg, more }) }
+    assert shown.contains("a.coal:1:7: nope") && shown.contains("a.coal:4:7: missing") && shown.contains("a.coal:6:7: b does") && shown.contains("a.coal:7:2: 300")
+    assert shown.contains("4 mistakes")
+}
+
+test "records" {
+    let r = "Size = (w:u64, h:u64)\nPair = (a:text, b:Size)\n"
+    assert refusal("$r#Main(linux) {\n +s:Size = (1, 2)\n 3 -> s.w\n +t:Pair = (\"a\", s)\n}\n") == "accepted"
+    assert refusal("$r#Main(linux) {\n +s:Size = (1, 2, 3)\n}\n").contains("has 2 parts")
+    assert refusal("$r#Main(linux) {\n +s = (1, 2)\n}\n").contains("A record is made like this")
+    assert refusal("$r#Main(linux) {\n +s:Size = (1, 2)\n 1 -> s.x\n}\n").contains("only w, h")
+    assert refusal("A = (x:u8, b:B)\nB = (x:u8, a:A)\n#Main(linux) { }\n").contains("contains itself")
+    assert refusal("$r#P() {\n +p:Pair = 0\n <- t:text { t -> p.a }\n}\n#Main(linux) { }\n").contains("never changes")
+    assert refusal("${r}f <- s:Size -> t:Pair {\n +b:u8[3] = 'x'\n (b[0..], s) -> t\n}\n#Main(linux) { }\n").contains("gone when the answer arrives")
+}
+
+test "notes keep a copy, views of them do not get out" {
+    let f = "f <- x:u64 -> t:text {\n +n:note[4] = \"ab\"\n n -> t\n}\n"
+    assert refusal("$f#Main(linux) { }\n").contains("gone when the answer arrives")
+    assert refusal("#Main(linux) {\n +t:text = \"\"\n *i : 3 {\n +n:note[4] = \"ab\"\n n -> t\n }\n}\n").contains("gone before t is")
+    assert refusal("#Main(linux) {\n +t:text = \"\"\n *i : 3 { \"\\(i)\" -> t }\n}\n").contains("gone before t is")
+    assert refusal("P = (n:note[4], x:u8)\n#Main(linux) {\n +t:text = \"\"\n +all:P[2] = 0\n *p : all { p.n -> t }\n}\n").contains("gone before t is")
+    assert refusal("#Main(linux) {\n +n:note[3] = \"abcd\"\n}\n").contains("4 bytes")
+    assert refusal("#Main(linux) {\n +n:note = \"a\"\n}\n").contains("how long")
+}
+
+test "a blueprint for any type" {
+    let b = "#B[n, T] {\n +x:T[n] = 0\n <- t:T { t -> x[0] }\n}\n"
+    assert refusal("$b#Main(linux) {\n +a = B[3]()\n 1 -> a\n +c = B[3, note[4]]()\n \"x\" -> c\n}\n") == "accepted"
+    assert refusal("$b#Main(linux) {\n +a = B[3, text]()\n \"x\" -> a\n}\n").contains("T is meant as text here")
+    assert refusal("$b#Main(linux) {\n +a = B[3, 4]()\n}\n").contains("a type goes here")
+    assert refusal("$b#Main(linux) {\n +a = B()\n}\n").contains("comes in sizes")
+}

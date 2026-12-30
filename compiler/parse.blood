@@ -867,7 +867,7 @@ fn Parser.record(mut p: Parser, name: str, pos: u64) -> Record fails { Bad } {
 
 /// Every position in the tree is counted from `base`, so several files can share one numbering.
 pub fn parse(src: str, base: u64 = 0) -> Ast fails { Bad } {
-    parse_at(src, base) catch { Bad { pos, msg } => fail Bad { pos: if pos < base { pos + base } else { pos }, msg } }
+    parse_at(src, base) catch { Bad { pos, msg, more } => fail Bad { pos: if pos < base { pos + base } else { pos }, msg, more } }
 }
 
 fn Ast.known(a: Ast, name: str) -> bool {
@@ -882,68 +882,90 @@ fn parse_at(src: str, base: u64) -> Ast fails { Bad } {
     let p = Parser { toks: lex(src)?, at: 0, nodes: [] }
     for i in 0..p.toks.len() { p.toks[i].pos += base }
     let a = Ast { nodes: [] }
+    let wrong: Vec<(u64, str)> = []
     while !p.is_kind(.End) {
-        let pos = p.pos()
-        if p.take("#") {
-            let b = p.blueprint()?
-            if a.known(b.name) { fail Bad { pos, msg: "there are two things called ${b.name}" } }
-            for w in OWN_WORDS {
-                if same_lowered(b.name, w) { fail Bad { pos, msg: "$w already is a word of the language, so ${b.name} needs another name" } }
-            }
-            a.blueprints.push(move b)
-        } else if p.take("<-") {
-            // parts/bar or ../shared/bar: the way from the folder of this file
-            let module = ""
-            while p.take("..") {
-                p.need("/", "behind ..")?
-                module.push("../")
-            }
-            module.push(p.name("of the module")?)
-            while p.take("/") { module.push("/${p.name("of the module")?}") }
-            if p.sym("@") { return p.no("Coal does not load code from the internet, put the file next to yours")? }
-            let names: Vec<(str, u64)> = []
-            p.need("{", "and the names you want from it")?
-            while !p.sym("}") {
-                let at = p.pos()
-                names.push((p.name("to import")?, at))
-                if !p.take(",") { break }
-            }
-            p.need("}", "after the names")?
-            a.imports.push(Import { module, names, pos })
-        } else if p.is_kind(.Name) && p.toks[p.at].text == "test" && p.kind_at(1, .Text) {
-            p.at += 1
-            let name = p.toks[p.at].text.clone()
-            p.at += 1
-            a.tests.push(Test { name, pos, body: p.block()? })
-        } else {
-            let name = p.name("of a calculation, or # for a blueprint")?
-            if a.known(name) { fail Bad { pos, msg: "there are two things called $name" } }
-            let first = name.byte(0)
-            if p.sym("=") && first >= 'A' && first <= 'Z' {
+        try { p.top(mut a)? } catch {
+            Bad { pos, msg } => {
+                wrong.push((pos, msg))
+                if wrong.len() >= 10 { break }
+                // Goes on with the next thing that starts at the very left.
                 p.at += 1
-                a.records.push(p.record(name, pos)?)
-            } else if p.sym("=") || p.sym(":") {
-                let ty = ""
-                if p.take(":") { ty = p.name("for the type")? }
-                p.need("=", "and what it stands for")?
-                a.consts.push(Const { name, pos, ty, body: p.choice()? })
-            } else {
-                p.need("<-", "and what comes in")?
-                let inputs = p.inputs()?
-                let output = p.answer()?
-                let block = p.sym("{")
-                let body: u64 = 0
-                if block {
-                    body = p.block()?
-                } else {
-                    p.need("=", "and the calculation")?
-                    body = p.value(true)?
+                while p.at < p.toks.len() && !p.is_kind(.End) {
+                    let at = p.pos() - base
+                    if p.toks[p.at].first && (at == 0 || src.byte(at - 1) == '\n') && !p.sym("}") && p.pos() > pos { break }
+                    p.at += 1
                 }
-                a.calcs.push(Calc { name, pos, inputs, output, block, body })
-            }
+                if p.at >= p.toks.len() { break }
+            },
         }
-        if !p.toks[p.at].first { return p.no("this needs its own line")? }
+    }
+    if wrong.len() > 0 {
+        fail together(wrong)
     }
     a.nodes = std.mem.take(mut p.nodes)
     a
+}
+
+/// One blueprint, import, test, calculation, record or fixed value.
+fn Parser.top(mut p: Parser, mut a: Ast) fails { Bad } {
+    let pos = p.pos()
+    if p.take("#") {
+        let b = p.blueprint()?
+        if a.known(b.name) { fail Bad { pos, msg: "there are two things called ${b.name}" } }
+        for w in OWN_WORDS {
+            if same_lowered(b.name, w) { fail Bad { pos, msg: "$w already is a word of the language, so ${b.name} needs another name" } }
+        }
+        a.blueprints.push(move b)
+    } else if p.take("<-") {
+        // parts/bar or ../shared/bar: the way from the folder of this file
+        let module = ""
+        while p.take("..") {
+            p.need("/", "behind ..")?
+            module.push("../")
+        }
+        module.push(p.name("of the module")?)
+        while p.take("/") { module.push("/${p.name("of the module")?}") }
+        if p.sym("@") { return p.no("Coal does not load code from the internet, put the file next to yours")? }
+        let names: Vec<(str, u64)> = []
+        p.need("{", "and the names you want from it")?
+        while !p.sym("}") {
+            let at = p.pos()
+            names.push((p.name("to import")?, at))
+            if !p.take(",") { break }
+        }
+        p.need("}", "after the names")?
+        a.imports.push(Import { module, names, pos })
+    } else if p.is_kind(.Name) && p.toks[p.at].text == "test" && p.kind_at(1, .Text) {
+        p.at += 1
+        let name = p.toks[p.at].text.clone()
+        p.at += 1
+        a.tests.push(Test { name, pos, body: p.block()? })
+    } else {
+        let name = p.name("of a calculation, or # for a blueprint")?
+        if a.known(name) { fail Bad { pos, msg: "there are two things called $name" } }
+        let first = name.byte(0)
+        if p.sym("=") && first >= 'A' && first <= 'Z' {
+            p.at += 1
+            a.records.push(p.record(name, pos)?)
+        } else if p.sym("=") || p.sym(":") {
+            let ty = ""
+            if p.take(":") { ty = p.name("for the type")? }
+            p.need("=", "and what it stands for")?
+            a.consts.push(Const { name, pos, ty, body: p.choice()? })
+        } else {
+            p.need("<-", "and what comes in")?
+            let inputs = p.inputs()?
+            let output = p.answer()?
+            let block = p.sym("{")
+            let body: u64 = 0
+            if block {
+                body = p.block()?
+            } else {
+                p.need("=", "and the calculation")?
+                body = p.value(true)?
+            }
+            a.calcs.push(Calc { name, pos, inputs, output, block, body })
+        }
+    }
+    if !p.is_kind(.End) && !p.toks[p.at].first { return p.no("this needs its own line")? }
 }

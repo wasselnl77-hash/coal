@@ -111,6 +111,8 @@ struct Fx {
     hint: Option<Ty> = .None
     catches: Vec<Catching> = []
     loops: Vec<LoopAt> = []
+    /// There was a mistake in here, so what is on the way at the end says nothing.
+    wrecked: bool = false
 }
 
 /// Something a place remembers.
@@ -126,6 +128,8 @@ struct Called {
     gives: Option<Ty> = .None
     fails: bool = false
     busy: bool = false
+    /// There is a mistake in it, which was already told.
+    broken: bool = false
     /// The text it answers never lies in the place itself or in what it was sent.
     far: bool = false
 }
@@ -330,6 +334,7 @@ fn Fx.mark(mut f: Fx, name: str, on: bool) {
 
 /// Refuses to forget anything still on the way to the places from `keep` on.
 fn Fx.all_arrived(f: Fx, keep: u64, pos: u64) fails { Bad } {
+    if f.wrecked { return }
     for i in keep..f.scope.len() {
         if f.scope[i].pending && f.scope[i].depth > 0 {
             let name = f.scope[i].name.clone()

@@ -297,6 +297,7 @@ fn Cg.record(mut g: Cg, text: str) -> str {
 /// The constant called `full`, as a value.
 fn Cg.constant(mut g: Cg, mut f: Fx, c: u64, pos: u64) -> Val fails { Bad } {
     let name = g.ast.consts[c].name.clone()
+    if g.wrong_consts.contains(name) { bad<()>(pos, TOLD)? }
     if g.busy_consts.contains(name) { bad<()>(pos, "$name needs itself to be known")? }
     let body = g.ast.consts[c].body
     if g.ast.nodes[body].kind is .List { bad<()>(pos, "$name is a list, pick one like $name[0]")? }
@@ -307,7 +308,16 @@ fn Cg.constant(mut g: Cg, mut f: Fx, c: u64, pos: u64) -> Val fails { Bad } {
     f.me = .None
     let wanted: Ty = .Lit
     if g.ast.consts[c].ty != "" { wanted = g.type_named(g.ast.consts[c].ty, [], .None, pos)? }
-    let v = g.expr_for(mut f, body, wanted)?
+    let v = g.expr_for(mut f, body, wanted) catch {
+        Bad { pos: at, msg } => {
+            g.note(Bad { pos: at, msg })
+            f.scope = move outside
+            f.me = me
+            let _ = g.busy_consts.pop() ?? ""
+            g.wrong_consts.push(name)
+            return bad(pos, TOLD)?
+        },
+    }
     f.scope = move outside
     f.me = me
     let _ = g.busy_consts.pop() ?? ""
@@ -328,6 +338,7 @@ fn Cg.constant(mut g: Cg, mut f: Fx, c: u64, pos: u64) -> Val fails { Bad } {
 fn Cg.table(mut g: Cg, c: u64) -> Table fails { Bad } {
     let name = g.ast.consts[c].name.clone()
     if g.tables.lookup(name) is .Some(t) { return t }
+    if g.wrong_consts.contains(name) { bad<()>(g.ast.consts[c].pos, TOLD)? }
     let pos = g.ast.consts[c].pos
     let body = g.ast.consts[c].body
     let items = g.ast.nodes[body].kids.clone()

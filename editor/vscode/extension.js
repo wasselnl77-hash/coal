@@ -8,22 +8,25 @@ function coal(args, done) {
   execFile(command, [...first, ...args], { timeout: 20000 }, (error, out, err) => done(error, String(err)));
 }
 
-function mistake(text) {
-  const m = /^(.*):(\d+):(\d+): (.*)$/m.exec(text);
-  return m && { file: m[1], line: +m[2] - 1, column: +m[3] - 1, message: m[4] };
+// Every mistake the compiler tells: path:line:column: message
+function mistakes(text) {
+  return [...text.matchAll(/^(\S.*?):(\d+):(\d+): (.*)$/gm)].map(m => ({ file: m[1], line: +m[2] - 1, column: +m[3] - 1, message: m[4] }));
 }
 
 function check(doc) {
   if (doc.languageId !== "coal" || doc.uri.scheme !== "file") return;
   coal(["check", doc.fileName], (error, err) => {
     list.clear();
-    const m = error && mistake(err);
-    // A module has nothing that starts, and that is fine.
-    if (!m || m.message.startsWith("nothing starts here")) return;
-    const file = path.resolve(path.dirname(doc.fileName), m.file);
-    const at = new vscode.Position(m.line, m.column);
-    const word = file === doc.fileName && doc.getWordRangeAtPosition(at);
-    list.set(vscode.Uri.file(file), [new vscode.Diagnostic(word || new vscode.Range(at, at.translate(0, 1)), m.message, vscode.DiagnosticSeverity.Error)]);
+    if (!error) return;
+    const found = new Map();
+    for (const m of mistakes(err)) {
+      const file = path.resolve(path.dirname(doc.fileName), m.file);
+      const at = new vscode.Position(m.line, m.column);
+      const word = file === doc.fileName && doc.getWordRangeAtPosition(at);
+      if (!found.has(file)) found.set(file, []);
+      found.get(file).push(new vscode.Diagnostic(word || new vscode.Range(at, at.translate(0, 1)), m.message, vscode.DiagnosticSeverity.Error));
+    }
+    for (const [file, all] of found) list.set(vscode.Uri.file(file), all);
   });
 }
 
@@ -47,4 +50,4 @@ exports.activate = context => {
     vscode.languages.registerDocumentFormattingEditProvider("coal", { provideDocumentFormattingEdits: tidy }));
   vscode.workspace.textDocuments.forEach(check);
 };
-exports.mistake = mistake;
+exports.mistakes = mistakes;

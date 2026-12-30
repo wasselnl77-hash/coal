@@ -376,8 +376,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     }
     let sources: Vec<Source> = []
     work(args, mut sources) catch {
-        Bad { pos, msg } => {
-            std.sys.Stdio.eprintln(if sources.len() == 0 { msg } else { explain(sources, Bad { pos, msg }) })
+        Bad { pos, msg, more } => {
+            std.sys.Stdio.eprintln(if sources.len() == 0 { msg } else { explain(sources, Bad { pos, msg, more }).trim_end() })
             1
         },
         ToolFailed { tool, text } => { std.sys.Stdio.eprintln("$tool failed:\n$text"); 3 },

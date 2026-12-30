@@ -92,8 +92,27 @@ pub fn locate_for_program(sources: Vec<Source>, pos: u64) -> Spot {
     s
 }
 
-/// `path:line:column: message` with the line and a marker under it.
+/// Every mistake in a program, from top to bottom.
 pub fn explain(sources: Vec<Source>, b: Bad) -> str {
+    let all: Vec<(u64, str)> = [(b.pos, b.msg.clone())]
+    for m in b.more {
+        let at = all.len()
+        all.push(m.clone())
+        while at > 0 && all[at - 1].0 > all[at].0 {
+            let t = all[at].clone()
+            all[at] = all[at - 1].clone()
+            all[at - 1] = t
+            at -= 1
+        }
+    }
+    let out = ""
+    for m in all { out.push(explain_one(sources, Bad { pos: m.0, msg: m.1.clone() })) }
+    if all.len() > 1 { out.push("${all.len()} mistakes\n") }
+    out
+}
+
+/// `path:line:column: message` with the line and a marker under it.
+fn explain_one(sources: Vec<Source>, b: Bad) -> str {
     let s = locate(sources, b.pos)
     let mark = ""
     for i in 1..s.column { mark.push(if i <= s.text.len() && s.text.byte(i - 1) == '\t' { "\t" } else { " " }) }
@@ -230,7 +249,18 @@ pub fn join(sources: Vec<Source>, move asts: Vec<Ast>) -> Ast fails { Bad } {
 /// Compiles files that are already read; the first one is where the program starts.
 pub fn compile_all(sources: Vec<Source>, tests: bool = false, only_look: bool = false) -> Program fails { Bad } {
     let asts: Vec<Ast> = []
-    for s in sources { asts.push(parse(s.text, s.base)?) }
+    let wrong: Vec<(u64, str)> = []
+    for s in sources {
+        try { asts.push(parse(s.text, s.base)?) } catch {
+            Bad { pos, msg, more } => {
+                wrong.push((pos, msg))
+                for m in more { wrong.push(m.clone()) }
+            },
+        }
+    }
+    if wrong.len() > 0 {
+        fail together(wrong)
+    }
     generate(join(sources, move asts)?, sources, tests, only_look)?
 }
 
