@@ -81,7 +81,7 @@ fn Cg.meet(g: Cg, l: Val, r: Val, op: str, pos: u64) -> Ty fails { Bad } {
 
 /// Stops the program with a message that names the line.
 fn Cg.stop(mut g: Cg, mut f: Fx, what: str, pos: u64) {
-    let spot = locate(g.sources, pos)
+    let spot = locate_for_program(g.sources, pos)
     let where = g.string("${spot.path}:${spot.line}: $what\n")
     f.put("call void @coal.stop(ptr ${where.a}, i64 ${where.b})")
     g.calls.push((f.name.clone(), "coal.stop"))
@@ -1038,7 +1038,7 @@ fn Cg.failed(mut g: Cg, mut f: Fx, why: str, pos: u64) fails { Bad } {
     }
     if f.root {
         if !g.linux { bad<()>(pos, "this can fail and nobody is left to notice, so say what happens then: ... ! { }")? }
-        let spot = locate(g.sources, pos)
+        let spot = locate_for_program(g.sources, pos)
         let where = g.string("${spot.path}:${spot.line}: ")
         f.put("call void @coal.die(ptr ${where.a}, i64 ${where.b}, ptr $why)")
         g.calls.push((f.name.clone(), "coal.die"))

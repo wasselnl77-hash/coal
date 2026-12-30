@@ -36,6 +36,26 @@ pub fn locate(sources: Vec<Source>, pos: u64) -> Spot {
     Spot { path: sources[k].path.clone(), line, column: at - from + 1, text: src[from..to].clone() }
 }
 
+/// The place as a finished program names it. Whoever gets the program has no use for the folders of whoever built it,
+/// so of a full path only the last folder and the file are left.
+pub fn locate_for_program(sources: Vec<Source>, pos: u64) -> Spot {
+    let s = locate(sources, pos)
+    if s.path.starts_with("/") {
+        let from: u64 = 0
+        let seen: u64 = 0
+        let i = s.path.len()
+        while i > 0 && seen < 2 {
+            i -= 1
+            if s.path.byte(i) == '/' {
+                seen += 1
+                from = i + 1
+            }
+        }
+        s.path = s.path[from..s.path.len()].clone()
+    }
+    s
+}
+
 /// `path:line:column: message` with the line and a marker under it.
 pub fn explain(sources: Vec<Source>, b: Bad) -> str {
     let s = locate(sources, b.pos)

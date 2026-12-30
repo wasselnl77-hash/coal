@@ -322,3 +322,9 @@ test "big things never lie on the stack" {
     assert ir.contains("@big.1 = internal global [20000000 x i8]") && !ir.contains("alloca [20000000")
     assert program("+a:u8[600000000] = 0\n+b:u8[600000000] = 0").contains("more than 1 GB")
 }
+
+test "a finished program does not tell in whose folders it was built" {
+    let src = "#Main(linux) {\n +a:u8[4] = 0\n 1 -> a[linux.count]\n}\n"
+    let ir = try { compile_all([Source { module: "", path: "/home/ada/secret/work/a.coal", text: src.clone(), base: 0 }])?.ir } catch { Bad { msg } => msg }
+    assert ir.contains("work/a.coal:3") && !ir.contains("ada") && !ir.contains("secret")
+}

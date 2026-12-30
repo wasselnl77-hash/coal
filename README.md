@@ -22,16 +22,26 @@ place has to be created before anything can be sent to it. So you can see what e
 
 ## Try it
 
-It needs Clang 19 with its LLVM tools, and QEMU for kernels.
+The [newest release](https://github.com/wasselnl77-hash/coal/releases/latest) has the compiler for 64-bit Linux and the
+operating system as a disk image. Coal needs Clang 19 with its LLVM tools (`clang-19 lld-19 llvm-19` on Ubuntu 24.04), and QEMU for kernels.
 
 ```
-. toolchain/env.sh
-os/build.sh --open                 # the operating system, in a window
-coal run examples/numbers.coal
+tar xf coal-0.3-linux-x86_64.tar.gz && cd coal-0.3
+./install.sh
 coal new mine
+coal run mine/main.coal
 ```
 
-`./install.sh` installs `coal` for you (with Clang in a distrobox, write its name into `toolchain/box`), `--editor` adds support for VSCodium and VS Code, `--remove` takes it away again.
+`./install.sh --editor` adds support for VSCodium and VS Code, `--remove` takes everything away again. With Clang in a
+distrobox, write its name into `toolchain/box`.
+
+The operating system in a window:
+
+```
+qemu-system-x86_64 -drive format=raw,file=coal-os-0.3.img -m 32 -nic user,model=e1000
+```
+
+It was only ever started in QEMU. Try it on a real computer at your own risk, and only from a USB stick.
 
 ## What is here
 
@@ -64,3 +74,8 @@ The Blood column was measured in a separate run.
 
 `./test.sh` builds the compiler and checks everything. The toolchain is not in git: it needs Blood 0.0.26 in
 `toolchain/v0.0.26` and Clang 19.
+
+## License
+
+MIT, see `LICENSE`. The compiler contains parts of Blood's own library, also MIT. `lib/math.coal` follows Sun's fdlibm, its
+notice is in that file.

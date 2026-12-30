@@ -1518,7 +1518,7 @@ fn Cg.statement(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
             let broken = f.label("broken")
             f.put("br i1 $t, label %$good, label %$broken")
             f.start(broken)
-            let spot = locate(g.sources, pos)
+            let spot = locate_for_program(g.sources, pos)
             let line = spot.text.trim()
             let reason = g.record("${spot.path}:${spot.line}: this is not so: $line")
             g.failed(mut f, reason, pos)?
