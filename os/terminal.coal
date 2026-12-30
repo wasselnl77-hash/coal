@@ -377,7 +377,7 @@ glyph <- u:u32 -> c:u8 {
         }
         ! { '?' -> u32 -> show_letter }
     }
-    <- text {
+    <- text.. {
         ? not is_open { done }
         *b : text { b -> byte }
         true -> fresh

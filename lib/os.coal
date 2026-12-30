@@ -44,7 +44,7 @@ nothing = 0x11FFFF
         c -> out[used]
         used + 1 -> used
     }
-    <- text { *b : text { b -> byte } }
+    <- text.. { *b : text { b -> byte } }
     number <- n:u64 {
         +digits:u8[20] = '0'
         +rest = n

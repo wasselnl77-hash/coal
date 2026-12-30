@@ -1,0 +1,203 @@
+// Records, notes, types in brackets, and walking through places.
+<- text { Line }
+
+Size = (w:u64, h:u64)
+Score = (points:u64, name:note[12])
+Person = (name:text, age:u8, home:Size)
+Look = (on:bool, small:i8, half:f64)
+
+sizes:Size = [(1920, 1080), (1280, 720), (640, 480)]
+usual:Size = (1280, 720)
+best:Score = [(30, "Ada"), (10, "Bo"), (20, "Cy")]
+
+area <- s:Size -> n:u64 { s.w * s.h -> n }
+turned <- s:Size -> r:Size = (s.h, s.w)
+bigger <- (a:Size, b:Size) -> r:Size = (a -> area) > (b -> area) ? a ! b
+first_name <- p:Person -> t:text { p.name -> t }
+
+#Room() {
+    +size:Size = (2, 3)
+    +owner:Score = 0
+    <- s:Size { s -> size }
+    wider <- by:u64 { size.w + by -> size.w }
+    is -> s:Size { size -> s }
+    give <- who:text { who -> owner.name }
+    name -> t:text { owner.name -> t }
+    whole -> s:Score { owner -> s }
+}
+
+#Shelf[size, Thing] {
+    +items:Thing[size] = 0
+    +used = 0
+    <- thing {
+        ? used == size { fail "the shelf is full" }
+        thing -> items[used]
+        used + 1 -> used
+    }
+    at <- i:u64 -> thing {
+        ? i >= used { fail "there is nothing" }
+        items[i] -> thing
+    }
+    set <- (i:u64, x:Thing) { x -> items[i] }
+    count -> n:u64 { used -> n }
+    drop <- { used - 1 -> used }
+    sort <- {
+        *i : 1..used {
+            +x:Thing = items[i]
+            +k = i
+            * k > 0 {
+                ? items[k - 1] <= x { leave }
+                items[k - 1] -> items[k]
+                k - 1 -> k
+            }
+            x -> items[k]
+        }
+    }
+}
+
+test "a record" {
+    +s:Size = (3, 4)
+    must s.w == 3 and s.h == 4 and (s -> area) == 12
+    5 -> s.w
+    must s == ((5, 4) -> Size) and s != usual
+    must (s -> turned) == ((4, 5) -> Size) and (s -> turned).h == 5
+    +t = s
+    9 -> t.h
+    must s.h == 4 and t.h == 9
+    must ((1, 2) -> area) == 2
+    must (((1, 2), (3, 4)) -> bigger).w == 3
+    0 -> Size -> s
+    must s.w == 0 and s.h == 0
+}
+
+test "records that are fixed" {
+    must sizes.length == 3 and sizes[2].h == 480 and usual.w == 1280
+    +sum = 0
+    *s : sizes { sum + s.h -> sum }
+    must sum == 1080 + 720 + 480
+    must best[2].name == "Cy" and best[0].points == 30
+}
+
+test "records in records" {
+    +p:Person = ("Ada", 36, (7, 8))
+    must p.home.h == 8 and p.name == "Ada" and (p -> first_name) == "Ada"
+    1 -> p.home.w
+    usual.h -> p.home.h
+    must p.home == ((1, 720) -> Size)
+    +many:Person[3] = p
+    "Bo" -> many[1].name
+    50 -> many[1].home.w
+    must many[1].name == "Bo" and many[1].home.w == 50 and many[2] == p and many[1] != p
+    +none:Person = 0
+    must none.name == "" and none.age == 0 and none.name.length == 0
+    +l:Look = (true, -5, 1.5)
+    must l.on and l.small == -5 and l.half * 2 == 3
+}
+
+test "which record comes first" {
+    must ((1, 9) -> Size) < ((2, 0) -> Size) and ((1, 1) -> Size) < ((1, 2) -> Size)
+    must not (((1, 1) -> Size) < ((1, 1) -> Size)) and ((1, 1) -> Size) <= ((1, 1) -> Size)
+    must ((1, 1) -> Size) >= ((1, 0) -> Size) and ((0, 5) -> Size) < usual
+    +a:Look = (false, -5, 0)
+    +b:Look = (false, 3, 0)
+    must a < b and b > a
+    must "abc" < "abd" and "ab" < "abc" and "b" > "abc" and "x" >= "x" and not ("" < "")
+}
+
+test "a place remembers records" {
+    +r = Room()
+    must r.is.w == 2
+    (10, 20) -> r
+    5 -> r.wider
+    must r.is == ((15, 20) -> Size)
+    must r.name == ""
+    "Zoe" -> r.give
+    must r.name == "Zoe" and r.whole.name == "Zoe" and r.whole.points == 0
+}
+
+test "notes" {
+    +n:note[10] = "hello"
+    must n == "hello" and n.length == 5 and n[1] == 'e' and n[1..3] == "el"
+    n[1..] -> n
+    must n == "ello"
+    n -> n
+    must n == "ello"
+    "\(n)\(n)" -> n
+    must n == "elloello"
+    "" -> n
+    must n.length == 0
+    +many:note[3][4] = "ab"
+    "xyz" -> many[2]
+    +all = Line[20]()
+    *m : many { "\(m)," -> all }
+    must all.all == "ab,ab,xyz,ab,"
+    // A copy, not a view
+    +a:note[3] = many[2]
+    "q" -> many[2]
+    must a == "xyz" and many[2] == "q"
+}
+
+test "a blueprint for any type" {
+    +s = Shelf[4, Score]()
+    *b : best { b -> s }
+    (15, "Dora") -> s
+    -> s.sort
+    must s[0].name == "Bo" and s[1].name == "Dora" and s[3].name == "Ada"
+    (99, "Eve") -> s[1]
+    must s[1].points == 99 and (s[9].points ! 7) == 7
+    +sum = 0
+    *x : s { sum + x.points -> sum }
+    must sum == 10 + 99 + 20 + 30
+    +full = false
+    (1, "F") -> s ! { true -> full }
+    must full
+
+    +words = Shelf[3, note[8]]()
+    "pear" -> words
+    "fig" -> words
+    "apple" -> words
+    -> words.sort
+    must words[0] == "apple" and words[1] == "fig" and words[2] == "pear"
+
+    +plain = Shelf[2]()
+    7 -> plain
+    must plain[0] == 7
+    +points = Shelf[2, f64]()
+    0.5 -> points
+    must points[0] == 0.5
+    +yes = Shelf[2, bool]()
+    true -> yes
+    must yes[0]
+}
+
+test "a text with values is a text" {
+    +x = 42
+    must "\(x)" == "42" and "<\(x:5)>" == "<   42>" and "<\(x:-5)>\(x:hex)" == "<42   >2a"
+    +t = "\(x)+\(1.5)=\(true)"
+    must t == "42+1.5=true" and t.length == 11
+    +seen = 0
+    *i : 3 {
+        +line = "\(i) of 3"
+        ? line == "1 of 3" { seen + 1 -> seen }
+    }
+    must seen == 1
+}
+
+test "a reason with values" {
+    +r = 7 -> breaking ! why {
+        must why == "7 is not good"
+        done
+    }
+    fail "it went well"
+}
+
+breaking <- n:u64 -> r:u64 {
+    ? n == 7 { fail "\(n) is not good" }
+    n -> r
+}
+
+test "variables by name" {
+    must linux.env["PATH"].length > 0
+    must (linux.env["COAL_IS_NOT_THERE"] ! "no") == "no"
+    must (linux.env["PAT"] ! "no") == "no"
+}

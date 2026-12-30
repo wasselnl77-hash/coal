@@ -2,7 +2,7 @@
 
 // Writes text and numbers: "x" -> out, 5 -> out.number. Use ~> and <~ out when there is much of it.
 #Out(file) {
-    <- text { text -> file }
+    <- text.. { text -> file }
     number <- n:u64 {
         +digits:u8[20] = '0'
         +rest = n
@@ -112,7 +112,7 @@
     }
 }
 
-#TestFile(file) <- text { text -> file }
+#TestFile(file) <- text.. { text -> file }
 
 test "writing and reading a file" {
     +write = TestFile(linux @ "/tmp/coal-io-test")

@@ -2,7 +2,7 @@
 namespace coal
 
 @derive(Copy, Eq, Show)
-pub enum Ty { Lit, Int(u64), Sig(u64), Float, Bool, Text, Port, Memory, File, Clock, Random, Machine, Linux, Place(u64), Group(u64) }
+pub enum Ty { Lit, Int(u64), Sig(u64), Float, Bool, Text, Port, Memory, File, Clock, Random, Machine, Linux, Place(u64), Group(u64), Record(u64), Note(u64) }
 
 /// A computed value. `a` is its IR operand; a text also has its length in `b`.
 struct Val {
@@ -20,6 +20,8 @@ struct Val {
     far: bool = false
     /// Record of a failure, when this text is why something failed.
     why: str = ""
+    /// The text itself, when it is written in the code.
+    raw: Option<str> = .None
 }
 
 @derive(Copy, Eq)
@@ -179,12 +181,20 @@ fn ir_ty(t: Ty) -> str {
         .Port => "i16",
         .File | .Clock | .Random | .Linux => "i32",
         .Memory | .Lit => "i64",
-        .Text | .Machine | .Place(_) | .Group(_) => "ptr",
+        .Text | .Note(_) | .Machine | .Place(_) | .Group(_) => "ptr",
+        .Record(i) => "%record.$i",
     }
 }
 
 /// Type of a value in memory.
-fn mem_ty(t: Ty) -> str { if t is .Text { "%text" } else { ir_ty(t) } }
+fn mem_ty(t: Ty) -> str {
+    match t {
+        .Text => "%text",
+        // Its length, then its bytes. In words, because records are moved around whole.
+        .Note(n) => "{ i64, [${(n + 7) / 8} x i64] }",
+        _ => ir_ty(t),
+    }
+}
 
 fn number_named(name: str) -> Option<Ty> {
     if name == "f64" { return .Some(.Float) }
@@ -254,9 +264,14 @@ fn Fx.find(f: Fx, name: str) -> Option<u64> {
     .None
 }
 
+/// Reads a value from memory. A note is read as text that looks at it; whether that memory stays is up to the caller.
 fn Fx.load(mut f: Fx, ty: Ty, at: str) -> Val {
+    if ty is .Note(_) {
+        let b = f.let("load i64, ptr $at")
+        return Val { ty: .Text, a: f.let("getelementptr inbounds i8, ptr $at, i64 8"), b }
+    }
     let r = f.let("load ${mem_ty(ty)}, ptr $at")
-    if !(ty is .Text) { return Val { ty, a: r } }
+    if !(ty is .Text) { return Val { ty, a: r, fixed: true } }
     let a = f.let("extractvalue %text $r, 0")
     let b = f.let("extractvalue %text $r, 1")
     Val { ty, a, b, fixed: true }
@@ -364,7 +379,10 @@ fn dec(bits: u64) -> Val {
     Val { ty: .Float, a, num: bits }
 }
 
-fn Val.known(v: Val) -> bool { v.ty is .Lit || (v.ty is .Float && v.a.starts_with("0x")) }
+fn Val.known(v: Val) -> bool { v.ty is .Lit || (v.ty is .Float && v.a.starts_with("0x")) || (v.ty is .Record(_) && !v.a.starts_with("%")) }
+
+/// What can be sent, answered and remembered.
+fn sendable(t: Ty) -> bool { t is .Int(_) | .Sig(_) | .Float | .Bool | .Text | .Record(_) | .Note(_) }
 
 fn yes(v: bool) -> Val { Val { ty: .Bool, a: if v { "true" } else { "false" } } }
 

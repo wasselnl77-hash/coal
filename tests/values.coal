@@ -15,7 +15,7 @@ area <- r:f64 = r * r * 3.14159
         b -> y
     }
 }
-#Loud(out) <- text { "\(text)! " ~> out }
+#Loud(out) <- text.. { "\(text)! " ~> out }
 #Deep(loud) { go <- n:u64 { *i : n { "\(i)" -> loud } } }
 
 last <- text -> r:text {

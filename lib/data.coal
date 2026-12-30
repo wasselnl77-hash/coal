@@ -1,25 +1,26 @@
 // Things that hold things. All of them have a fixed room, so memory never runs out by surprise:
 // what does not fit fails, and you decide what happens then.
 
-// A list of numbers: 5 -> list, 0 -> list.at, list.count
-#List[size] {
-    +items:u64[size] = 0
+// A list: 5 -> list, list[0], 7 -> list[0], list.count, *x : list { }
+// List[100] holds numbers, List[100, Score] whatever you say.
+#List[size, Thing] {
+    +items:Thing[size] = 0
     +used:u64 = 0
-    <- x:u64 {
+    <- x:Thing {
         ? used == size { fail "the list is full" }
         x -> items[used]
         used + 1 -> used
     }
-    at <- i:u64 -> x:u64 {
+    at <- i:u64 -> x:Thing {
         ? i >= used { fail "the list is not that long" }
         items[i] -> x
     }
-    set <- (i:u64, x:u64) {
+    set <- (i:u64, x:Thing) {
         ? i >= used { fail "the list is not that long" }
         x -> items[i]
     }
     // Takes the last one off
-    pop -> x:u64 {
+    pop -> x:Thing {
         ? used == 0 { fail "the list is empty" }
         used - 1 -> used
         items[used] -> x
@@ -30,7 +31,7 @@
         used - 1 -> used
         *k : i..used { items[k + 1] -> items[k] }
     }
-    find <- x:u64 -> i:u64 {
+    find <- x:Thing -> i:u64 {
         *k : used {
             ? items[k] == x {
                 k -> i
@@ -48,7 +49,8 @@
         * gap < used / 3 { gap * 3 + 1 -> gap }
         * gap > 0 {
             *i : gap..used {
-                +x = items[i]
+                // A copy, because the item moves away
+                +x:Thing = items[i]
                 +k = i
                 * k >= gap and items[k - gap] > x {
                     items[k - gap] -> items[k]
@@ -59,8 +61,16 @@
             gap / 3 -> gap
         }
     }
+    // Biggest first, after sort
+    turn <- {
+        *i : used / 2 {
+            +x:Thing = items[i]
+            items[used - 1 - i] -> items[i]
+            x -> items[used - 1 - i]
+        }
+    }
     // Where x is in a sorted list
-    search <- x:u64 -> i:u64 {
+    search <- x:Thing -> i:u64 {
         +low = 0
         +high = used
         * low < high {
@@ -73,16 +83,16 @@
 }
 
 // First in, first out: 5 -> queue, then queue.next
-#Queue[size] {
-    +items:u64[size] = 0
+#Queue[size, Thing] {
+    +items:Thing[size] = 0
     +first:u64 = 0
     +used:u64 = 0
-    <- x:u64 {
+    <- x:Thing {
         ? used == size { fail "the queue is full" }
         x -> items[(first + used) % size]
         used + 1 -> used
     }
-    next -> x:u64 {
+    next -> x:Thing {
         ? used == 0 { fail "the queue is empty" }
         items[first] -> x
         (first + 1) % size -> first
@@ -91,10 +101,10 @@
     count -> n:u64 { used -> n }
 }
 
-// Numbers under numbers: (key, value) -> map, key -> map.at
-#Map[size] {
+// Things under numbers: (key, value) -> map, map[key]. Map[100, Score] holds whatever you say.
+#Map[size, Thing] {
     +keys:u64[size] = 0
-    +values:u64[size] = 0
+    +values:Thing[size] = 0
     // 0 never used, 1 used, 2 taken out
     +state:u8[size] = 0
     +used:u64 = 0
@@ -118,14 +128,15 @@
         ? free == size { fail "the map is full" }
         free -> i
     }
-    <- (key:u64, value:u64) {
+    <- (key:u64, value:Thing) { (key, value) -> set }
+    set <- (key:u64, value:Thing) {
         +i = key -> spot
         ? state[i] != 1 { used + 1 -> used }
         1 -> state[i]
         key -> keys[i]
         value -> values[i]
     }
-    at <- key:u64 -> value:u64 {
+    at <- key:u64 -> value:Thing {
         +i = key -> spot ! size
         ? i == size or state[i] != 1 { fail "there is nothing under this key" }
         values[i] -> value
@@ -141,6 +152,58 @@
         used - 1 -> used
     }
     count -> n:u64 { used -> n }
+}
+
+// Things under names: ("Ada", 36) -> book, book["Ada"], then name_of and nth to walk through it.
+// Book[100, 20] has room for 100 names with 20 bytes each, Book[100, 20, Score] holds whatever you say.
+#Book[size, length, Thing] {
+    +names:note[length][size] = ""
+    +values:Thing[size] = 0
+    // Where to look for a name: 0 is free, otherwise its number plus 1
+    +spots:u32[size * 2] = 0
+    +used:u64 = 0
+
+    spot <- name:text -> i:u64 {
+        +h:u64 = 14695981039346656037
+        *c : name { (h ^ c) * 1099511628211 -> h }
+        (h ^ h >> 32) % (size * 2) -> i
+        * spots[i] != 0 {
+            ? names[spots[i] - 1] == name { leave }
+            (i + 1) % (size * 2) -> i
+        }
+    }
+    <- (name:text, value:Thing) { (name, value) -> set }
+    set <- (name:text, value:Thing) {
+        +i = name -> spot
+        ? spots[i] == 0 {
+            ? used == size { fail "the book is full" }
+            ? name.length > length { fail "this name is too long" }
+            name -> names[used]
+            used + 1 -> used
+            used -> u32 -> spots[i]
+        }
+        value -> values[spots[i] - 1]
+    }
+    at <- name:text -> value:Thing {
+        +i = name -> spot
+        ? spots[i] == 0 { fail "this name is not in there" }
+        values[spots[i] - 1] -> value
+    }
+    has <- name:text -> yes:bool { spots[name -> spot] != 0 -> yes }
+    // The names and values in the order they came in
+    name_of <- i:u64 -> name:text {
+        ? i >= used { fail "there are not that many names" }
+        names[i] -> name
+    }
+    nth <- i:u64 -> value:Thing {
+        ? i >= used { fail "there are not that many names" }
+        values[i] -> value
+    }
+    count -> n:u64 { used -> n }
+    clear <- {
+        0 -> used
+        *i : size * 2 { 0 -> spots[i] }
+    }
 }
 
 // Many texts in one block of memory: "a" -> texts, 0 -> texts.at
@@ -268,4 +331,51 @@ test "bits" {
     must (70 -> b.is) and (3 -> b.is) and not (4 -> b.is)
     70 -> b.off
     must not (70 -> b.is) and (3 -> b.is)
+}
+
+Score = (points:u64, name:note[12])
+
+test "a list of records" {
+    +l = List[10, Score]()
+    (30, "Ada") -> l
+    (10, "Bo") -> l
+    (20, "Cy") -> l
+    -> l.sort
+    must l[0].name == "Bo" and l[2].name == "Ada" and ((20, "Cy") -> l.search) == 1
+    -> l.turn
+    must l[0].name == "Ada" and l[1].name == "Cy" and l[2].name == "Bo"
+    (5, "Di") -> l[1]
+    +sum = 0
+    *s : l { sum + s.points -> sum }
+    must sum == 45 and ((5, "Di") -> l.find) == 1
+    must l.pop.name == "Bo" and l.count == 2
+}
+
+test "a queue and a map of anything" {
+    +q = Queue[2, note[8]]()
+    "one" -> q
+    "two" -> q
+    must q.next == "one"
+    "three" -> q
+    must q.next == "two" and q.next == "three"
+    +m = Map[8, Score]()
+    (1000, (5, "Ada")) -> m
+    (6, "Eve") -> m[1000]
+    must m[1000].name == "Eve" and m.count == 1 and (m[7].points ! 1) == 1
+}
+
+test "book" {
+    +b = Book[50, 8]()
+    *i : 50 { ("name\(i)", i * i) -> b }
+    must b.count == 50 and b["name7"] == 49 and (b["name50"] ! 1) == 1
+    8 -> b["name7"]
+    must b["name7"] == 8 and b.count == 50 and (7 -> b.name_of) == "name7" and (7 -> b.nth) == 8
+    must ("name0" -> b.has) and not ("" -> b.has)
+    +full = false
+    ("other", 1) -> b ! { true -> full }
+    must full
+    -> b.clear
+    must b.count == 0 and not ("name0" -> b.has)
+    ("other", 1) -> b
+    must b["other"] == 1
 }

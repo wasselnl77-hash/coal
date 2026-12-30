@@ -1,0 +1,274 @@
+/// Records: one value with named parts, like `Size = (w:u64, h:u64)`.
+namespace coal
+
+/// Finds out what every record is made of.
+fn Cg.lay_out(mut g: Cg) fails { Bad } {
+    for i in 0..g.ast.records.len() {
+        let tys: Vec<Ty> = []
+        for p in g.ast.records[i].parts.clone() {
+            let ty = g.written_ty(p, .None)?
+            if ty is .Note(n) && n > 1024 { bad<()>(p.pos, "a note in a record can have 1024 bytes at most, records are moved around whole")? }
+            if !sendable(ty) { bad<()>(p.pos, "a record is made of numbers, true or false, text and other records, not of ${g.show_ty(ty)}")? }
+            tys.push(ty)
+        }
+        g.parts.push(move tys)
+        g.texts.push(false)
+    }
+    for i in 0..g.parts.len() { g.texts[i] = g.text_in(i, 0)? }
+}
+
+/// Whether there is text in record `i`. One that contains itself would never end.
+fn Cg.text_in(g: Cg, i: u64, deep: u64) -> bool fails { Bad } {
+    if deep > g.parts.len() { bad<()>(g.ast.records[i].pos, "${g.ast.records[i].name} contains itself, that would never end")? }
+    let found = false
+    for t in g.parts[i] {
+        if t is .Text { found = true }
+        if t is .Record(other) { if g.text_in(other, deep + 1)? { found = true } }
+    }
+    found
+}
+
+/// The empty value of a type: 0, false, a text without letters, or a record of those.
+fn Cg.nothing(g: Cg, ty: Ty) -> Val {
+    match ty {
+        .Text | .Note(_) => Val { ty: .Text, a: "null", b: "0", fixed: true },
+        .Bool => yes(false),
+        .Float => dec(0),
+        .Record(_) => Val { ty, a: "zeroinitializer", fixed: true },
+        _ => Val { ty, a: "0" },
+    }
+}
+
+/// Whether a value is all zeros in memory.
+fn no_bits(v: Val) -> bool { v.a == "0" || v.a == "false" || v.a == "0x0000000000000000" || v.a == "zeroinitializer" || (v.a == "null" && v.b == "0") }
+
+/// Puts a value that already fits into memory. A note copies its text, everything else is written as it is.
+fn Cg.keep(mut g: Cg, mut f: Fx, v: Val, at: str) {
+    if !(v.ty is .Note(_)) {
+        f.store(v, at)
+        return
+    }
+    if no_bits(v) {
+        f.put("store i64 0, ptr $at")
+        return
+    }
+    let bytes = f.let("getelementptr inbounds i8, ptr $at, i64 8")
+    f.put("call void @coal.move(ptr $bytes, ptr ${v.a}, i64 ${v.b})")
+    f.put("store i64 ${v.b}, ptr $at")
+    g.calls.push((f.name.clone(), "coal.move"))
+}
+
+/// A value that is known, as a part of a constant in IR.
+fn cell(v: Val) -> str {
+    match v.ty {
+        .Text => "%text { ptr ${v.a}, i64 ${v.b} }",
+        .Note(n) => {
+            let t = v.raw ?? ""
+            let words: Vec<str> = []
+            for k in 0..(n + 7) / 8 {
+                let w: u64 = 0
+                for i in 0..8u64 { if k * 8 + i < t.len() { w = w | t.byte(k * 8 + i).to_u64() << (i * 8) } }
+                words.push("i64 $w")
+            }
+            "${mem_ty(v.ty)} { i64 ${t.len()}, [${words.len()} x i64] [${std.text.join(words, ", ")}] }"
+        },
+        _ => "${ir_ty(v.ty)} ${v.a}",
+    }
+}
+
+/// Whether `n` is a variable, an item of an array or a part of one of them, so it lies somewhere: which local, and its type.
+fn Cg.lies(g: Cg, f: Fx, n: u64) -> Option<(u64, Ty)> {
+    let kids: view Vec<u64> = g.ast.nodes[n].kids
+    match g.ast.nodes[n].kind {
+        .Name => {
+            let .Some(i) = f.find(g.ast.nodes[n].text) else { return .None }
+            if f.scope[i].role is .Var { .Some((i, f.scope[i].ty)) } else { .None }
+        },
+        .Index => {
+            if !(g.ast.nodes[kids[0]].kind is .Name) { return .None }
+            let .Some(i) = f.find(g.ast.nodes[kids[0]].text) else { return .None }
+            if f.scope[i].role is .Array { .Some((i, f.scope[i].ty)) } else { .None }
+        },
+        .Field => {
+            let .Some((i, ty)) = g.lies(f, kids[0]) else { return .None }
+            let .Record(r) = ty else { return .None }
+            for k in 0..g.ast.records[r].parts.len() { if g.ast.records[r].parts[k].name == g.ast.nodes[n].extra { return .Some((i, g.parts[r][k])) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// The address of something that `lies` somewhere.
+fn Cg.spot(mut g: Cg, mut f: Fx, n: u64) -> str fails { Bad } {
+    let kids = g.ast.nodes[n].kids.clone()
+    let pos = g.ast.nodes[n].pos
+    if g.ast.nodes[n].kind is .Field {
+        let at = g.spot(mut f, kids[0])?
+        let ty: Ty = if g.lies(f, kids[0]) is .Some((_, t)) { t } else { .Lit }
+        return g.part_at(mut f, ty, at, g.ast.nodes[n].extra.clone())
+    }
+    let name = if g.ast.nodes[n].kind is .Index { g.ast.nodes[kids[0]].text.clone() } else { g.ast.nodes[n].text.clone() }
+    let .Some(i) = f.find(name) else { return bad(pos, "$name does not exist here, create it first")? }
+    if g.ast.nodes[n].kind is .Index { return g.item(mut f, i, kids[1], pos)? }
+    f.scope[i].a.clone()
+}
+
+/// `(1920, 1080)` where a record is wanted.
+fn Cg.tuple(mut g: Cg, mut f: Fx, n: u64, r: u64) -> Val fails { Bad } {
+    let pos = g.ast.nodes[n].pos
+    let kids = g.ast.nodes[n].kids.clone()
+    let tys = g.parts[r].clone()
+    if kids.len() != tys.len() {
+        let names = [p.name.clone() for p in g.ast.records[r].parts]
+        bad<()>(pos, "${g.ast.records[r].name} has ${tys.len()} parts (${std.text.join(names, ", ")}), but here are ${kids.len()}")?
+    }
+    let out = Val { ty: .Record(r), a: "undef", fixed: true, far: true }
+    let vals: Vec<Val> = []
+    let known = true
+    let zero = true
+    for k in 0..kids.len() {
+        let v = g.expr_for(mut f, kids[k], tys[k])?
+        let x = g.fit(mut f, v, tys[k], g.ast.nodes[kids[k]].pos)?
+        if x.a.starts_with("%") || x.b.starts_with("%") || (x.ty is .Note(_) && x.raw.is_none() && x.b != "0") { known = false }
+        if !no_bits(x) { zero = false }
+        if g.texty(tys[k]) {
+            if x.local { out.local = true }
+            if !x.fixed { out.fixed = false }
+            if !x.fixed && !x.far { out.far = false }
+        }
+        vals.push(x)
+    }
+    if known {
+        // Everything is known already, so it can also stand in a constant.
+        let cells = [cell(v) for v in vals]
+        out.a = if zero { "zeroinitializer" } else { "{ ${std.text.join(cells, ", ")} }" }
+        return out
+    }
+    for k in 0..vals.len() {
+        let one = vals[k].a.clone()
+        if vals[k].ty is .Text {
+            let x = f.let("insertvalue %text undef, ptr ${vals[k].a}, 0")
+            one = f.let("insertvalue %text $x, i64 ${vals[k].b}, 1")
+        }
+        if vals[k].ty is .Note(_) {
+            let slot = f.slot(mem_ty(vals[k].ty))
+            f.put("store ${mem_ty(vals[k].ty)} zeroinitializer, ptr $slot")
+            g.keep(mut f, vals[k], slot)
+            one = f.let("load ${mem_ty(vals[k].ty)}, ptr $slot")
+        }
+        out.a = f.let("insertvalue %record.$r ${out.a}, ${mem_ty(vals[k].ty)} $one, $k")
+    }
+    out
+}
+
+/// Which part of record `r` is called `name`.
+fn Cg.part_named(g: Cg, r: u64, name: str, pos: u64) -> u64 fails { Bad } {
+    let names: Vec<str> = []
+    for k in 0..g.ast.records[r].parts.len() {
+        if g.ast.records[r].parts[k].name == name { return k }
+        names.push(g.ast.records[r].parts[k].name.clone())
+    }
+    bad(pos, "a ${g.ast.records[r].name} has no $name, only ${std.text.join(names, ", ")}")?
+}
+
+/// `size.w` as a value.
+fn Cg.part(g: Cg, mut f: Fx, v: Val, r: u64, name: str, pos: u64) -> Val fails { Bad } { g.part_at_number(mut f, v, r, g.part_named(r, name, pos)?) }
+
+fn Cg.part_at_number(g: Cg, mut f: Fx, v: Val, r: u64, k: u64) -> Val {
+    let ty = g.parts[r][k]
+    let got = f.let("extractvalue %record.$r ${v.a}, $k")
+    if ty is .Note(_) {
+        let slot = f.slot(mem_ty(ty))
+        f.put("store ${mem_ty(ty)} $got, ptr $slot")
+        let out = f.load(ty, slot)
+        out.local = true
+        return out
+    }
+    let out = Val { ty, a: got.clone(), local: v.local, fixed: v.fixed, far: v.far }
+    if ty is .Text {
+        out.a = f.let("extractvalue %text $got, 0")
+        out.b = f.let("extractvalue %text $got, 1")
+    }
+    out
+}
+
+/// The type of `x.path`, where the path can lead through several records: `size.w`.
+fn Cg.part_ty(g: Cg, ty: Ty, path: str, pos: u64) -> Ty fails { Bad } {
+    if path == "" { return ty }
+    let now = ty
+    for name in path.split(".") {
+        let .Record(r) = now else { return bad(pos, "${g.show_ty(now)} has no $name")? }
+        now = g.parts[r][g.part_named(r, name, pos)?]
+    }
+    now
+}
+
+/// Where that part lies. The path is one `part_ty` knows.
+fn Cg.part_at(g: Cg, mut f: Fx, ty: Ty, at: str, path: str) -> str {
+    let spot = at.clone()
+    if path == "" { return spot }
+    let now = ty
+    for name in path.split(".") {
+        if now is .Record(r) {
+            for k in 0..g.ast.records[r].parts.len() {
+                if g.ast.records[r].parts[k].name != name { continue }
+                spot = f.let("getelementptr inbounds %record.$r, ptr $spot, i32 0, i32 $k")
+                now = g.parts[r][k]
+                break
+            }
+        }
+    }
+    spot
+}
+
+/// Whether two values of the same type are the same, as an i1.
+fn Cg.alike(mut g: Cg, mut f: Fx, l: Val, r: Val) -> str {
+    match l.ty {
+        .Text => {
+            g.calls.push((f.name.clone(), "coal.same"))
+            f.let("call i1 @coal.same(ptr ${l.a}, i64 ${l.b}, ptr ${r.a}, i64 ${r.b})")
+        },
+        .Float => f.let("fcmp oeq double ${l.a}, ${r.a}"),
+        .Record(i) => {
+            let all = "true"
+            for k in 0..g.parts[i].len() {
+                let a = g.part_at_number(mut f, l, i, k)
+                let b = g.part_at_number(mut f, r, i, k)
+                let one = g.alike(mut f, a, b)
+                all = f.let("and i1 $all, $one")
+            }
+            all
+        },
+        _ => f.let("icmp eq ${ir_ty(l.ty)} ${l.a}, ${r.a}"),
+    }
+}
+
+/// Whether `l` comes before `r`: numbers by size, texts like in a phone book, records by their first part, then the next.
+fn Cg.before(mut g: Cg, mut f: Fx, l: Val, r: Val) -> str {
+    match l.ty {
+        .Text => {
+            g.calls.push((f.name.clone(), "coal.before"))
+            f.let("call i1 @coal.before(ptr ${l.a}, i64 ${l.b}, ptr ${r.a}, i64 ${r.b})")
+        },
+        .Float => f.let("fcmp olt double ${l.a}, ${r.a}"),
+        .Record(i) => {
+            let less = "false"
+            let so_far = "true"
+            for k in 0..g.parts[i].len() {
+                let a = g.part_at_number(mut f, l, i, k)
+                let b = g.part_at_number(mut f, r, i, k)
+                let one = g.before(mut f, a, b)
+                let here = f.let("and i1 $so_far, $one")
+                less = f.let("or i1 $less, $here")
+                if k + 1 < g.parts[i].len() {
+                    let same = g.alike(mut f, a, b)
+                    so_far = f.let("and i1 $so_far, $same")
+                }
+            }
+            less
+        },
+        .Sig(b) => f.let("icmp slt i$b ${l.a}, ${r.a}"),
+        _ => f.let("icmp ult ${ir_ty(l.ty)} ${l.a}, ${r.a}"),
+    }
+}

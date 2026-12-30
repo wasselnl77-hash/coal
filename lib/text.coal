@@ -86,7 +86,7 @@ compare <- (a:text, b:text) -> r:i8 {
 #Line[size] {
     +bytes:u8[size] = 0
     +used:u64 = 0
-    <- text {
+    <- text.. {
         ? text.length > size - used { fail "the line is full" }
         text -> bytes[used..]
         used + text.length -> used

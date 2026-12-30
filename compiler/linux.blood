@@ -3,7 +3,8 @@
 namespace coal
 
 /// Who calls whom in here, for the stack proof.
-pub const LINUX_CALLS: [(str, str); 20] = [
+pub const LINUX_CALLS: [(str, str); 23] = [
+    ("coal.env", "coal.vars"), ("coal.env", "coal.arg"), ("coal.env", "coal.same"),
     ("main", "memset"), ("main", "memcpy"), ("main", "coal.move"), ("coal.move", "memcpy"),
     ("coal.stop", "coal.write"), ("coal.die", "coal.write"), ("coal.report", "coal.write"),
     ("coal.write", "coal.reason"), ("coal.read", "coal.reason"), ("coal.open", "coal.reason"), ("coal.open", "memcpy"),
@@ -466,6 +467,46 @@ done:
   ret i64 %n
 }
 
+; The variable with this name, or a null pointer.
+define internal %text @coal.env(ptr %name, i64 %len) noinline nounwind {
+entry:
+  %count = call i64 @coal.vars()
+  %argc = load i64, ptr @coal.argc
+  %first = add i64 %argc, 1
+  br label %look
+look:
+  %i = phi i64 [ 0, %entry ], [ %i2, %next ]
+  %end = icmp eq i64 %i, %count
+  br i1 %end, label %none, label %try
+try:
+  %k = add i64 %first, %i
+  %t = call %text @coal.arg(i64 %k)
+  %a = extractvalue %text %t, 0
+  %n = extractvalue %text %t, 1
+  %long = icmp ugt i64 %n, %len
+  br i1 %long, label %compare, label %next
+compare:
+  %same = call i1 @coal.same(ptr %a, i64 %len, ptr %name, i64 %len)
+  br i1 %same, label %sign, label %next
+sign:
+  %eq = getelementptr inbounds i8, ptr %a, i64 %len
+  %c = load i8, ptr %eq
+  %is = icmp eq i8 %c, 61
+  br i1 %is, label %found, label %next
+next:
+  %i2 = add i64 %i, 1
+  br label %look
+found:
+  %past = getelementptr inbounds i8, ptr %eq, i64 1
+  %m = sub i64 %n, %len
+  %left = sub i64 %m, 1
+  %x = insertvalue %text undef, ptr %past, 0
+  %y = insertvalue %text %x, i64 %left, 1
+  ret %text %y
+none:
+  ret %text zeroinitializer
+}
+
 "#
 
 pub const ARGS_RUNTIME: str = r#"@coal.argc = global i64 0
@@ -516,7 +557,7 @@ done:
 }
 "#
 
-/// Compares two texts.
+/// Compares two texts, and tells which one comes first.
 pub const SHARED_RUNTIME: str = r#"define internal i1 @coal.same(ptr %a, i64 %an, ptr %b, i64 %bn) nounwind noredzone {
 entry:
   %len = icmp eq i64 %an, %bn
@@ -539,6 +580,32 @@ yes:
   ret i1 true
 no:
   ret i1 false
+}
+
+define internal i1 @coal.before(ptr %a, i64 %an, ptr %b, i64 %bn) nounwind noredzone {
+entry:
+  %short = icmp ult i64 %an, %bn
+  %n = select i1 %short, i64 %an, i64 %bn
+  br label %look
+look:
+  %i = phi i64 [ 0, %entry ], [ %i2, %next ]
+  %end = icmp eq i64 %i, %n
+  br i1 %end, label %out, label %step
+step:
+  %ap = getelementptr inbounds i8, ptr %a, i64 %i
+  %bp = getelementptr inbounds i8, ptr %b, i64 %i
+  %av = load i8, ptr %ap
+  %bv = load i8, ptr %bp
+  %eq = icmp eq i8 %av, %bv
+  br i1 %eq, label %next, label %other
+next:
+  %i2 = add nuw i64 %i, 1
+  br label %look
+other:
+  %less = icmp ult i8 %av, %bv
+  ret i1 %less
+out:
+  ret i1 %short
 }
 "#
 

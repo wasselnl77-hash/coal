@@ -64,7 +64,7 @@ pub fn explain(sources: Vec<Source>, b: Bad) -> str {
     "${s.path}:${s.line}:${s.column}: ${b.msg}\n    ${s.text}\n    $mark^\n"
 }
 
-pub const OWN_WORDS: [str; 10] = ["f64", "text", "bool", "port", "memory", "file", "clock", "machine", "linux", "random"]
+pub const OWN_WORDS: [str; 11] = ["f64", "text", "note", "bool", "port", "memory", "file", "clock", "machine", "linux", "random"]
 
 pub fn own_word(name: str) -> bool {
     for w in OWN_WORDS { if w == name { return true } }
@@ -94,7 +94,7 @@ priv fn Known.params(k: Known, params: Vec<Param>, shift: u64) -> Vec<Param> {
     for p in params {
         let q = p.clone()
         k.fix(mut q)
-        if q.size is .Some(s) { q.size = .Some(s + shift) }
+        for i in 0..q.sizes.len() { q.sizes[i] += shift }
         out.push(move q)
     }
     out
@@ -117,6 +117,7 @@ pub fn join(sources: Vec<Source>, move asts: Vec<Ast>) -> Ast fails { Bad } {
         for b in asts[i].blueprints { names.insert(b.name.clone(), full_name(sources[i].module, b.name)) }
         for c in asts[i].calcs { names.insert(c.name.clone(), full_name(sources[i].module, c.name)) }
         for c in asts[i].consts { names.insert(c.name.clone(), full_name(sources[i].module, c.name)) }
+        for r in asts[i].records { names.insert(r.name.clone(), full_name(sources[i].module, r.name)) }
         for imp in asts[i].imports {
             let from: Option<u64> = .None
             for j in 1..asts.len() { if sources[j].module == imp.module { from = .Some(j) } }
@@ -143,6 +144,9 @@ pub fn join(sources: Vec<Source>, move asts: Vec<Ast>) -> Ast fails { Bad } {
         for b in move a.blueprints {
             let c = b
             c.name = full_name(sources[i].module, c.name)
+            for t in c.takes {
+                if t.byte(0) >= 'A' && t.byte(0) <= 'Z' && known[i].names.contains(t) { fail Bad { pos: c.pos, msg: "$t already means something in this file, so the type needs another name" } }
+            }
             c.needs = known[i].params(c.needs, shift)
             for k in 0..c.init.len() { c.init[k] += shift }
             for d in 0..c.doors.len() {
@@ -164,7 +168,14 @@ pub fn join(sources: Vec<Source>, move asts: Vec<Ast>) -> Ast fails { Bad } {
             let d = c
             d.name = full_name(sources[i].module, d.name)
             d.body += shift
+            if known[i].names.lookup(d.ty) is .Some(full) { d.ty = full }
             out.consts.push(move d)
+        }
+        for r in move a.records {
+            let d = r
+            d.name = full_name(sources[i].module, d.name)
+            d.parts = known[i].params(d.parts, shift)
+            out.records.push(move d)
         }
         // Only the tests of the file that was asked for run.
         if i == 0 {

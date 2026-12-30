@@ -33,8 +33,10 @@ pub struct Param {
     pub name: str
     pub ty: str
     pub pos: u64
-    /// The number in `list:List[100]`.
-    pub size: Option<u64> = .None
+    /// What stands in the brackets of `list:List[100, f64]`.
+    pub sizes: Vec<u64> = []
+    /// `text..`: a text with values inside may arrive piece by piece.
+    pub pieces: bool = false
 }
 
 /// `<- module { Name, Name }`
@@ -67,9 +69,10 @@ pub struct Door {
 pub struct Blueprint {
     pub name: str
     pub pos: u64
-    /// Name of the number in `#List[size]`, "" without one, and its value in this copy.
-    pub size: str
-    pub size_is: u64
+    /// Names in the brackets of `#List[size, Thing]`: a small letter is a number, a capital one a type.
+    /// And what they are in this copy, nothing yet in the blueprint itself.
+    pub takes: Vec<str>
+    pub given: Vec<Given> = []
     pub needs: Vec<Param>
     pub regs: Vec<Reg>
     /// Statements that run once, at creation.
@@ -78,6 +81,15 @@ pub struct Blueprint {
     pub doors: Vec<Door>
     /// Bytes that may wait here before they are sent off (`$queue`).
     pub queue: u64
+}
+
+pub enum Given { Num(u64), Type(Ty) }
+
+/// `Size = (w:u64, h:u64)`: one value with named parts.
+pub struct Record {
+    pub name: str
+    pub pos: u64
+    pub parts: Vec<Param>
 }
 
 /// `double <- x:u32 = x * 2`, or with a block that sends its answer.
@@ -111,6 +123,7 @@ pub struct Ast {
     pub blueprints: Vec<Blueprint> = []
     pub calcs: Vec<Calc> = []
     pub consts: Vec<Const> = []
+    pub records: Vec<Record> = []
     pub tests: Vec<Test> = []
     pub imports: Vec<Import> = []
 }
@@ -157,21 +170,28 @@ fn Parser.add(mut p: Parser, move n: Node) -> u64 {
     p.nodes.len() - 1
 }
 
+/// `100, f64]`: numbers and types, and the bracket that closes them.
+fn Parser.sizes(mut p: Parser) -> Vec<u64> fails { Bad } {
+    let out: Vec<u64> = [p.expr(1)?]
+    while p.take(",") { out.push(p.expr(1)?) }
+    p.need("]", "after the size")?
+    out
+}
+
 /// `name`, `name:type` or `name:Type[size]`
 fn Parser.param(mut p: Parser, why: str) -> Param fails { Bad } {
     let pos = p.pos()
     let name = p.name(why)?
     let ty = ""
-    let size: Option<u64> = .None
+    let sizes: Vec<u64> = []
     if p.take(":") {
         ty = p.name("for the type")?
         if p.more("[") {
             p.at += 1
-            size = .Some(p.expr(1)?)
-            p.need("]", "after the size")?
+            sizes = p.sizes()?
         }
     }
-    Param { name, ty, pos, size }
+    Param { name, ty, pos, sizes }
 }
 
 /// What comes in: nothing, one thing, or several in ( ).
@@ -185,7 +205,10 @@ fn Parser.inputs(mut p: Parser) -> Vec<Param> fails { Bad } {
         p.need(")", "after what comes in")?
         return out
     }
-    if p.is_kind(.Name) { out.push(p.param("for what comes in")?) }
+    if p.is_kind(.Name) {
+        out.push(p.param("for what comes in")?)
+        if p.take("..") { out[0].pieces = true }
+    }
     out
 }
 
@@ -266,15 +289,12 @@ fn Parser.makes(p: Parser) -> bool {
     false
 }
 
-/// `Name[size](a, => b)`: the size, if there is one, is the last kid and `num` is 1.
+/// `Name[size](a, => b)`: what stands in the first brackets are the last kids, `num` of them.
 fn Parser.make(mut p: Parser) -> u64 fails { Bad } {
     let pos = p.pos()
     let text = p.name("")?
-    let size: Option<u64> = .None
-    if p.take("[") {
-        size = .Some(p.expr(1)?)
-        p.need("]", "after the size")?
-    }
+    let sizes: Vec<u64> = []
+    if p.take("[") { sizes = p.sizes()? }
     p.need("(", "and what the place is handed")?
     let kids: Vec<u64> = []
     while !p.sym(")") {
@@ -288,8 +308,8 @@ fn Parser.make(mut p: Parser) -> u64 fails { Bad } {
         if !p.take(",") { break }
     }
     p.need(")", "after what the place is handed")?
-    let num: u64 = if size.is_some() { 1 } else { 0 }
-    if size is .Some(s) { kids.push(s) }
+    let num = sizes.len()
+    for s in sizes { kids.push(s) }
     p.add(Node { kind: .Make, pos, num, text, kids })
 }
 
@@ -479,6 +499,11 @@ fn Parser.target(mut p: Parser) -> u64 fails { Bad } {
     if p.more(".") {
         p.at += 1
         extra = p.name("after the dot")?
+        // Parts of parts: 5 -> window.size.w
+        while p.more(".") {
+            p.at += 1
+            extra = "$extra.${p.name("after the dot")?}"
+        }
         if p.more("[") {
             if num != TO_PLAIN { return p.no("one pair of brackets is enough here")? }
             p.at += 1
@@ -563,28 +588,40 @@ fn Parser.create(mut p: Parser, pos: u64) -> u64 fails { Bad } {
         kids.push(p.value(true)?)
     } else {
         // `+programs:Program[500]` is a group nobody is in yet.
-        if shape.1.is_none() { return p.no("expected = and what it starts with")? }
+        if shape.1.len() == 0 { return p.no("expected = and what it starts with")? }
         kids.push(p.add(Node { kind: .Nothing, pos }))
     }
-    let num: u64 = if shape.1.is_some() { 1 } else { 0 }
-    if shape.1 is .Some(s) { kids.push(s) }
+    // `num` says how many things stand in the first brackets, plus 256 when there are second ones.
+    let num = shape.1.len()
+    for s in shape.1 { kids.push(s) }
+    if shape.2 is .Some(s) {
+        kids.push(s)
+        num += 256
+    }
     let made = p.add(Node { kind: .Create, pos, num, text, extra: shape.0.clone(), kids })
     p.caught(made)?
 }
 
-/// `:type[count]` behind a name; `[]` lets the list decide how many.
-fn Parser.param_rest(mut p: Parser) -> (str, Option<u64>) fails { Bad } {
+/// `:type[count]` behind a name, or `:note[20][count]` for a type that has a size itself; `[]` lets the list decide how many.
+fn Parser.param_rest(mut p: Parser) -> (str, Vec<u64>, Option<u64>) fails { Bad } {
     let ty = ""
-    let size: Option<u64> = .None
+    let first: Vec<u64> = []
+    let second: Option<u64> = .None
     if p.take(":") {
         ty = p.name("for the type")?
         if p.take("[") {
-            if p.sym("]") { size = .Some(p.add(Node { kind: .Nothing, pos: p.pos() })) }
-            else { size = .Some(p.expr(1)?) }
-            p.need("]", "after how many")?
+            if p.sym("]") { first.push(p.how_many()?) } else { first = p.sizes()? }
+            if p.take("[") { second = .Some(p.how_many()?) }
         }
     }
-    (ty, size)
+    (ty, first, second)
+}
+
+/// `5]`, or only `]` when the list decides.
+fn Parser.how_many(mut p: Parser) -> u64 fails { Bad } {
+    let n: u64 = if p.sym("]") { p.add(Node { kind: .Nothing, pos: p.pos() }) } else { p.expr(1)? }
+    p.need("]", "after how many")?
+    n
 }
 
 fn Parser.alone(p: Parser) -> bool { p.at + 1 >= p.toks.len() || p.toks[p.at + 1].first || p.sym_at(1, "}") }
@@ -759,9 +796,15 @@ fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
     let name = p.name("for the blueprint")?
     let c = name.byte(0)
     if c < 'A' || c > 'Z' { fail Bad { pos, msg: "blueprint names start with a capital letter" } }
-    let size = ""
+    let takes: Vec<str> = []
     if p.take("[") {
-        size = p.name("for the size")?
+        while true {
+            let at = p.pos()
+            let t = p.name("for the size, or with a capital letter for a type")?
+            if takes.contains(t) { fail Bad { pos: at, msg: "$t is in here twice" } }
+            takes.push(t)
+            if !p.take(",") { break }
+        }
         p.need("]", "after the size")?
     }
     let needs: Vec<Param> = []
@@ -772,7 +815,7 @@ fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
         }
         p.need(")", "after what it needs")?
     }
-    let b = Blueprint { name, pos, size, size_is: 0, needs, regs: [], init: [], init_stack: .None, doors: [], queue: 4096 }
+    let b = Blueprint { name, pos, takes, needs, regs: [], init: [], init_stack: .None, doors: [], queue: 4096 }
     if p.sym("<-") {
         let q = b.queue
         b.doors.push(p.door(mut q)?)
@@ -804,6 +847,24 @@ fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
     b
 }
 
+/// The `(w:u64, h:u64)` behind `Size =`.
+fn Parser.record(mut p: Parser, name: str, pos: u64) -> Record fails { Bad } {
+    p.need("(", "and the parts: $name = (x:u64, y:u64)")?
+    for w in OWN_WORDS {
+        if same_lowered(name, w) { fail Bad { pos, msg: "$w already is a word of the language, so $name needs another name" } }
+    }
+    let parts: Vec<Param> = []
+    while !p.sym(")") {
+        let q = p.param("of a part")?
+        for other in parts { if other.name == q.name { fail Bad { pos: q.pos, msg: "$name already has a part called ${q.name}" } } }
+        parts.push(move q)
+        if !p.take(",") { break }
+    }
+    p.need(")", "after the parts")?
+    if parts.len() < 2 { fail Bad { pos, msg: "$name needs at least two parts, a single value needs no name of its own" } }
+    Record { name: name.clone(), pos, parts }
+}
+
 /// Every position in the tree is counted from `base`, so several files can share one numbering.
 pub fn parse(src: str, base: u64 = 0) -> Ast fails { Bad } {
     parse_at(src, base) catch { Bad { pos, msg } => fail Bad { pos: if pos < base { pos + base } else { pos }, msg } }
@@ -813,6 +874,7 @@ fn Ast.known(a: Ast, name: str) -> bool {
     for b in a.blueprints { if b.name == name { return true } }
     for c in a.calcs { if c.name == name { return true } }
     for c in a.consts { if c.name == name { return true } }
+    for r in a.records { if r.name == name { return true } }
     false
 }
 
@@ -849,7 +911,11 @@ fn parse_at(src: str, base: u64) -> Ast fails { Bad } {
         } else {
             let name = p.name("of a calculation, or # for a blueprint")?
             if a.known(name) { fail Bad { pos, msg: "there are two things called $name" } }
-            if p.sym("=") || p.sym(":") {
+            let first = name.byte(0)
+            if p.sym("=") && first >= 'A' && first <= 'Z' {
+                p.at += 1
+                a.records.push(p.record(name, pos)?)
+            } else if p.sym("=") || p.sym(":") {
                 let ty = ""
                 if p.take(":") { ty = p.name("for the type")? }
                 p.need("=", "and what it stands for")?

@@ -276,7 +276,7 @@ test "a kernel place in a Linux program is left alone, nobody can create it" {
 
 test "values inside of a text" {
     assert program("+o = Out(linux @ 1)\n+x = 5\n\"x \\(x:4) \\(x > 3) \\(\"in \\\"it\")\\n\" -> o") == "accepted"
-    assert program("+o = Out(linux @ 1)\n+t = \"a\\(1)\"").contains("piece by piece")
+    assert program("+o = Out(linux @ 1)\n+t = \"a\\(1)\"\nt -> o") == "accepted"
     assert program("+o = Out(linux @ 1)\n\"\\(o)\" -> o").contains("is a place")
     assert program("+o = Out(linux @ 1)\n\"\\(3:.2)\" -> o").contains("only an f64")
     assert program("+o = Out(linux @ 1)\n\"a\\(1\" -> o").contains("never ends")
