@@ -44,6 +44,8 @@
         users[i] - 1 -> users[i]
         ? users[i] == 0 { time.stamp -> all[i].close }
     }
+    // Nobody has a file open
+    idle -> yes:bool { all.count == 0 -> yes }
     size <- i:u64 -> n:u64 { all[i].size -> n }
     read <- (i:u64, pos:u64) -> t:text { pos -> all[i].read -> t }
     write <- (i:u64, pos:u64, text) -> n:u64 { (pos, text) -> all[i].write -> n }

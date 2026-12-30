@@ -1,0 +1,12 @@
+Welcome to the Coal OS.
+
+Everything here, from the first instruction after the firmware to the browser, is written in Coal.
+
+Windows    Alt+Enter new, Alt+Tab next, Alt+Q close, Alt+arrows left, right, big, small.
+           With the mouse: drag the bar, pull the lower right corner, click x to close.
+Menu       Alt+Space, the Windows key, or a click on COAL.
+Programs   edit FILE, files, browse ADDRESS, get ADDRESS FILE, ping NAME, calc, snake.
+Shell      type help. Tab completes names.
+Keyboard   keys us or keys de.
+
+The number in the upper right corner is all the memory in use, kernel included.

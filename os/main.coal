@@ -49,10 +49,36 @@
             2 -> single[t]
         }
     }
+    // Shows a message in the front window without breaking the line that is being typed
     complain <- why:text {
-        ? desk.count > 0 {
-            (desk.front, why) -> terminals.print
-            (desk.front, "\n") -> terminals.print
+        ? desk.count == 0 { done }
+        +t = desk.front
+        ? t -> programs.runs { done }
+        (t, "\x0d\x1b[K") -> terminals.print
+        (t, why) -> terminals.print
+        (t, "\n") -> terminals.print
+        ? single[t] == 0 { -> shells[t].again }
+    }
+    +told = false
+    // Saves what is new, and notices sticks that come and go
+    watch_disk <- {
+        +fine = true
+        -> disk.settle ! why {
+            false -> fine
+            ? not told {
+                "The last changes could not be saved:" -> complain
+                why -> complain
+                true -> told
+            }
+        }
+        ? fine { false -> told }
+        ? disk.is_lost {
+            ? files.idle { -> disk.forget }
+            done
+        }
+        ? not disk.is_there and disk.find_stick {
+            -> fat.start
+            "A Coal stick was plugged in." -> complain
         }
     }
     close <- t:u64 {
@@ -266,9 +292,9 @@
             -> usb.poll
             ?? usb.ready or time.ms & 63 == 0
         }
-        ? not disk.is_there { "No Coal disk was found, so there are no files and programs.\n" -> problem }
+        ? not disk.is_there { "No Coal disk was found, so there are no files and programs." -> problem }
     }
-    ? problem == "" { -> fat.start ! { "The disk cannot be read.\n" -> problem } }
+    ? problem == "" { -> fat.start ! { "The disk cannot be read." -> problem } }
     -> system.open_shell ! { }
     ? problem != "" { problem -> system.complain }
 
@@ -292,7 +318,7 @@
         }
         // What was written reaches the disk after two seconds at the latest.
         ? time.ms >= next_save {
-            -> disk.settle ! { }
+            -> system.watch_disk ! why { why -> system.complain }
             time.ms + 2000 -> next_save
         }
         ? not busy { ?? input.ready or time.ms >= next_paint or card.arrived != 0 }

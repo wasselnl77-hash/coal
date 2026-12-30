@@ -131,6 +131,15 @@ rest_of <- text -> t:text {
         old_count -> back
     }
 
+    // Shows the prompt again with what was typed so far, after a message
+    again <- {
+        (t, "\x1b[1m") -> terminals.print
+        (t, folder[0..folder_size]) -> terminals.print
+        (t, "\x1b[0m > ") -> terminals.print
+        (t, line[0..used]) -> terminals.print
+        used -> at
+    }
+
     // ---- the line that is being typed
     redraw_rest <- {
         // From the cursor to the end, and back again

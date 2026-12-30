@@ -320,6 +320,16 @@ slots = 16
     }
 
     is_there -> yes:bool { kind != none -> yes }
+    // The stick we use is not there any more.
+    is_lost -> yes:bool { kind == usb_disk and (not (unit -> usb.is_stick) or (unit -> usb.birth) != born) -> yes }
+    forget <- {
+        none -> kind
+        *i : 16 {
+            0xFFFFFFFFFFFFFFFF -> holds[i]
+            0 -> ages[i]
+            0 -> dirty[i]
+        }
+    }
     // The same among the sticks. Can be asked again and again, every stick is only looked at once.
     find_stick -> yes:bool {
         false -> yes
