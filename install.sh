@@ -26,6 +26,7 @@ mkdir -p "$to/bin" "$to/toolchain/bin" "$to/lib" "$prefix/bin"
 touch "$to/.made-by-coal"
 install -m 755 "$here/compiler/coal" "$to/bin/coal"
 install -m 644 "$here"/lib/*.coal "$to/lib/"
+install -D -m 644 "$here/lib/font/LICENSE.txt" "$to/lib/font/LICENSE.txt"
 ln -sfn "$to/bin/coal" "$prefix/bin/coal"
 for tool in clang ld.lld llvm-readobj llvm-objcopy; do
     found=

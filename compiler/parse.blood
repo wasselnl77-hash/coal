@@ -73,6 +73,8 @@ pub struct Blueprint {
     /// And what they are in this copy, nothing yet in the blueprint itself.
     pub takes: Vec<str>
     pub given: Vec<Given> = []
+    /// The blueprint this is a copy of.
+    pub origin: str = ""
     pub needs: Vec<Param>
     pub regs: Vec<Reg>
     /// Statements that run once, at creation.
@@ -565,6 +567,8 @@ fn Parser.block(mut p: Parser) -> u64 fails { Bad } {
 
 fn Parser.line_end(p: Parser) fails { Bad } {
     if !p.sym("}") && !p.toks[p.at].first {
+        let op = p.toks[p.at].text.clone()
+        if (p.is_kind(.Sym) || p.is_kind(.Name)) && (prec(op) > 0 || op == "?") { fail Bad { pos: p.pos(), msg: "$op comes before sending, so put ( ) around what is sent: (x -> f) $op ..." } }
         fail Bad { pos: p.pos(), msg: "a new statement needs its own line" }
     }
 }

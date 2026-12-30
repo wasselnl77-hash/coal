@@ -142,34 +142,42 @@ fn Cg.known_number(mut g: Cg, node: u64, me: Option<u64>) -> u64 fails { Bad } {
 fn Cg.sized(mut g: Cg, b: u64, sizes: Vec<u64>, me: Option<u64>, pos: u64) -> u64 fails { Bad } {
     let name = g.ast.blueprints[b].name.clone()
     let takes = g.ast.blueprints[b].takes.clone()
-    if sizes.len() > takes.len() { bad<()>(pos, "$name takes ${takes.len()} thing(s) in its brackets, not ${sizes.len()}: [${std.text.join(takes, ", ")}]")? }
     let given: Vec<Given> = []
-    let words = ""
-    let other = false
+    if sizes.len() > takes.len() { bad<()>(pos, "$name takes ${takes.len()} thing(s) in its brackets, not ${sizes.len()}: [${std.text.join(takes, ", ")}]")? }
     for k in 0..takes.len() {
         let c = takes[k].byte(0)
         if c >= 'A' && c <= 'Z' {
-            let ty: Ty = .Int(64)
-            if k < sizes.len() { ty = g.type_at(sizes[k], me)? }
+            given.push(.Type(if k < sizes.len() { g.type_at(sizes[k], me)? } else { .Int(64) }))
+            continue
+        }
+        if k >= sizes.len() { bad<()>(pos, "$name comes in sizes, say which: $name[100]")? }
+        given.push(.Num(g.known_number(sizes[k], me)?))
+    }
+    g.copy_with(b, given)
+}
+
+/// The copy of blueprint `b` where the names in its brackets are `given`.
+fn Cg.copy_with(mut g: Cg, b: u64, given: Vec<Given>) -> u64 {
+    let name = g.ast.blueprints[b].name.clone()
+    let words = ""
+    let other = false
+    for v in given {
+        if v is .Num(n) { name.push(".$n") }
+        if v is .Type(ty) {
             if ty != Ty.Int(64) { other = true }
             let word = g.show_ty(ty)
             if ty is .Record(_) { word = word[2..word.len()].clone() }
             if ty is .Bool { word = "bool" }
             if ty is .Note(n) { word = "note$n" }
             words.push(".$word")
-            given.push(.Type(ty))
-            continue
         }
-        if k >= sizes.len() { bad<()>(pos, "$name comes in sizes, say which: $name[100]")? }
-        let n = g.known_number(sizes[k], me)?
-        name.push(".$n")
-        given.push(.Num(n))
     }
     if other || name == g.ast.blueprints[b].name { name.push(words) }
     if g.find_blueprint(name) is .Some(i) { return i }
     let copy = g.ast.blueprints[b].clone()
     copy.name = name
-    copy.given = move given
+    copy.given = given.clone()
+    copy.origin = g.ast.blueprints[b].name.clone()
     g.ast.blueprints.push(move copy)
     g.room()
     g.ast.blueprints.len() - 1
@@ -612,6 +620,34 @@ fn Cg.found(mut g: Cg, mut f: Fx, v: Val, b: u64, want: Ty, pos: u64) -> str fai
     if want is .Port { f.let("trunc i64 ${x.a} to i16") } else { x.a.clone() }
 }
 
+/// What stands in the brackets of blueprint `b`, when the places it is handed already tell all of it.
+fn Cg.guess(g: Cg, f: Fx, b: u64, handed: Vec<u64>) -> Option<Vec<Given>> {
+    let takes: view Vec<str> = g.ast.blueprints[b].takes
+    if takes.len() == 0 || g.ast.blueprints[b].given.len() > 0 { return .None }
+    let out: Vec<Option<Given>> = [Option<Given>.None for _ in takes]
+    for k in 0..g.ast.blueprints[b].needs.len() {
+        if k >= handed.len() { break }
+        let arg = if g.ast.nodes[handed[k]].kind is .Hand { g.ast.nodes[handed[k]].kids[0] } else { handed[k] }
+        if !(g.ast.nodes[arg].kind is .Name) { continue }
+        let .Some(i) = f.find(g.ast.nodes[arg].text) else { continue }
+        let .Place(other) = f.scope[i].ty else { continue }
+        let need: view Param = g.ast.blueprints[b].needs[k]
+        if g.ast.blueprints[other].origin != need.ty { continue }
+        for j in 0..need.sizes.len() {
+            if j >= g.ast.blueprints[other].given.len() { break }
+            for t in 0..takes.len() {
+                if g.ast.nodes[need.sizes[j]].kind is .Name && g.ast.nodes[need.sizes[j]].text == takes[t] { out[t] = .Some(g.ast.blueprints[other].given[j]) }
+            }
+        }
+    }
+    let all: Vec<Given> = []
+    for o in out {
+        let .Some(v) = o else { return .None }
+        all.push(v)
+    }
+    .Some(all)
+}
+
 /// Which blueprint a `Make` node means.
 fn Cg.made_by(mut g: Cg, f: Fx, node: u64) -> u64 fails { Bad } {
     let pos = g.ast.nodes[node].pos
@@ -622,6 +658,8 @@ fn Cg.made_by(mut g: Cg, f: Fx, node: u64) -> u64 fails { Bad } {
     let kids = g.ast.nodes[node].kids.clone()
     let sizes: Vec<u64> = []
     for k in kids.len() - g.ast.nodes[node].num..kids.len() { sizes.push(kids[k]) }
+    // Ui(window) for #Ui[wide, high](window:Window[wide, high]): the window already says how big it is.
+    if sizes.len() == 0 && g.find_blueprint(full) is .Some(of) && g.guess(f, of, kids) is .Some(given) { return g.copy_with(of, given) }
     let .Place(b) = g.type_named(full, sizes, f.me, pos)? else { return bad(pos, "there is no blueprint called $made")? }
     b
 }

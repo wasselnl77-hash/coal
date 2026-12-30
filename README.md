@@ -18,6 +18,8 @@ place has to be created before anything can be sent to it. So you can see what e
 - `$stack:128` is a promise, checked on the finished machine code.
 - Failures have to be noticed. A kernel that ignores one doesn't compile.
 - Values go right into text: `"\(name) is \(age)\n" -> out`.
+- Records, lists of anything, and text that is either looked at or kept: `Score = (points:u64, name:note[12])`.
+- Windows with buttons and text fields, drawn by a library in Coal: 226 KB as a program, 1 MB of memory.
 - Linux programs contain no C library. Hello is a file of 3 KB and uses 16 KB of memory.
 
 ## Try it
@@ -26,7 +28,7 @@ The [newest release](https://github.com/wasselnl77-hash/coal/releases/latest) ha
 operating system as a disk image. Coal needs Clang 19 with its LLVM tools (`clang-19 lld-19 llvm-19` on Ubuntu 24.04), and QEMU for kernels.
 
 ```
-tar xf coal-0.3-linux-x86_64.tar.gz && cd coal-0.3
+tar xf coal-0.4-linux-x86_64.tar.gz && cd coal-0.4
 ./install.sh
 coal new mine
 coal run mine/main.coal
@@ -38,8 +40,8 @@ distrobox, write its name into `toolchain/box`.
 The operating system in a window:
 
 ```
-gunzip coal-os-0.3.img.gz
-qemu-system-x86_64 -drive format=raw,file=coal-os-0.3.img -m 32 -nic user,model=e1000
+gunzip coal-os-0.4.img.gz
+qemu-system-x86_64 -drive format=raw,file=coal-os-0.4.img -m 32 -nic user,model=e1000
 ```
 
 It was only ever started in QEMU. Try it on a real computer at your own risk, and only from a USB stick.
@@ -79,4 +81,5 @@ The Blood column was measured in a separate run.
 ## License
 
 MIT, see `LICENSE`. The compiler contains parts of Blood's own library, also MIT. `lib/math.coal` follows Sun's fdlibm, its
-notice is in that file.
+notice is in that file. `lib/letters.coal` was made from Adwaita Sans, which is under the SIL Open Font License, see
+`lib/font/LICENSE.txt`.

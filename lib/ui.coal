@@ -1,0 +1,317 @@
+// Buttons, choices, sliders and text fields for a window. Nothing is kept: you say what is there in every round,
+// and get back what it is now.
+//
+// +w = Window[400, 200](linux)
+// "Hello" -> w.open
+// +ui = Ui(w)
+// * ui.next {
+//     -> ui.clear
+//     ? (20, 20, 120, 36, "Press me") -> ui.button { ... }
+//     (20, 80, 200, loud, 100) -> ui.slider -> loud
+// }
+<- letters { small, normal, big }
+<- window { Window, Event, moved, pressed, released, key, key_up, closed, nothing, tab_key, enter_key, space_key, back_key, delete_key, left_key, right_key, home_key, end_key, up_key, down_key }
+
+// Something the mouse can be over, and what the mouse looks like there
+Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
+
+#Ui[wide, high](window:Window[wide, high]) {
+    +e:Event = 0
+    +begun = false
+    // Something changed after a part of the window was drawn, so it is drawn once more
+    +stale = false
+    +spots:Spot[128] = 0
+    +count:u64 = 0
+    // What the mouse is over, what it holds, and what the keyboard is for
+    +hot:u64 = 0
+    +held:u64 = 0
+    +focus:u64 = 0
+    +with_keys = false
+    // Tab goes to the next one that is drawn
+    +pass = false
+    +first:u64 = 0
+    +last:u64 = 0
+    +typed = false
+
+    // The text of the field the keyboard is for
+    +edit:u8[1024] = 0
+    +used:u64 = 0
+    +caret:u64 = 0
+    +edits:u64 = 0
+
+    +back:u32 = 0x000000
+    +front:u32 = 0xFFFFFF
+    +quiet:u32 = 0x8C8C8C
+    +edge:u32 = 0x3A3A3A
+    +lit:u32 = 0x1E1E1E
+
+    // Behind everything, for text, for what matters less, for borders, and for what the mouse is over
+    colors <- (a:u32, b:u32, c:u32, d:u32, f:u32) {
+        a -> back
+        b -> front
+        c -> quiet
+        d -> edge
+        f -> lit
+        true -> stale
+    }
+    clear <- { back -> window.clear }
+
+    // Shows what was drawn and waits. False when the window is closed.
+    next -> more:bool { 1000000000 -> next_within -> more }
+    // The same, but goes on after some milliseconds, for things that move by themselves
+    next_within <- ms:u64 -> more:bool {
+        true -> more
+        ? not begun {
+            true -> begun
+            window.modifiers -> e
+            done
+        }
+        // Tab behind the last one starts again at the first
+        ? pass and e.what == key { first -> focus }
+        false -> pass
+        -> window.show
+        ? stale {
+            false -> stale
+            nothing -> e.what
+            0 -> count
+            0 -> last
+            done
+        }
+        * {
+            ms -> window.wait_up_to -> e
+            ? e.what == closed {
+                false -> more
+                done
+            }
+            ? e.what == key_up { next }
+            ? e.what != moved { leave }
+            +was = hot
+            -> find
+            ? was != hot or held != 0 { leave }
+        }
+        0 -> count
+        0 -> last
+        false -> typed
+        ? e.what == key and e.key == tab_key { true -> with_keys }
+        ? e.what == pressed {
+            false -> with_keys
+            // A click next to everything takes the keyboard away
+            ? hot == 0 { 0 -> focus }
+        }
+        ? e.what == key and e.key == tab_key and not e.shift and focus == 0 { true -> pass }
+    }
+    // What the mouse is over
+    find <- {
+        0 -> hot
+        +look = 1
+        *i : count {
+            +s = spots[i]
+            ? e.x >= s.x and e.x < s.x + s.w and e.y >= s.y and e.y < s.y + s.h {
+                s.id -> hot
+                s.look -> look
+            }
+        }
+        ? e.x < wide { look -> window.look }
+    }
+    event -> what:Event { e -> what }
+    // Whether this key was pressed, and not written into a field
+    key_is <- code:u64 -> yes:bool { e.what == key and e.key == code and not typed -> yes }
+
+    // Says that there is something at this place, and whether it was clicked or chosen with the keyboard
+    spot <- (x:u64, y:u64, w:u64, h:u64, look:u64) -> chosen:bool {
+        +id = y * 65536 + x + 1
+        ? count < 128 {
+            (id, x, y, w, h, look) -> spots[count]
+            count + 1 -> count
+        }
+        ? count == 1 { id -> first }
+        ? pass {
+            id -> focus
+            false -> pass
+            true -> stale
+        } ! ? focus == id and e.what == key and e.key == tab_key {
+            // Back to the one before, or on to the next one
+            ? e.shift { last == 0 ? id ! last -> focus } ! { true -> pass }
+            true -> stale
+        }
+        id -> last
+        +over = e.x >= x and e.x < x + w and e.y >= y and e.y < y + h
+        false -> chosen
+        ? over and e.what == pressed and e.button == 1 {
+            id -> held
+            id -> focus
+            true -> stale
+        }
+        ? e.what == released and held == id {
+            0 -> held
+            true -> stale
+            over -> chosen
+        }
+        ? focus == id and look == 4 and e.what == key and (e.key == enter_key or e.key == space_key) {
+            true -> chosen
+            true -> stale
+            true -> typed
+        }
+        ? focus == id and with_keys and look == 4 { (x - 3, y - 3, w + 6, h + 6, quiet) -> window.frame }
+    }
+    is_hot <- (x:u64, y:u64) -> yes:bool { hot == y * 65536 + x + 1 -> yes }
+    is_held <- (x:u64, y:u64) -> yes:bool { held == y * 65536 + x + 1 -> yes }
+    has_focus <- (x:u64, y:u64) -> yes:bool { focus == y * 65536 + x + 1 -> yes }
+
+    // A text in the middle of a box
+    inside <- (x:u64, y:u64, w:u64, h:u64, color:u32, name:text) {
+        +tall = normal -> window.height
+        (x, w, y + (h > tall ? (h - tall) / 2 ! 0), normal, color, name) -> window.middle
+    }
+    // Whether it was pressed
+    button <- (x:u64, y:u64, w:u64, h:u64, name:text) -> hit:bool {
+        (x, y, w, h, 4) -> spot -> hit
+        +down = ((x, y) -> is_held) and ((x, y) -> is_hot)
+        (x, y, w, h, down ? front ! ((x, y) -> is_hot) ? lit ! back) -> window.box
+        (x, y, w, h, edge) -> window.frame
+        (x, y, w, h, down ? back ! front, name) -> inside
+    }
+    // The one that matters most
+    main_button <- (x:u64, y:u64, w:u64, h:u64, name:text) -> hit:bool {
+        (x, y, w, h, 4) -> spot -> hit
+        (x, y, w, h, ((x, y) -> is_hot) ? quiet ! front) -> window.box
+        (x, y, w, h, back, name) -> inside
+    }
+    // On or off
+    check <- (x:u64, y:u64, name:text, on:bool) -> now:bool {
+        +w = 28 + ((normal, name) -> window.width)
+        ((x, y, w, 20, 4) -> spot) ? not on ! on -> now
+        (x, y, 20, 20, ((x, y) -> is_hot) ? quiet ! edge) -> window.frame
+        ? now { (x + 5, y + 5, 10, 10, front) -> window.box }
+        (x + 28, y, normal, front, name) -> window.write
+    }
+    // One of several, like "Small|Medium|Large". The first one is 0.
+    choice <- (x:u64, y:u64, w:u64, names:text, picked:u64) -> now:u64 {
+        picked -> now
+        +many = 1
+        *c : names { ? c == '|' { many + 1 -> many } }
+        +h = 34
+        +hit = (x, y, w, h, 4) -> spot
+        ? hit {
+            // The keyboard takes the next one, the mouse the one it is over
+            e.what == key ? (picked + 1) % many ! (e.x - x) * many / w -> now
+        }
+        +from = 0
+        *i : many {
+            +to = from
+            * to < names.length and names[to] != '|' { to + 1 -> to }
+            +left = x + w * i / many
+            +next_left = x + w * (i + 1) / many
+            ? i == now { (left, y, next_left - left, h, front) -> window.box }
+            (left, y, next_left - left, h, i == now ? back ! front, names[from..to]) -> inside
+            to < names.length ? to + 1 ! to -> from
+        }
+        (x, y, w, h, edge) -> window.frame
+    }
+    // A number from 0 to `most`
+    slider <- (x:u64, y:u64, w:u64, is:u64, most:u64) -> now:u64 {
+        +h = 20
+        +hit = (x, y, w, h, 4) -> spot
+        is < most ? is ! most -> now
+        +way = w - 8
+        ? (x, y) -> is_held {
+            +at = e.x > x + 4 and e.x < 1000000 ? e.x - x - 4 ! 0
+            ? e.x < 1000000 { ((at < way ? at ! way) * most + way / 2) / way -> now }
+        }
+        ? ((x, y) -> has_focus) and e.what == key {
+            +step = most > 20 ? most / 20 ! 1
+            ? e.key == right_key or e.key == up_key { now + step < most ? now + step ! most -> now }
+            ? e.key == left_key or e.key == down_key { now > step ? now - step ! 0 -> now }
+        }
+        ? now != is { true -> stale }
+        +knob = most == 0 ? 0 ! now * way / most
+        (x, y + 9, w, 2, edge) -> window.box
+        (x, y + 9, knob + 4, 2, front) -> window.box
+        (x + knob, y, 8, h, front) -> window.box
+    }
+
+    // How many bytes the letter in front of `at` has, and the one behind it
+    before <- at:u64 -> n:u64 {
+        0 -> n
+        * n < at {
+            n + 1 -> n
+            ? edit[at - n] & 0xC0 != 0x80 { leave }
+        }
+    }
+    behind <- at:u64 -> n:u64 {
+        0 -> n
+        * at + n < used {
+            n + 1 -> n
+            ? at + n == used { leave }
+            ? edit[at + n] & 0xC0 != 0x80 { leave }
+        }
+    }
+    cut_out <- (at:u64, n:u64) {
+        *i : at..used - n { edit[i + n] -> edit[i] }
+        used - n -> used
+    }
+    // A text to write in, `most` bytes at most
+    field <- (x:u64, y:u64, w:u64, is:text, most:u64) -> now:text {
+        +h = 32
+        +id = y * 65536 + x + 1
+        +hit = (x, y, w, h, 9) -> spot
+        +mine = focus == id
+        ? mine and edits != id {
+            // From here on the keyboard writes into this one
+            id -> edits
+            is.length < 1024 ? is.length ! 1024 -> used
+            is[0..used] -> edit[0..used]
+            used -> caret
+        }
+        ? not mine and edits == id { 0 -> edits }
+        ? mine and e.what == key {
+            // What was drawn above may show this text, too
+            true -> stale
+            +code = e.key
+            ? code == left_key { caret - (caret -> before) -> caret }
+            ! ? code == right_key { caret + (caret -> behind) -> caret }
+            ! ? code == home_key { 0 -> caret }
+            ! ? code == end_key { used -> caret }
+            ! ? code == back_key {
+                +n = caret -> before
+                caret - n -> caret
+                (caret, n) -> cut_out
+            }
+            ! ? code == delete_key { (caret, caret -> behind) -> cut_out }
+            ! ? e.letter >= 32 and not e.ctrl and not e.alt and code != tab_key {
+                +new = "\(e.letter:letter)"
+                +most_here = most < 1024 ? most ! 1024
+                ? used + new.length <= most_here {
+                    *i : used - caret { edit[used - 1 - i] -> edit[used - 1 - i + new.length] }
+                    new -> edit[caret..caret + new.length]
+                    used + new.length -> used
+                    caret + new.length -> caret
+                }
+                true -> typed
+            }
+        }
+        ? mine { edit[0..used] -> now } ! { is -> now }
+        // The end that fits, or more of it when the place to write is further left
+        +from = 0
+        +stop = mine ? caret ! now.length
+        * from < stop and ((normal, now[from..stop]) -> window.width) + 4 > w {
+            from + 1 -> from
+            * from < stop and now[from] & 0xC0 == 0x80 { from + 1 -> from }
+        }
+        +to = stop
+        * to < now.length {
+            +more = to + 1
+            * more < now.length and now[more] & 0xC0 == 0x80 { more + 1 -> more }
+            ? ((normal, now[from..more]) -> window.width) + 4 > w { leave }
+            more -> to
+        }
+        ? mine and hit and e.x < 1000000 {
+            // To where the mouse is
+            from -> caret
+            * caret < to and x + ((normal, now[from..caret]) -> window.width) + 4 < e.x { caret + (caret -> behind) -> caret }
+        }
+        (x, y + 5, normal, front, now[from..to]) -> window.write
+        (x, y + h - 1, w, 1, mine ? front ! ((x, y) -> is_hot) ? quiet ! edge) -> window.box
+        ? mine and caret >= from { (x + ((normal, now[from..caret]) -> window.width), y + 4, 1, 22, front) -> window.box }
+    }
+}

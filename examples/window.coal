@@ -1,0 +1,30 @@
+// A window with everything ui has: coal run examples/window.coal
+<- letters { small, normal, big }
+<- ui { Ui }
+<- window { Window, esc_key }
+
+#Main(linux) {
+    +w = Window[480, 360](linux)
+    "Coal" -> w.open
+    +ui = Ui(w)
+
+    +name:note[40] = ""
+    +size = 1
+    +much = 30
+    +loud = false
+    +times = 0
+    * ui.next {
+        -> ui.clear
+        (32, 24, big, 0xFFFFFF, name.length > 0 ? "Hello \(name)" ! "Who is there?") -> w.write
+        (32, 78, 200, name, 40) -> ui.field -> name
+        (32, 130, 416, "Small|Medium|Big", size) -> ui.choice -> size
+
+        (32, 188, 300, much, 100) -> ui.slider -> much
+        (448, 188, normal, 0x8C8C8C, "\(much)%") -> w.right
+        (32, 228, "Loud", loud) -> ui.check -> loud
+
+        ? (32, 284, 200, 44, "Count to \(times + 1)") -> ui.main_button { times + 1 -> times }
+        ? (248, 284, 200, 44, "Start again") -> ui.button { 0 -> times }
+        ? esc_key -> ui.key_is { leave }
+    }
+}

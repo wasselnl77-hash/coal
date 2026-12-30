@@ -21,7 +21,7 @@ case "$(compiler/coal run "$k/own.coal" 2>/dev/null)" in *"own.coal:3: this memo
 rm -r "$k"
 expect values "$(cat tests/values.txt)" "$(compiler/coal run tests/values.coal 2>/dev/null)"
 expect "big places start empty" "000000 1400000" "$(compiler/coal run tests/empty.coal 2>/dev/null)"
-for f in tests/language lib/num lib/text lib/data lib/io lib/hash lib/os lib/float lib/json lib/math lib/time programs/calc examples/small-os/shell; do
+for f in tests/language tests/records lib/settings lib/keymap lib/num lib/text lib/data lib/io lib/hash lib/os lib/float lib/json lib/math lib/time programs/calc examples/small-os/shell; do
     if out=$(compiler/coal test $f.coal 2>&1); then echo "ok   $f: $(echo "$out" | grep -c '^ok') tests"; else echo "FAIL $f"; echo "$out" | grep -v '^ok'; bad=1; fi
 done
 compiler/coal build examples/small-os/main.coal 2>/dev/null && python3 examples/small-os/test.py || bad=1
@@ -32,6 +32,11 @@ python3 tests/calculations.py 200 $RANDOM && echo "ok   random calculations" || 
 python3 tests/floats.py 20000 $RANDOM && echo "ok   showing and reading decimal numbers" || bad=1
 python3 tests/functions.py 2000 $RANDOM && echo "ok   functions of the math module" || bad=1
 python3 tests/documents.py 800 $RANDOM && echo "ok   JSON" || bad=1
+python3 tests/keyboard.py compiler/coal && echo "ok   keyboard layouts" || bad=1
+w=$(mktemp -d); compiler/coal build examples/window.coal -o "$w/window" 2>/dev/null && python3 tests/window.py "$w/window" || bad=1
+mkdir -p "$w/app/parts" "$w/shared"; echo 'q = 10' > "$w/shared/s.coal"; printf '<- bar { x }\n<- ../../shared/s { q }\nz <- n:u64 = (n -> x) * q\n' > "$w/app/parts/foo.coal"; echo 'x <- n:u64 = n + 1' > "$w/app/parts/bar.coal"; echo 'trim = 5' > "$w/app/text.coal"
+printf '<- io { Out }\n<- parts/foo { z }\n<- parts/bar { x }\n<- text { trim }\n<- settings { Settings }\n#Main(linux) {\n    +out = Out(linux @ 1)\n    "\\(1 -> z) \\(1 -> x) \\(trim)\\n" -> out\n}\n' > "$w/app/main.coal"
+expect "files in folders" "20 2 5" "$(cd "$w" && "$OLDPWD/compiler/coal" run app/main.coal)"; rm -r "$w"
 python3 tests/fuzz.py 400 $RANDOM && echo "ok   damaged programs" || bad=1
 t=$(mktemp -d); for p in calc json stats look cal; do compiler/coal build programs/$p.coal -o "$t/$p" 2>/dev/null || bad=1; done
 expect "tools" $'0.3\n"b"\ncount  4\nlib/run.coal\nFebruary 2024' "$("$t/calc" 0.1+0.2; echo '{"a":["x","b"]}' | "$t/json" - 'a[1]'; printf '1\n2.5\nx\n3\n4\n' | "$t/stats" | head -1; "$t/look" -l 'Looks for the program' lib; "$t/cal" 2 2024 | head -1)"
@@ -47,7 +52,7 @@ compiler/coal ir examples/bundle.coal > "$t/m.ll" && clang -O3 -march=native -Wn
 compiler/coal build examples/bundle.coal -o "$t/bundle" 2>/dev/null; "$t/bundle" > /dev/full; [ $? = 1 ] && echo "ok   full disk is noticed" || { echo "FAIL full disk"; bad=1; }
 head -c 300000 /dev/urandom > "$t/a"; compiler/coal build examples/copy.coal -o "$t/copy" 2>/dev/null; "$t/copy" "$t/a" "$t/b" && cmp "$t/a" "$t/b" && echo "ok   copying a file" || { echo "FAIL copy"; bad=1; }
 expect "reading what is typed" $'HALLO\nDU' "$(printf 'hallo\ndu\n' | compiler/coal run examples/shout.coal)"
-(cd "$t" && coal new one 2>/dev/null && [ "$(coal run one/main.coal)" = $'hello from one\ntwice 21 is 42' ] && coal new two kernel 2>/dev/null && coal build two/main.coal 2>/dev/null) && echo "ok   new projects" || { echo "FAIL new projects"; bad=1; }
+(cd "$t" && coal new one 2>/dev/null && [ "$(coal run one/main.coal)" = $'hello from one\ntwice 21 is 42' ] && coal new two kernel 2>/dev/null && coal build two/main.coal 2>/dev/null && coal new four window 2>/dev/null && coal build four/main.coal 2>/dev/null) && echo "ok   new projects" || { echo "FAIL new projects"; bad=1; }
 out=$(yes 0 | head -3 | cat - <(seq 1 100) | compiler/coal run examples/guess.coal 2>/dev/null) && case "$out" in *"Correct!"*) echo "ok   guessing game";; *) false;; esac || { echo "FAIL guessing game"; bad=1; }
 ./install.sh --prefix "$t/prefix" > /dev/null && (cd "$t" && env -i PATH=/usr/bin:/bin prefix/bin/coal new three 2>/dev/null && [ "$(env -i PATH=/usr/bin:/bin prefix/bin/coal run three/main.coal)" = $'hello from three\ntwice 21 is 42' ]) &&
     ./install.sh --prefix "$t/prefix" --remove > /dev/null && [ ! -e "$t/prefix/share/coal" ] && echo "ok   installing and removing" || { echo "FAIL installer"; bad=1; }

@@ -1,0 +1,652 @@
+// A window on a Linux desktop, without any other library: it talks to the desktop (Wayland) itself and draws every dot.
+// +w = Window[640, 400](linux), "Title" -> w.open, draw, -> w.show, then w.wait answers what happens.
+<- keymap { Keymap }
+<- letters { codes, letters, dots, heights, per_size, small, normal, big }
+
+// What can happen
+nothing = 0
+moved = 1
+pressed = 2
+released = 3
+key = 4
+key_up = 5
+closed = 6
+turned = 7
+
+// x and y are where the mouse is, `button` is 1 for the left, 2 for the right and 3 for the middle one.
+// `key` is the number of a key, `letter` what it writes, and `turn` how far the wheel was turned, below zero for up.
+Event = (what:u64, x:u64, y:u64, button:u64, key:u64, letter:u32, turn:i64, shift:bool, ctrl:bool, alt:bool)
+
+esc_key = 1
+back_key = 14
+tab_key = 15
+enter_key = 28
+space_key = 57
+home_key = 102
+up_key = 103
+page_up_key = 104
+left_key = 105
+right_key = 106
+end_key = 107
+down_key = 108
+page_down_key = 109
+delete_key = 111
+
+black = 0x000000
+white = 0xFFFFFF
+
+// Far away: the mouse is not in the window
+outside = 1000000
+
+// How Linux wants to hear about bytes that travel together with an open file
+Bytes = (start:u64, size:u64)
+Parcel = (name:u64, name_size:u64, parts:u64, part_count:u64, extra:u64, extra_size:u64, flags:u64)
+
+// Which letter of the font it is, a box for unknown ones
+glyph <- code:u64 -> n:u64 {
+    0 -> n
+    +low = 0
+    +high = per_size
+    * low < high {
+        +mid = (low + high) / 2
+        ? codes[mid] < code { mid + 1 -> low } ! { mid -> high }
+    }
+    ? low < per_size { ? codes[low] == code { low -> n } }
+}
+
+#Window[wide, high](linux) {
+    +pixels:u32[wide * high] = 0
+    // Rows that were drawn since the last time
+    +first_row:u64 = 0
+    +last_row:u64 = high
+    +picture:u64 = 0
+    +fd:u64 = 0
+    +out:u8[4096] = 0
+    +used:u64 = 0
+    +begun:u64 = 0
+    +in:u8[16384] = 0
+    +from:u64 = 0
+    +to:u64 = 0
+    // A file that came with a message
+    +file_in:u64 = 0
+    +has_file = false
+    +layout = Keymap()
+    +map:u8[131072] = 0
+    +name_is:note[64] = "coal"
+
+    // What the desktop calls the things that belong to this window
+    +ids:u64 = 1
+    +registry:u64 = 0
+    +compositor:u64 = 0
+    +shm:u64 = 0
+    +wm:u64 = 0
+    +seat:u64 = 0
+    +decorations:u64 = 0
+    +shapes:u64 = 0
+    +buffer:u64 = 0
+    +surface:u64 = 0
+    +xdg:u64 = 0
+    +top:u64 = 0
+    +pointer:u64 = 0
+    +keyboard:u64 = 0
+    +cursor:u64 = 0
+    +callback:u64 = 0
+    +answered = false
+    +ready = false
+
+    +serial:u64 = 0
+    +press_serial:u64 = 0
+    +shape:u64 = 0
+    +mouse_x:u64 = outside
+    +mouse_y:u64 = outside
+    +held:u64 = 0
+    +group:u64 = 0
+    // The key that is held down, and when it writes again
+    +again:u64 = 0
+    +again_at:u64 = 0
+    +delay:u64 = 400
+    +every:u64 = 40
+
+    // Writing messages
+    put <- n:u64 {
+        ? used + 4 > 4096 { fail "too much for the desktop at once" }
+        *i : 4 { n >> (i * 8) & 255 -> u8 -> out[used + i] }
+        used + 4 -> used
+    }
+    put_text <- text {
+        text.length + 1 -> put
+        ? used + text.length + 4 > 4096 { fail "too much for the desktop at once" }
+        text -> out[used..]
+        used + text.length -> used
+        0 -> out[used]
+        used + 1 -> used
+        * used % 4 != 0 {
+            0 -> out[used]
+            used + 1 -> used
+        }
+    }
+    begin <- (object:u64, what:u64) {
+        used -> begun
+        object -> put
+        what -> put
+    }
+    end <- {
+        +long = used - begun
+        long & 255 -> u8 -> out[begun + 6]
+        long >> 8 -> u8 -> out[begun + 7]
+    }
+    new_id -> n:u64 {
+        ids + 1 -> ids
+        ids -> n
+    }
+    send <- {
+        +at = 0
+        * at < used {
+            // 0x4000: a desktop that has gone is an answer, not the end of the program
+            +n = (44, fd, out[at..used], used - at, 0x4000) -> linux.call
+            ? n == -4 { next }
+            ? n <= 0 { fail "the desktop has gone" }
+            at + (n -> u64) -> at
+        }
+        0 -> used
+    }
+    // Sends what is waiting together with an open file
+    send_file <- file:u64 {
+        +extra:u64[3] = [20, 1 | 1 << 32, file]
+        +part:Bytes = (out[0..].address, used)
+        +parcel:Parcel = (0, 0, part.address, 1, extra.address, 24, 0)
+        +n = (46, fd, parcel, 0x4000) -> linux.call
+        ? n != (used -> i64) { fail "the desktop did not take the picture" }
+        0 -> used
+    }
+
+    // Reading messages
+    get <- at:u64 -> n:u64 {
+        in[at] + ((in[at + 1] -> u64) << 8) + ((in[at + 2] -> u64) << 16) + ((in[at + 3] -> u64) << 24) -> n
+    }
+    receive <- {
+        // What is left of the last message moves to the front
+        +rest = to - from
+        *i : rest { in[from + i] -> in[i] }
+        0 -> from
+        rest -> to
+        ? to == 16384 { fail "the desktop said too much at once" }
+        +extra:u64[8] = 0
+        +part:Bytes = (in[to..].address, 16384 - to)
+        +parcel:Parcel = (0, 0, part.address, 1, extra.address, 64, 0)
+        +n:i64 = -4
+        * n == -4 { (47, fd, parcel, 0x40000000) -> linux.call -> n }
+        ? n <= 0 { fail "the desktop has closed the connection" }
+        ? parcel.extra_size >= 20 and extra[1] == (1 | 1 << 32) {
+            ? has_file { +c = (3, file_in) -> linux.call }
+            extra[2] & 0xFFFFFFFF -> file_in
+            true -> has_file
+        }
+        to + (n -> u64) -> to
+    }
+    has_message -> yes:bool {
+        false -> yes
+        ? to - from >= 8 { to - from >= (from + 4 -> get) >> 16 -> yes }
+    }
+    // Positions come in 256ths, and can be a little outside
+    place <- n:u64 -> r:u64 { n >= 0x80000000 ? 0 ! n / 256 -> r }
+
+    bind <- (name:u64, what:text, version:u64) -> id:u64 {
+        +fresh = new_id
+        (registry, 0) -> begin
+        name -> put
+        what -> put_text
+        version -> put
+        fresh -> put
+        -> end
+        fresh -> id
+    }
+    offer <- at:u64 {
+        +name = at + 8 -> get
+        +long = at + 12 -> get
+        ? long < 1 or long > 200 { done }
+        +what = in[at + 16..at + 15 + long]
+        ? what == "wl_compositor" { (name, what, 4) -> bind -> compositor }
+        ! ? what == "wl_shm" { (name, what, 1) -> bind -> shm }
+        ! ? what == "xdg_wm_base" { (name, what, 1) -> bind -> wm }
+        ! ? what == "wl_seat" and seat == 0 { (name, what, 5) -> bind -> seat }
+        ! ? what == "zxdg_decoration_manager_v1" { (name, what, 1) -> bind -> decorations }
+        ! ? what == "wp_cursor_shape_manager_v1" { (name, what, 1) -> bind -> shapes }
+    }
+    // The layout of the keyboard comes as a file
+    learn <- long:u64 {
+        ? not has_file { done }
+        false -> has_file
+        +size = long < 131072 ? long ! 131072
+        +n = (17, file_in, map[0..], size, 0) -> linux.call
+        +c = (3, file_in) -> linux.call
+        ? n > 0 { map[0..n -> u64] -> layout.read }
+    }
+    modifiers -> e:Event {
+        (nothing, mouse_x, mouse_y, 0, 0, 0, 0, held & 1 == 1, held & 4 == 4, held & 8 == 8) -> e
+    }
+    // One message, and what it means for the program
+    take -> e:Event {
+        * not has_message { -> receive }
+        +at = from
+        +who = at -> get
+        +head = at + 4 -> get
+        +what = head & 0xFFFF
+        ? head >> 16 < 8 { fail "the desktop said something strange" }
+        from + (head >> 16) -> from
+        +got = modifiers
+        ? who == 1 and what == 0 {
+            +long = at + 16 -> get
+            ? long > 0 and long < 200 { fail "the desktop refused the window: \(in[at + 20..at + 19 + long])" }
+            fail "the desktop refused the window"
+        }
+        ? who == registry and what == 0 { at -> offer }
+        ? who == callback { true -> answered }
+        ? who == wm and what == 0 {
+            (wm, 3) -> begin
+            (at + 8 -> get) -> put
+            -> end
+            -> send
+        }
+        ? who == xdg and what == 0 and xdg != 0 {
+            (xdg, 4) -> begin
+            (at + 8 -> get) -> put
+            -> end
+            true -> ready
+        }
+        ? who == top and what == 1 and top != 0 { closed -> got.what }
+        ? who == pointer and pointer != 0 {
+            ? what == 0 or what == 2 {
+                +skip = what == 0 ? 4 ! 0
+                ? what == 0 {
+                    at + 8 -> get -> serial
+                    0 -> shape
+                    1 -> look
+                }
+                (at + 12 + skip -> get) -> place -> mouse_x
+                (at + 16 + skip -> get) -> place -> mouse_y
+                moved -> got.what
+            }
+            ? what == 1 {
+                outside -> mouse_x
+                outside -> mouse_y
+                moved -> got.what
+            }
+            ? what == 3 {
+                at + 8 -> get -> press_serial
+                +button = at + 16 -> get
+                button == 272 ? 1 ! button == 273 ? 2 ! button == 274 ? 3 ! 4 -> got.button
+                (at + 20 -> get) == 1 ? pressed ! released -> got.what
+            }
+            ? what == 4 and (at + 12 -> get) == 0 {
+                // One step of a wheel is 10 or 15, and fingers on a touchpad send small ones
+                ((at + 16 -> get) -> i32) / 256 -> got.turn
+                turned -> got.what
+            }
+            mouse_x -> got.x
+            mouse_y -> got.y
+        }
+        ? who == keyboard and keyboard != 0 {
+            ? what == 0 { (at + 12 -> get) -> learn }
+            // Whoever leaves the window does not hold its keys any more
+            ? what == 2 {
+                0 -> again
+                -> layout.forget
+            }
+            ? what == 3 {
+                at + 16 -> get -> got.key
+                ? (at + 20 -> get) == 1 {
+                    key -> got.what
+                    (got.key, held, group) -> layout.letter -> got.letter
+                    got.key -> again
+                    linux.clock.ms + delay -> again_at
+                } ! {
+                    key_up -> got.what
+                    ? got.key == again { 0 -> again }
+                }
+            }
+            ? what == 4 {
+                (at + 12 -> get) | (at + 16 -> get) | (at + 20 -> get) -> held
+                at + 24 -> get -> group
+            }
+            ? what == 5 {
+                +rate = at + 8 -> get
+                rate == 0 ? 0 ! 1000 / rate -> every
+                at + 12 -> get -> delay
+            }
+        }
+        got -> e
+    }
+    // Until the desktop has read everything so far
+    settle <- {
+        false -> answered
+        new_id -> callback
+        (1, 0) -> begin
+        callback -> put
+        -> end
+        -> send
+        * not answered { +w = take }
+    }
+    connect <- {
+        +folder = linux.env["XDG_RUNTIME_DIR"] ! ""
+        +name = linux.env["WAYLAND_DISPLAY"] ! "wayland-0"
+        +address:u8[110] = 0
+        ? folder.length + name.length > 100 or name.length == 0 { fail "the way to the desktop is too long" }
+        1 -> address[0]
+        ? name[0] == '/' { name -> address[2..] } ! { "\(folder)/\(name)" -> address[2..] }
+        +s = (41, 1, 0x80001, 0) -> linux.call
+        ? s < 0 { fail "no way to talk to a desktop" }
+        s -> u64 -> fd
+        ? ((42, fd, address[0..], 110) -> linux.call) < 0 { fail "there is no Wayland desktop here" }
+    }
+    // Memory that the desktop sees too
+    share <- {
+        +bytes = wide * high * 4
+        +name:u8[8] = 0
+        "coal" -> name[0..]
+        +m = (319, name[0..], 1) -> linux.call
+        ? m < 0 { fail "no memory to share" }
+        ? ((77, m, bytes) -> linux.call) != 0 { fail "no memory to share" }
+        m -> u64 -> picture
+        +pool = new_id
+        (shm, 0) -> begin
+        pool -> put
+        bytes -> put
+        -> end
+        picture -> send_file
+        new_id -> buffer
+        (pool, 0) -> begin
+        buffer -> put
+        0 -> put
+        wide -> put
+        high -> put
+        wide * 4 -> put
+        1 -> put
+        -> end
+    }
+    // The name the desktop knows this program by, like the one of its .desktop file. Say it before open.
+    app <- name:text { name -> name_is }
+    open <- title:text {
+        ? title.length > 200 { fail "this title is too long" }
+        -> connect
+        new_id -> registry
+        (1, 1) -> begin
+        registry -> put
+        -> end
+        -> settle
+        ? compositor == 0 or shm == 0 or wm == 0 { fail "this desktop has no windows for us" }
+        -> share
+        new_id -> surface
+        (compositor, 0) -> begin
+        surface -> put
+        -> end
+        new_id -> xdg
+        (wm, 2) -> begin
+        xdg -> put
+        surface -> put
+        -> end
+        new_id -> top
+        (xdg, 1) -> begin
+        top -> put
+        -> end
+        title -> retitle
+        (top, 3) -> begin
+        name_is -> put_text
+        -> end
+        // Biggest and smallest are the same, so it keeps its size
+        *i : 7..9 {
+            (top, i) -> begin
+            wide -> put
+            high -> put
+            -> end
+        }
+        ? decorations != 0 {
+            +bar = new_id
+            (decorations, 1) -> begin
+            bar -> put
+            top -> put
+            -> end
+            (bar, 1) -> begin
+            2 -> put
+            -> end
+        }
+        ? seat != 0 {
+            new_id -> pointer
+            (seat, 0) -> begin
+            pointer -> put
+            -> end
+            new_id -> keyboard
+            (seat, 1) -> begin
+            keyboard -> put
+            -> end
+            ? shapes != 0 {
+                new_id -> cursor
+                (shapes, 1) -> begin
+                cursor -> put
+                pointer -> put
+                -> end
+            }
+        }
+        (surface, 6) -> begin
+        -> end
+        -> send
+        * not ready { +w = take }
+    }
+    retitle <- title:text {
+        (top, 2) -> begin
+        title -> put_text
+        -> end
+    }
+    // Everything drawn so far appears
+    show <- {
+        ? last_row > high { high -> last_row }
+        ? first_row < last_row {
+            +rows = last_row - first_row
+            +n = (18, picture, pixels[first_row * wide].address, rows * wide * 4, first_row * wide * 4) -> linux.call
+            ? n != ((rows * wide * 4) -> i64) { fail "the picture could not be handed over" }
+            (surface, 1) -> begin
+            buffer -> put
+            0 -> put
+            0 -> put
+            -> end
+            (surface, 9) -> begin
+            0 -> put
+            first_row -> put
+            wide -> put
+            rows -> put
+            -> end
+        }
+        (surface, 6) -> begin
+        -> end
+        -> send
+        high -> first_row
+        0 -> last_row
+    }
+
+    // Sleeps until something happens
+    wait -> e:Event { outside * 1000 -> wait_up_to -> e }
+    // The same, but not longer than some milliseconds. Then what happened is `nothing`, which is good for things that move.
+    wait_up_to <- ms:u64 -> e:Event {
+        +until = linux.clock.ms + ms
+        modifiers -> e
+        * {
+            ? used > 0 { -> send }
+            ? not has_message {
+                +now = linux.clock.ms
+                ? again != 0 and every != 0 and now >= again_at {
+                    now + every -> again_at
+                    +more:Event = modifiers
+                    key -> more.what
+                    again -> more.key
+                    (again, held, group) -> layout.letter -> more.letter
+                    more -> e
+                    leave
+                }
+                ? now >= until { leave }
+                +rest = again != 0 and every != 0 and again_at < until ? again_at ! until
+                +left = rest - now < 1000000 ? rest - now ! 1000000
+                // Asks Linux whether there is something to read
+                +asked:u64[1] = [fd | 1 << 32]
+                +n = (7, asked, 1, left) -> linux.call
+                ? n <= 0 { next }
+                -> receive
+                next
+            }
+            take -> e
+            ? used > 0 { -> send }
+            ? e.what != nothing { leave }
+        }
+    }
+    // What the mouse looks like: 1 is an arrow, 4 a hand, 9 a line between letters
+    look <- want:u64 {
+        ? cursor == 0 or want == shape { done }
+        want -> shape
+        (cursor, 1) -> begin
+        serial -> put
+        want -> put
+        -> end
+        -> send
+    }
+    // The desktop moves the window with the mouse from here on. Some desktops give windows no bar to do that.
+    drag <- {
+        (top, 5) -> begin
+        seat -> put
+        press_serial -> put
+        -> end
+        -> send
+    }
+    has_bar -> yes:bool { decorations != 0 -> yes }
+
+    // Drawing. Nothing appears before `show`, and what does not fit is left out.
+    changed <- (up:u64, down:u64) {
+        ? up < first_row { up -> first_row }
+        ? down > last_row { down -> last_row }
+    }
+    clear <- color:u32 { (0, 0, wide, high, color) -> box }
+    box <- (x:u64, y:u64, w:u64, h:u64, color:u32) {
+        ? x >= wide or y >= high { done }
+        +last = w < wide - x ? x + w ! wide
+        +down = h < high - y ? y + h ! high
+        *row : y..down { *i : x..last { color -> pixels[row * wide + i] } }
+        (y, down) -> changed
+    }
+    frame <- (x:u64, y:u64, w:u64, h:u64, color:u32) {
+        ? w == 0 or h == 0 { done }
+        (x, y, w, 1, color) -> box
+        (x, y + h - 1, w, 1, color) -> box
+        (x, y, 1, h, color) -> box
+        (x + w - 1, y, 1, h, color) -> box
+    }
+    dot <- (x:u64, y:u64, color:u32) { (x, y, 1, 1, color) -> box }
+    color_at <- (x:u64, y:u64) -> color:u32 { x < wide and y < high ? pixels[y * wide + x] ! 0 -> color }
+    // Mixes a color in, 255 is all of it
+    mix <- (x:u64, y:u64, color:u32, much:u32) {
+        ? x >= wide or y >= high or much == 0 { done }
+        +i = y * wide + x
+        +old = pixels[i]
+        +most = much < 255 ? much ! 255
+        +less = 255 - most
+        +r = ((color >> 16 & 255) * most + (old >> 16 & 255) * less) / 255
+        +g = ((color >> 8 & 255) * most + (old >> 8 & 255) * less) / 255
+        +b = ((color & 255) * most + (old & 255) * less) / 255
+        r << 16 | g << 8 | b -> pixels[i]
+        (y, y + 1) -> changed
+    }
+    // A line with soft edges
+    line <- (x0:f64, y0:f64, x1:f64, y1:f64, thick:f64, color:u32) {
+        +dx = x1 - x0
+        +dy = y1 - y0
+        +long = dx * dx + dy * dy
+        +half = thick / 2
+        +west = (x0 < x1 ? x0 ! x1) - half - 1
+        +east = (x0 > x1 ? x0 ! x1) + half + 2
+        +north = (y0 < y1 ? y0 ! y1) - half - 1
+        +south = (y0 > y1 ? y0 ! y1) + half + 2
+        *y : (north -> u64)..(south -> u64) {
+            ? y >= high { leave }
+            *x : (west -> u64)..(east -> u64) {
+                ? x >= wide { leave }
+                +px = (x -> f64) + 0.5 - x0
+                +py = (y -> f64) + 0.5 - y0
+                +along = long == 0 ? 0.0 ! (px * dx + py * dy) / long
+                +t = along < 0 ? 0.0 ! along > 1 ? 1.0 ! along
+                +ex = px - dx * t
+                +ey = py - dy * t
+                +far = half + 0.5 - (ex * ex + ey * ey).root
+                ? far > 0 { (x, y, color, (far > 1 ? 255.0 ! far * 255) -> u32) -> mix }
+            }
+        }
+    }
+    circle <- (x:f64, y:f64, r:f64, color:u32) { (x, y, x, y, r * 2, color) -> line }
+    // A box with round corners
+    round <- (x:u64, y:u64, w:u64, h:u64, r:u64, color:u32) {
+        +most = (w < h ? w ! h) / 2
+        +c = r < most ? r ! most
+        (x + c, y, w - 2 * c, h, color) -> box
+        (x, y + c, c, h - 2 * c, color) -> box
+        (x + w - c, y + c, c, h - 2 * c, color) -> box
+        *row : c { *i : c {
+                +dx = (c - i -> f64) - 0.5
+                +dy = (c - row -> f64) - 0.5
+                +far = (c -> f64) + 0.5 - (dx * dx + dy * dy).root
+                ? far <= 0 { next }
+                +much = (far > 1 ? 255.0 ! far * 255) -> u32
+                (x + i, y + row, color, much) -> mix
+                (x + w - 1 - i, y + row, color, much) -> mix
+                (x + i, y + h - 1 - row, color, much) -> mix
+                (x + w - 1 - i, y + h - 1 - row, color, much) -> mix
+        } }
+    }
+    // Text with its upper left corner at x and y. The size is small, normal or big from letters.
+    write <- (x:u64, y:u64, size:u64, color:u32, text) {
+        +at = x * 64
+        +i = 0
+        * i < text.length {
+            // Some letters are several bytes long
+            +c:u64 = text[i]
+            +more = c < 0x80 ? 0 ! c < 0xE0 ? 1 ! c < 0xF0 ? 2 ! 3
+            ? more > 0 {
+                c & (0x3F >> more) -> c
+                *k : more { ? i + 1 + k < text.length { c << 6 | text[i + 1 + k] & 0x3F -> c } }
+            }
+            i + 1 + more -> i
+            ? size > 2 { next }
+            +l = letters[size * per_size + (c -> glyph)]
+            +px0 = ((at + 32) / 64 -> i64) + l.left
+            +py0 = (y -> i64) + l.top
+            *row : l.high { *k : l.wide {
+                    +much:u32 = dots[l.start + row * l.wide + k] - '0'
+                    +px = px0 + (k -> i64)
+                    +py = py0 + (row -> i64)
+                    ? much > 0 and px >= 0 and py >= 0 { (px -> u64, py -> u64, color, much * 255 / 43) -> mix }
+            } }
+            at + l.step -> at
+        }
+    }
+    // How wide a text gets
+    width <- (size:u64, text) -> w:u64 {
+        +sum = 0
+        +i = 0
+        * i < text.length and size < 3 {
+            +c:u64 = text[i]
+            +more = c < 0x80 ? 0 ! c < 0xE0 ? 1 ! c < 0xF0 ? 2 ! 3
+            ? more > 0 {
+                c & (0x3F >> more) -> c
+                *k : more { ? i + 1 + k < text.length { c << 6 | text[i + 1 + k] & 0x3F -> c } }
+            }
+            i + 1 + more -> i
+            sum + letters[size * per_size + (c -> glyph)].step -> sum
+        }
+        (sum + 63) / 64 -> w
+    }
+    // How high a line of text is
+    height <- size:u64 -> h:u64 { size < 3 ? heights[size].line ! 0 -> h }
+    middle <- (x:u64, w:u64, y:u64, size:u64, color:u32, text) {
+        +long = (size, text) -> width
+        (x + (long < w ? (w - long) / 2 ! 0), y, size, color, text) -> write
+    }
+    right <- (x:u64, y:u64, size:u64, color:u32, text) {
+        +long = (size, text) -> width
+        (long < x ? x - long ! 0, y, size, color, text) -> write
+    }
+}

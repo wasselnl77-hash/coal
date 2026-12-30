@@ -1,0 +1,284 @@
+// What the keys of a keyboard write. A Wayland desktop describes its layout in a long text, and this understands
+// the part of it that matters: Latin letters, signs, the third level with AltGr, and accents that wait for a letter.
+
+Named = (code:u32, name:text)
+names:Named = [
+    (32, "space"), (33, "exclam"), (34, "quotedbl"), (35, "numbersign"), (36, "dollar"), (37, "percent"),
+    (38, "ampersand"), (39, "apostrophe"), (40, "parenleft"), (41, "parenright"), (42, "asterisk"), (43, "plus"),
+    (44, "comma"), (45, "minus"), (46, "period"), (47, "slash"), (58, "colon"), (59, "semicolon"),
+    (60, "less"), (61, "equal"), (62, "greater"), (63, "question"), (64, "at"), (91, "bracketleft"),
+    (92, "backslash"), (93, "bracketright"), (94, "asciicircum"), (95, "underscore"), (96, "grave"), (123, "braceleft"),
+    (124, "bar"), (125, "braceright"), (126, "asciitilde"), (160, "nobreakspace"), (161, "exclamdown"), (162, "cent"),
+    (163, "sterling"), (164, "currency"), (165, "yen"), (166, "brokenbar"), (167, "section"), (168, "diaeresis"),
+    (169, "copyright"), (170, "ordfeminine"), (171, "guillemotleft"), (172, "notsign"), (173, "hyphen"), (174, "registered"),
+    (175, "macron"), (176, "degree"), (177, "plusminus"), (178, "twosuperior"), (179, "threesuperior"), (180, "acute"),
+    (181, "mu"), (182, "paragraph"), (183, "periodcentered"), (184, "cedilla"), (185, "onesuperior"), (186, "masculine"),
+    (187, "guillemotright"), (188, "onequarter"), (189, "onehalf"), (190, "threequarters"), (191, "questiondown"), (192, "Agrave"),
+    (193, "Aacute"), (194, "Acircumflex"), (195, "Atilde"), (196, "Adiaeresis"), (197, "Aring"), (198, "AE"),
+    (199, "Ccedilla"), (200, "Egrave"), (201, "Eacute"), (202, "Ecircumflex"), (203, "Ediaeresis"), (204, "Igrave"),
+    (205, "Iacute"), (206, "Icircumflex"), (207, "Idiaeresis"), (208, "ETH"), (209, "Ntilde"), (210, "Ograve"),
+    (211, "Oacute"), (212, "Ocircumflex"), (213, "Otilde"), (214, "Odiaeresis"), (215, "multiply"), (216, "Oslash"),
+    (217, "Ugrave"), (218, "Uacute"), (219, "Ucircumflex"), (220, "Udiaeresis"), (221, "Yacute"), (222, "THORN"),
+    (223, "ssharp"), (224, "agrave"), (225, "aacute"), (226, "acircumflex"), (227, "atilde"), (228, "adiaeresis"),
+    (229, "aring"), (230, "ae"), (231, "ccedilla"), (232, "egrave"), (233, "eacute"), (234, "ecircumflex"),
+    (235, "ediaeresis"), (236, "igrave"), (237, "iacute"), (238, "icircumflex"), (239, "idiaeresis"), (240, "eth"),
+    (241, "ntilde"), (242, "ograve"), (243, "oacute"), (244, "ocircumflex"), (245, "otilde"), (246, "odiaeresis"),
+    (247, "division"), (248, "oslash"), (249, "ugrave"), (250, "uacute"), (251, "ucircumflex"), (252, "udiaeresis"),
+    (253, "yacute"), (254, "thorn"), (255, "ydiaeresis"), (338, "OE"), (339, "oe"), (376, "Ydiaeresis"),
+    (8211, "endash"), (8212, "emdash"), (8216, "leftsinglequotemark"), (8217, "rightsinglequotemark"), (8218, "singlelowquotemark"), (8220, "leftdoublequotemark"),
+    (8221, "rightdoublequotemark"), (8222, "doublelowquotemark"), (8226, "enfilledcircbullet"), (8230, "ellipsis"), (8364, "EuroSign"), (8482, "trademark"),
+    (8592, "leftarrow"), (8593, "uparrow"), (8594, "rightarrow"), (8595, "downarrow"), (48, "KP_0"), (49, "KP_1"),
+    (50, "KP_2"), (51, "KP_3"), (52, "KP_4"), (53, "KP_5"), (54, "KP_6"), (55, "KP_7"),
+    (56, "KP_8"), (57, "KP_9"), (47, "KP_Divide"), (42, "KP_Multiply"), (45, "KP_Subtract"), (43, "KP_Add"),
+    (46, "KP_Decimal"), (44, "KP_Separator"), (61, "KP_Equal"), (768, "dead_grave"), (769, "dead_acute"), (770, "dead_circumflex"),
+    (771, "dead_tilde"), (776, "dead_diaeresis"), (778, "dead_abovering"), (807, "dead_cedilla"), (171, "guillemetleft"), (186, "ordmasculine"),
+    (187, "guillemetright"), (256, "Amacron"), (257, "amacron"), (258, "Abreve"), (259, "abreve"), (260, "Aogonek"),
+    (261, "aogonek"), (262, "Cacute"), (263, "cacute"), (264, "Ccircumflex"), (265, "ccircumflex"), (266, "Cabovedot"),
+    (267, "cabovedot"), (268, "Ccaron"), (269, "ccaron"), (270, "Dcaron"), (271, "dcaron"), (272, "Dstroke"),
+    (273, "dstroke"), (274, "Emacron"), (275, "emacron"), (278, "Eabovedot"), (279, "eabovedot"), (280, "Eogonek"),
+    (281, "eogonek"), (282, "Ecaron"), (283, "ecaron"), (284, "Gcircumflex"), (285, "gcircumflex"), (286, "Gbreve"),
+    (287, "gbreve"), (288, "Gabovedot"), (289, "gabovedot"), (290, "Gcedilla"), (291, "gcedilla"), (292, "Hcircumflex"),
+    (293, "hcircumflex"), (294, "Hstroke"), (295, "hstroke"), (296, "Itilde"), (297, "itilde"), (298, "Imacron"),
+    (299, "imacron"), (300, "Ibreve"), (301, "ibreve"), (302, "Iogonek"), (303, "iogonek"), (304, "Iabovedot"),
+    (305, "idotless"), (308, "Jcircumflex"), (309, "jcircumflex"), (310, "Kcedilla"), (311, "kcedilla"), (312, "kra"),
+    (313, "Lacute"), (314, "lacute"), (315, "Lcedilla"), (316, "lcedilla"), (317, "Lcaron"), (318, "lcaron"),
+    (321, "Lstroke"), (322, "lstroke"), (323, "Nacute"), (324, "nacute"), (325, "Ncedilla"), (326, "ncedilla"),
+    (327, "Ncaron"), (328, "ncaron"), (330, "ENG"), (331, "eng"), (332, "Omacron"), (333, "omacron"),
+    (336, "Odoubleacute"), (337, "odoubleacute"), (340, "Racute"), (341, "racute"), (342, "Rcedilla"), (343, "rcedilla"),
+    (344, "Rcaron"), (345, "rcaron"), (346, "Sacute"), (347, "sacute"), (348, "Scircumflex"), (349, "scircumflex"),
+    (350, "Scedilla"), (351, "scedilla"), (352, "Scaron"), (353, "scaron"), (354, "Tcedilla"), (355, "tcedilla"),
+    (356, "Tcaron"), (357, "tcaron"), (358, "Tslash"), (359, "tslash"), (360, "Utilde"), (361, "utilde"),
+    (362, "Umacron"), (363, "umacron"), (364, "Ubreve"), (365, "ubreve"), (366, "Uring"), (367, "uring"),
+    (368, "Udoubleacute"), (369, "udoubleacute"), (370, "Uogonek"), (371, "uogonek"), (372, "Wcircumflex"), (373, "wcircumflex"),
+    (374, "Ycircumflex"), (375, "ycircumflex"), (377, "Zacute"), (378, "zacute"), (379, "Zabovedot"), (380, "zabovedot"),
+    (381, "Zcaron"), (382, "zcaron"), (711, "caron"), (728, "breve"), (731, "ogonek"), (733, "doubleacute"),
+    (780, "dead_caron"), (775, "dead_abovedot"), (808, "dead_ogonek"), (774, "dead_breve"), (772, "dead_macron"), (779, "dead_doubleacute")
+]
+
+// An accent, the letter behind it, and what they are together
+Joined = (mark:u32, letter:u32, both:u32)
+joined:Joined = [
+    (768, 65, 192), (768, 69, 200), (768, 73, 204), (768, 79, 210), (768, 85, 217), (768, 97, 224), (768, 101, 232), (768, 105, 236),
+    (768, 111, 242), (768, 117, 249), (769, 65, 193), (769, 67, 262), (769, 69, 201), (769, 73, 205), (769, 76, 313), (769, 78, 323),
+    (769, 79, 211), (769, 82, 340), (769, 83, 346), (769, 85, 218), (769, 89, 221), (769, 90, 377), (769, 97, 225), (769, 99, 263),
+    (769, 101, 233), (769, 105, 237), (769, 108, 314), (769, 110, 324), (769, 111, 243), (769, 114, 341), (769, 115, 347), (769, 117, 250),
+    (769, 121, 253), (769, 122, 378), (770, 65, 194), (770, 67, 264), (770, 69, 202), (770, 71, 284), (770, 72, 292), (770, 73, 206),
+    (770, 74, 308), (770, 79, 212), (770, 83, 348), (770, 85, 219), (770, 87, 372), (770, 89, 374), (770, 97, 226), (770, 99, 265),
+    (770, 101, 234), (770, 103, 285), (770, 104, 293), (770, 105, 238), (770, 106, 309), (770, 111, 244), (770, 115, 349), (770, 117, 251),
+    (770, 119, 373), (770, 121, 375), (771, 65, 195), (771, 73, 296), (771, 78, 209), (771, 79, 213), (771, 85, 360), (771, 97, 227),
+    (771, 105, 297), (771, 110, 241), (771, 111, 245), (771, 117, 361), (772, 65, 256), (772, 69, 274), (772, 73, 298), (772, 79, 332),
+    (772, 85, 362), (772, 97, 257), (772, 101, 275), (772, 105, 299), (772, 111, 333), (772, 117, 363), (774, 65, 258), (774, 69, 276),
+    (774, 71, 286), (774, 73, 300), (774, 79, 334), (774, 85, 364), (774, 97, 259), (774, 101, 277), (774, 103, 287), (774, 105, 301),
+    (774, 111, 335), (774, 117, 365), (775, 67, 266), (775, 69, 278), (775, 71, 288), (775, 73, 304), (775, 90, 379), (775, 99, 267),
+    (775, 101, 279), (775, 103, 289), (775, 122, 380), (776, 65, 196), (776, 69, 203), (776, 73, 207), (776, 79, 214), (776, 85, 220),
+    (776, 89, 376), (776, 97, 228), (776, 101, 235), (776, 105, 239), (776, 111, 246), (776, 117, 252), (776, 121, 255), (778, 65, 197),
+    (778, 85, 366), (778, 97, 229), (778, 117, 367), (779, 79, 336), (779, 85, 368), (779, 111, 337), (779, 117, 369), (780, 67, 268),
+    (780, 68, 270), (780, 69, 282), (780, 76, 317), (780, 78, 327), (780, 82, 344), (780, 83, 352), (780, 84, 356), (780, 90, 381),
+    (780, 99, 269), (780, 100, 271), (780, 101, 283), (780, 108, 318), (780, 110, 328), (780, 114, 345), (780, 115, 353), (780, 116, 357),
+    (780, 122, 382), (807, 67, 199), (807, 71, 290), (807, 75, 310), (807, 76, 315), (807, 78, 325), (807, 82, 342), (807, 83, 350),
+    (807, 84, 354), (807, 99, 231), (807, 103, 291), (807, 107, 311), (807, 108, 316), (807, 110, 326), (807, 114, 343), (807, 115, 351),
+    (807, 116, 355), (808, 65, 260), (808, 69, 280), (808, 73, 302), (808, 85, 370), (808, 97, 261), (808, 101, 281), (808, 105, 303),
+    (808, 117, 371)
+]
+
+// The letter a keysym stands for, 0 when it is none
+meaning <- name:text -> code:u32 {
+    0 -> code
+    ? name.length == 0 { done }
+    ? name.length == 1 {
+        name[0] -> code
+        done
+    }
+    +from = 0
+    ? name[0] == 'U' and name.length > 4 { 1 -> from }
+    ? name.length > 2 { ? name[0..2] == "0x" { 2 -> from } }
+    ? from > 0 {
+        +sum:u64 = 0
+        +all = true
+        *c : name[from..] {
+            +d:u64 = c >= '0' and c <= '9' ? c - '0' ! c >= 'a' and c <= 'f' ? c - 'a' + 10 ! c >= 'A' and c <= 'F' ? c - 'A' + 10 ! 99
+            ? d == 99 or sum > 0xFFFFFFF {
+                false -> all
+                leave
+            }
+            sum * 16 + d -> sum
+        }
+        // 0x1001E9E is U1E9E, everything else with 0x is something without a letter
+        ? all and from == 2 { sum >= 0x1000100 and sum <= 0x110FFFF ? sum - 0x1000000 ! 0 -> sum }
+        ? all and sum <= 0x10FFFF {
+            sum -> u32 -> code
+            done
+        }
+    }
+    *n : names {
+        ? n.name == name {
+            n.code -> code
+            done
+        }
+    }
+}
+
+// An accent and a letter as one, or 0 when they do not go together
+join <- (mark:u32, letter:u32) -> both:u32 {
+    0 -> both
+    *j : joined {
+        ? j.mark == mark and j.letter == letter {
+            j.both -> both
+            done
+        }
+    }
+}
+
+is_mark <- letter:u32 = letter >= 0x300 and letter < 0x370
+
+// The whole keyboard: the layout -> keymap.read, then (key, modifiers, group) -> keymap.letter
+#Keymap() {
+    // 256 keys, up to 4 layouts, up to 4 levels: alone, with shift, with AltGr, with both
+    +letters:u32[4096] = 0
+    // The short name of every key, up to 4 letters of it
+    +names_of:u32[256] = 0
+    +groups:u64 = 1
+    +waiting:u32 = 0
+
+    short <- name:text -> n:u32 {
+        +sum:u32 = 0
+        *c : name { sum << 8 | c -> sum }
+        sum -> n
+    }
+    read <- text {
+        0 -> groups
+        *i : 4096 { 0 -> letters[i] }
+        *i : 256 { 0 -> names_of[i] }
+        +at = 0
+        +in_symbols = false
+        // The keys whose letters come next
+        +name:u32 = 0
+        +group:u64 = 0
+        // Whether the next list says what keys do, instead of what they write
+        +skip = false
+        * at < text.length {
+            +c = text[at]
+            // What stands in quotes only is for people
+            ? c == '"' {
+                at + 1 -> at
+                * at < text.length and text[at] != '"' { at + 1 -> at }
+                at + 1 -> at
+                next
+            }
+            ? c == '<' {
+                +from = at + 1
+                * at < text.length and text[at] != '>' { at + 1 -> at }
+                ? at >= text.length { leave }
+                text[from..at] -> short -> name
+                0 -> group
+                false -> skip
+                at + 1 -> at
+                ? in_symbols { next }
+                * at < text.length and (text[at] == ' ' or text[at] == '\t' or text[at] == '=') { at + 1 -> at }
+                +n = 0
+                +from_digit = at
+                * at < text.length and text[at] >= '0' and text[at] <= '9' and at - from_digit < 6 {
+                    n * 10 + text[at] - '0' -> n
+                    at + 1 -> at
+                }
+                // Counted from 8 here, but from 0 when a key is pressed
+                ? n >= 8 and n < 264 { name -> names_of[n - 8] }
+                next
+            }
+            ? c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' {
+                +from = at
+                * at < text.length and (text[at] >= 'a' and text[at] <= 'z' or text[at] >= 'A' and text[at] <= 'Z' or text[at] == '_') { at + 1 -> at }
+                +word = text[from..at]
+                ? word == "xkb_symbols" { true -> in_symbols }
+                ? word == "actions" { true -> skip }
+                ? word == "symbols" { false -> skip }
+                // [Group1] behind a word is no list
+                ? at < text.length { ? text[at] == '[' { * at < text.length and text[at] != ']' { at + 1 -> at } } }
+                next
+            }
+            at + 1 -> at
+            ? c != '[' or not in_symbols { next }
+            +level = 0
+            * at < text.length and text[at] != ']' {
+                ? text[at] == ' ' or text[at] == '\t' or text[at] == '\n' {
+                    at + 1 -> at
+                    next
+                }
+                ? text[at] == ',' {
+                    at + 1 -> at
+                    level + 1 -> level
+                    next
+                }
+                +from = at
+                * at < text.length and text[at] != ',' and text[at] != ']' and text[at] != ' ' and text[at] != '\t' and text[at] != '\n' { at + 1 -> at }
+                ? skip or level > 3 or group > 3 or name == 0 { next }
+                +found = text[from..at] -> meaning
+                ? found == 0 { next }
+                *k : 256 { ? names_of[k] == name { found -> letters[k * 16 + group * 4 + level] } }
+            }
+            ? not skip {
+                group + 1 -> group
+                ? group > groups and group < 5 { group -> groups }
+            }
+            false -> skip
+        }
+    }
+    // An accent that was typed does not wait any longer
+    forget <- { 0 -> waiting }
+    // Which letter a key writes: 0 for none. `held` are the modifiers as the desktop counts them.
+    letter <- (key:u64, held:u64, group:u64) -> c:u32 {
+        0 -> c
+        ? key > 255 { done }
+        +base = key * 16 + (group < groups ? group ! 0) * 4
+        // Keys that are the same in every layout are only written down for the first one
+        ? letters[base] == 0 and letters[base + 1] == 0 { key * 16 -> base }
+        +shift = held & 1 == 1
+        // Many keys have nothing under AltGr
+        +third = held & 0x80 == 0x80 and (letters[base + 2] != 0 or letters[base + 3] != 0)
+        +low = letters[base]
+        +up = letters[base + 1]
+        // Caps lock only is for letters that have a big one, and number lock for keys that write nothing without it
+        +has_case = (low >= 'a' and low <= 'z' and low - 32 == up) or (low >= 0xE0 and low < 0xFF and low != 0xF7 and low - 32 == up)
+        ? held & 2 == 2 and has_case and not third { not shift -> shift }
+        ? held & 16 == 16 and low == 0 and up != 0 { not shift -> shift }
+        +got = letters[base + (shift ? 1 ! 0) + (third ? 2 ! 0)]
+        // Many keys only have one level
+        ? got == 0 and shift and not third and up == 0 { low -> got }
+        // é and ß have something else above them, but still are big with caps lock
+        ? held & 2 == 2 and not has_case and got == low {
+            ? got >= 0xE0 and got < 0xFF and got != 0xF7 { got - 32 -> got }
+            ? got == 0xDF { 0x1E9E -> got }
+            // Behind these, big and small ones take turns: Ā ā Ă ă, and some parts start with the small one
+            +odd = (got >= 0x139 and got <= 0x148) or (got >= 0x179 and got <= 0x17E)
+            ? got > 0x100 and got < 0x17F and got != 0x131 and got != 0x138 and got % 2 == (odd ? 0 ! 1) { got - 1 -> got }
+        }
+        ? got -> is_mark {
+            waiting != 0 ? 0 ! got -> waiting
+            done
+        }
+        ? got != 0 and waiting != 0 {
+            +both = (waiting, got) -> join
+            ? both != 0 { both -> got }
+            0 -> waiting
+        }
+        got -> c
+    }
+}
+
+test "names of letters" {
+    must ("q" -> meaning) == 'q' and ("adiaeresis" -> meaning) == 0xE4 and ("U1E9E" -> meaning) == 0x1E9E
+    must ("0x1001e9e" -> meaning) == 0x1E9E and ("Escape" -> meaning) == 0 and ("Up" -> meaning) == 0
+    must ("KP_7" -> meaning) == '7' and ("EuroSign" -> meaning) == 0x20AC
+}
+
+test "a layout" {
+    +k = Keymap()
+    "xkb_keymap {\nxkb_keycodes \"(x)\" {\n minimum = 8;\n <ESC> = 9;\n <AD03> = 26;\n <AC11> = 48;\n <KP7> = 79;\n <TLDE> = 49;\n <AB01> = 52;\n alias <X> = <Y>;\n};\nxkb_symbols \"[ a ]\" {\n name[Group1]=\"German\";\n key <ESC> { [ Escape ] };\n key <AD03> { type= \"FOUR_LEVEL\", symbols[Group1]= [ e, E, EuroSign, EuroSign ] };\n key <AC11> { [ adiaeresis, Adiaeresis, dead_circumflex, dead_caron ] };\n key <KP7> { [ KP_Home, KP_7 ] };\n key <TLDE> { [ dead_circumflex, degree ] };\n key <AB01> { symbols[Group1]= [ y, Y ], actions[Group1]= [ NoAction(), NoAction() ], symbols[Group2]= [ z, Z ] };\n};\n};" -> k.read
+    must ((18, 0, 0) -> k.letter) == 'e' and ((18, 1, 0) -> k.letter) == 'E' and ((18, 0x80, 0) -> k.letter) == 0x20AC
+    must ((18, 2, 0) -> k.letter) == 'E' and ((18, 3, 0) -> k.letter) == 'e'
+    must ((40, 0, 0) -> k.letter) == 0xE4 and ((40, 2, 0) -> k.letter) == 0xC4
+    must ((71, 0, 0) -> k.letter) == 0 and ((71, 16, 0) -> k.letter) == '7' and ((1, 0, 0) -> k.letter) == 0
+    must ((44, 0, 0) -> k.letter) == 'y' and ((44, 0, 1) -> k.letter) == 'z' and ((18, 0, 1) -> k.letter) == 'e'
+    // ^ waits for its letter
+    must ((41, 0, 0) -> k.letter) == 0 and ((18, 0, 0) -> k.letter) == 0xEA and ((18, 0, 0) -> k.letter) == 'e'
+}

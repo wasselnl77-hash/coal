@@ -15,7 +15,7 @@ coal run hello/main.coal
 | `coal run FILE` | builds and runs it, a kernel runs in QEMU |
 | `coal open FILE` | boots a kernel in a window you can type in |
 | `coal test FILE` | runs the tests inside the file |
-| `coal check FILE` | only looks for mistakes |
+| `coal check FILE` | only looks for mistakes, and shows all of them |
 | `coal build FILE` | makes a program, or a kernel |
 | `coal image FILE` | makes a bootable disk image with the kernel |
 | `coal fmt FILE` | tidies up the indentation |
@@ -269,8 +269,8 @@ not live longer than they do:
 [send][things][to][places]
 ```
 
-A text with values inside arrives in pieces, so it goes to a file or a main door like `out`. To keep one, build it in a
-`Line`:
+A text with values inside is a text like any other: `"\(w) x \(h)" == "3 x 4"`. When you don't know how long it gets,
+build it in a `Line`:
 
 ```coal
 <- io { Out }
@@ -286,6 +286,65 @@ A text with values inside arrives in pieces, so it goes to a file or a main door
 ```text
 part0 part1 part2 has 18 letters
 ```
+
+## Text that stays
+
+`text` is something you look at. A `note` is something you keep: it has room for a copy, and you say how much.
+
+```coal
+<- io { Out }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +name:note[20] = "Ada"
+    "\(name) Lovelace" -> name
+    "\(name) has \(name.length) letters\n" -> out
+
+    +three:note[8][3] = "-"
+    "two" -> three[1]
+    *t : three { "[\(t)]" -> out }
+    -> out.line
+}
+```
+```text
+Ada Lovelace has 12 letters
+[-][two][-]
+```
+
+## Records
+
+A record is one value with named parts. Its name starts with a capital letter.
+
+```coal
+<- io { Out }
+
+Size = (w:u64, h:u64)
+Window = (title:note[20], size:Size)
+
+screens:Size = [(1920, 1080), (1280, 720)]
+
+dots <- s:Size = s.w * s.h
+turned <- s:Size -> r:Size = (s.h, s.w)
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    *s : screens { "\(s.w) x \(s.h) has \(s -> dots) dots\n" -> out }
+
+    +w:Window = ("Paint", (640, 480))
+    800 -> w.size.w
+    "\(w.title) is \(w.size.w) wide, turned it is \((w.size -> turned).w)\n" -> out
+    "\(w.size == ((800, 480) -> Size))\n" -> out
+}
+```
+```text
+1920 x 1080 has 2073600 dots
+1280 x 720 has 921600 dots
+Paint is 800 wide, turned it is 480
+true
+```
+
+Sending or creating one makes a copy. `<` looks at the first part, then at the next one, so a list of them can be
+sorted. `+s:Size = 0` starts with nothing in it.
 
 ## Things of any size, and many of one kind
 
@@ -329,6 +388,53 @@ player 3
 ```
 
 `Player[10]` is a group with room for ten. It never takes more memory than that, and an eleventh one fails.
+
+In the brackets of a blueprint, a small letter is a number and a capital one is a type. That is how the library's lists
+hold whatever you want. Without a type it is `u64`.
+
+```coal
+<- data { List, Book }
+<- io { Out }
+
+Score = (points:u64, name:note[12])
+
+#Pair[Thing] {
+    +a:Thing = 0
+    +b:Thing = 0
+    <- (x:Thing, y:Thing) {
+        x -> a
+        y -> b
+    }
+    bigger -> t:Thing { a > b ? a ! b -> t }
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +scores = List[100, Score]()
+    (30, "Ada") -> scores
+    (10, "Bo") -> scores
+    (20, "Cy") -> scores
+    -> scores.sort
+    *s : scores { "\(s.name) \(s.points), " -> out }
+    "the best is \(scores[2].name)\n" -> out
+
+    +ages = Book[100, 20]()
+    36 -> ages["Ada"]
+    "\(ages["Ada"]) \(ages["Bo"] ! 0)\n" -> out
+
+    +pair = Pair[f64]()
+    (1.5, 2.5) -> pair
+    "\(pair.bigger)\n" -> out
+}
+```
+```text
+Bo 10, Cy 20, Ada 30, the best is Ada
+36 0
+2.5
+```
+
+`scores[2]` is `2 -> scores.at`, `x -> scores[2]` is `(2, x) -> scores.set`, and `*s : scores` works for every place that has
+`count` and `at`. Yours can have them, too.
 
 ## Fast output
 
@@ -402,6 +508,42 @@ it answered 0
 Wednesday, 2026-12-30 14:05:09
 ```
 
+## A window
+
+`coal new mine window` starts with one. It needs no toolkit: `window` talks to the desktop (Wayland) and draws every dot
+itself, `ui` has buttons, choices, sliders, checks and text fields. In every round you say what is there, and get back
+what it is now.
+
+```coal
+<- letters { big }
+<- ui { Ui }
+<- window { Window, esc_key }
+
+#Main(linux) {
+    +w = Window[400, 200](linux)
+    "Hello" -> w.open
+    +ui = Ui(w)
+
+    +name:note[40] = ""
+    +times = 0
+    * ui.next {
+        -> ui.clear
+        (24, 20, big, 0xFFFFFF, "Hello \(name)") -> w.write
+        (24, 70, 352, name, 40) -> ui.field -> name
+        ? (24, 132, 352, 40, "Pressed \(times) times") -> ui.button { times + 1 -> times }
+        ? esc_key -> ui.key_is { leave }
+    }
+}
+```
+
+For games, take `w.wait_up_to` instead of `ui`: it answers an `Event` with keys and mouse, or nothing after some
+milliseconds. `examples/window.coal` shows everything `ui` has. The window needs about 1 MB of memory.
+
+## Several files
+
+`<- shapes { area }` looks for `shapes.coal` next to the file, then in the library. `<- parts/shapes { area }` looks into a
+folder, `<- ../shared/shapes { area }` into one above.
+
 ## A kernel
 
 `#Kernel` instead of `#Main`, and there is no Linux below it any more.
@@ -467,7 +609,11 @@ hello from the serial port
 | `float` | `Shown` and `Reader`: decimal numbers to text and back, exactly |
 | `num` | `max min abs between gcd power root ones is_prime`, `number signed hex` from text, `Decimal Hex` to text |
 | `text` | `trim word after_word part find contains starts ends compare upper lower`, and `Line` to build a text |
-| `data` | `List Queue Map Texts Bits`, all with a fixed size |
+| `data` | `List Queue Map Book` for things of any type, `Texts Bits`, all with a fixed size |
+| `window` | `Window`: dots, lines, text, mouse and keys on a Linux desktop |
+| `ui` | `Ui`: buttons, choices, sliders, checks and text fields for it |
+| `letters` | the font, in the sizes `small`, `normal` and `big` |
+| `settings` | `Settings`: what a program remembers until next time |
 | `hash` | `Quick`, `Crc32`, `Sha256` |
 | `os` | `Console` for whole windows with keys and mouse, `Folder Paths Nap`, `Socket Names` for the network |
 | `web` | `Web`: asks a web server for something (http) |

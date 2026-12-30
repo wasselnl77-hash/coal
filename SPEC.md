@@ -1,4 +1,4 @@
-# Coal 0.3
+# Coal 0.4
 
 What the language is, exactly. To learn it, read `docs/GUIDE.md`. Files end in `.coal`, the command is `coal`.
 
@@ -27,6 +27,7 @@ So the lines that create places show, before anything runs, what every part of a
 | `*x : list { }` | for each |
 | `* x { }`, `* { }` | while, forever |
 | `x[i]`, `x[a..b]`, `x[a..]` | one item, a piece, a piece to the end |
+| `x.w` | a part of a record, or a door that answers |
 | `? x { }` | if |
 | `?? x` | wait until |
 | `!` | otherwise: the `?` was false, or the sending failed |
@@ -62,18 +63,35 @@ Comments start with `//`.
 - Shifting goes by the number modulo the width: `x << 65` is `x << 1` for a `u64`. `>>` keeps the sign of an `i` number.
 - Dividing by zero stops the program with file and line, or doesn't compile when it is visible.
 - `bool`, and `text`: a view of bytes that lie somewhere else. `text.length` counts bytes. `==` compares what is in it.
-- `"x = \(x)\n"` has a value inside, any number, `bool` or text. It is sent in pieces, one after the other, so it only goes
-  to a file or to the main door of a place. `\(x:8)` is 8 wide, `\(x:-8)` starts at the left, `\(x:08)` fills with zeros,
+- `note[40]` is text that is kept: a copy with room for 40 bytes. Reading it gives a `text` that looks at it, and sending
+  text to it copies. Too much doesn't compile where it is known, and stops the program everywhere else. What comes in
+  through a door or is answered travels as `text`.
+- `"x = \(x)\n"` has a value inside, any number, `bool` or text. Files and doors with `text..` get it in pieces, one after
+  the other, however long it is. Everywhere else it is built first, and texts in it can have 1024 bytes together. `\(x:8)` is 8 wide, `\(x:-8)` starts at the left, `\(x:08)` fills with zeros,
   `\(x:hex)`, `\(x:letter)`, `\(x:.2)` has two digits behind the point, `\(x:8.2)` and `\(x:hex, 8)` do both. The width can be
   calculated and counts letters, not bytes. A decimal number is shown as the shortest text that means exactly it.
 - `+t = text` stays what it is, `+t:text = text` can get another one. What it looks at has to live as long as it does.
 - `text.address` is where it lies, as a number, for `linux.call`.
 - A text is never allowed to outlive its bytes. A calculation can't answer a piece of its own memory, and a place can
-  only remember text that is written in the program.
-- Arrays have a fixed size: `+a:u8[70] = 0`, `+b:u16[] = [1, 2, 3]`. `text -> a[5..]` copies.
+  only remember text that is written in the program, or copy it into a note.
+- `<` and the others compare texts byte by byte, like in a phone book.
+- Arrays have a fixed size: `+a:u8[70] = 0`, `+b:u16[] = [1, 2, 3]`, `+c:note[20][5] = ""`. `text -> a[5..]` copies.
 - Reaching past the end never happens: it doesn't compile, or the program stops with file and line.
 
 At the top of a file, `limit = 100`, `name = "coal"` and `primes:u8 = [2, 3, 5]` are fixed values.
+
+## Records
+
+`Size = (w:u64, h:u64)` is one value with named parts: numbers, `bool`, `text`, notes up to 1024 bytes and other records,
+at least two of them, and never itself.
+
+- `(3, 4)` becomes one where a record is wanted: `+s:Size = (3, 4)`, `(3, 4) -> Size`, `(3, 4) -> area`, an answer, a list.
+- `s.w` reads a part, `5 -> s.w` changes one of a variable, `5 -> list[2].size.w` of an item in an array.
+- It is a value: creating, sending and answering copy it. With `text` in it, the rules for text count for all of it.
+- `==` compares all parts, `<` the first one, and the next one when those are the same.
+- `+s:Size = 0` is empty: every part is 0, false or without letters.
+- In memory it looks like a C struct with the same parts. `text` is an address and a length, `note[n]` a length of 8
+  bytes and then its bytes, rounded up to 8.
 
 ## Blueprints
 
@@ -98,6 +116,13 @@ At the top of a file, `limit = 100`, `name = "coal"` and `primes:u8 = [2, 3, 5]`
 - Needs can be places, numbers, `bool`, fixed text, and what comes from the machine: `port`, `memory`, `file`, `clock`,
   `random`, `linux`.
 - `Line[80]()` creates one with a size. `line:Line[80]` is its type.
+- `#List[size, Thing]` takes a number and a type: small letters are numbers, capital ones types that can be kept. Types left
+  out are `u64`. `+x:Thing = 0` is the empty value of whatever it is. Every combination is compiled on its own, and only
+  the doors that are used.
+- `Ui(window)` needs no brackets when `#Ui[wide, high](window:Window[wide, high])` finds all of them in what it is handed.
+- `<- text..` says that a text with values inside may come in pieces.
+- With a door `at`, `x[i]` means `i -> x.at`, whatever `i` is. With `set`, `v -> x[i]` means `(i, v) -> x.set`. With `count` and
+  `at`, `*v : x { }` walks through it.
 - A place can hold other places. They are created with it and end with it.
 
 **Groups.** `+crew:Worker[500]` has room for 500 and never takes more. `Worker(x) -> crew` answers its number and fails
@@ -113,7 +138,7 @@ creating.
 
 ## Failing
 
-`fail "why"` stops the door. The failure goes to whoever sent the message, and further up until someone catches it:
+`fail "why"` stops the door. Of a reason with values in it, 256 bytes are kept. The failure goes to whoever sent the message, and further up until someone catches it:
 
 - `x -> y ! { }`, or with the reason `x -> y ! why { }`
 - `x -> f ! 0` takes another value instead
@@ -140,8 +165,8 @@ There is no heap. `$heap:0` may be written and is always true.
 
 ## Imports
 
-`<- dev { Serial, Vga }` looks for `dev.coal` next to the file, then in the library. A file never finds itself. Imports bring blueprints,
-calculations and fixed values, never access, and what is not used adds nothing. Two files can use the same names.
+`<- dev { Serial, Vga }` looks for `dev.coal` next to the file, then in the library. `<- parts/bar { X }` and `<- ../bar { X }` start
+at the folder of the file. A file never finds itself. Imports bring blueprints, records, calculations and fixed values, never access, and what is not used adds nothing. Two files can use the same names.
 
 ## A Linux program
 
@@ -154,7 +179,8 @@ calculations and fixed values, never access, and what is not used adds nothing. 
 | `text -> file` | writes all of it, or fails |
 | `+n = file -> bytes` | reads into an array, answers how much. 0 is the end |
 | `linux.args[i]`, `linux.count` | what was written behind the program's name |
-| `linux.env[i]`, `linux.env_count` | the environment, like `HOME=/home/ada` |
+| `linux.env["HOME"]` | a variable of the environment, fails when it is missing |
+| `linux.env[i]`, `linux.env_count` | all of them, like `HOME=/home/ada` |
 | `linux.clock.ms`, `linux.clock.unix` | time that only goes forward, and seconds since 1970 |
 | `linux.random.next` | a random `u64` |
 
@@ -185,7 +211,7 @@ calculations and fixed values, never access, and what is not used adds nothing. 
 ## Asking Linux
 
 `(39, 0) -> linux.call` sends a number and up to six values to Linux and answers what it says, as `i64`: below zero it is a
-mistake. `text[0..]` hands over an address. Nothing checks what Linux then does with it, so keep these in small places of
+mistake. Texts, arrays and records in variables go as their address, and `x.address` is that address as a number. Nothing checks what Linux then does with it, so keep these in small places of
 their own, like `lib/os.coal` does.
 
 Things bigger than 16 KB never lie on the stack, they have a fixed place in the program and take no memory until they are used.
@@ -198,7 +224,8 @@ All of them together can be 1 GB. A program that could need more than 7 MB of st
 ## What is not there
 
 - One processor core, x86-64 only, and no protection between places except the one the compiler checks.
-- No heap, no recursion, no blueprints that work with any type, no decimal numbers in kernels.
+- No heap, no recursion, no arrays in records, no decimal numbers in kernels.
+- Windows need a Wayland desktop and keep their size. There is no clipboard, and the font has Latin letters only.
 - No https yet: `web` only speaks http.
 - No imports from the internet. Drivers are not part of the language, `os/` has some to copy from.
 - UEFI only starts disk images of kernels that use `machine.info`, and only with Secure Boot switched off.
