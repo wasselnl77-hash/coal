@@ -12,4 +12,6 @@
     connect <- (i:u64, ip:u64, door:u64) -> ok:bool { true -> ok }
     aim <- (i:u64, ip:u64, door:u64) { }
     finish <- i:u64 { }
+    there -> yes:bool { false -> yes }
+    address -> k:u64 { 0 -> k }
 }

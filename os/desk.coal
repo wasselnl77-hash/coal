@@ -1,0 +1,347 @@
+// Windows. Every one holds a terminal, with a shell or a program in it.
+<- screen { Screen, inverse, dim, bold, wall }
+<- terminals { Terminals }
+<- programs { Programs }
+<- fat { Fat }
+<- time { Time }
+<- ram { Ram }
+<- shell { months }
+
+menu_wide = 24
+menu_most = 24
+
+#Desk(machine, screen, terminals, programs, fat, time, ram) {
+    +xs:u64[8] = 0
+    +ys:u64[8] = 0
+    +wides:u64[8] = 0
+    +highs:u64[8] = 0
+    // Where it was before it became big
+    +old_x:u64[8] = 0
+    +old_y:u64[8] = 0
+    +old_wide:u64[8] = 0
+    +old_high:u64[8] = 0
+    +big:u8[8] = 0
+    // From the back to the front
+    +order:u64[8] = 0
+    +many:u64 = 0
+    +fresh = true
+    +minute:u64 = 0
+    +menu = false
+    +chosen:u64 = 0
+    +entries:u64 = 0
+    // Names of the programs in the menu, 24 bytes each
+    +names:u8[576] = ' '
+    +name_sizes:u64[24] = 0
+    // What the mouse is doing: 0 nothing, 1 moves a window, 2 changes its size
+    +drag:u64 = 0
+    +grab_x:u64 = 0
+    +grab_y:u64 = 0
+    +closing:u64 = 99
+    +launching:u64 = 99
+
+    front -> t:u64 { many == 0 ? 99 ! order[many - 1] -> t }
+    count -> n:u64 { many -> n }
+    raise <- t:u64 {
+        +found = false
+        *i : many {
+            ? order[i] == t { true -> found }
+            ? found and i + 1 < many { order[i + 1] -> order[i] }
+        }
+        ? found { t -> order[many - 1] }
+        true -> fresh
+    }
+    // The one at the back comes to the front
+    next_one <- { ? many > 1 { order[0] -> raise } }
+
+    fit <- t:u64 { (t, wides[t] - 2, highs[t] - 2) -> terminals.resize }
+    place <- (t:u64, x:u64, y:u64, w:u64, h:u64) {
+        w < 24 ? 24 ! w > screen.columns ? screen.columns ! w -> wides[t]
+        h < 5 ? 5 ! h > screen.rows - 1 ? screen.rows - 1 ! h -> highs[t]
+        x + wides[t] > screen.columns ? screen.columns - wides[t] ! x -> xs[t]
+        y < 1 ? 1 ! y + highs[t] > screen.rows ? screen.rows - highs[t] ! y -> ys[t]
+        true -> fresh
+    }
+    // Opens a window; answers its number
+    open -> t:u64 {
+        +n = 99
+        *i : 8 { ? n == 99 and not (i -> terminals.is_open) { i -> n } }
+        ? n == 99 { fail "there are 8 windows already" }
+        +w = screen.columns * 3 / 4
+        +h = screen.rows * 3 / 4
+        ? w < 82 { screen.columns < 82 ? screen.columns ! 82 -> w }
+        ? w > 102 { 102 -> w }
+        ? h < 22 { screen.rows - 1 < 22 ? screen.rows - 1 ! 22 -> h }
+        ? h > 34 { 34 -> h }
+        0 -> big[n]
+        +step = many * 2 % 8
+        (n, (screen.columns - w) / 2 + step, (screen.rows - h) / 2 + step / 2, w, h) -> place
+        (n, wides[n] - 2, highs[n] - 2) -> terminals.open
+        n -> order[many]
+        many + 1 -> many
+        n -> t
+    }
+    close <- t:u64 {
+        t -> raise
+        many - 1 -> many
+        t -> terminals.close
+        true -> fresh
+    }
+    // 0 left half, 1 right half, 2 all of it, 3 as before
+    arrange <- (t:u64, how:u64) {
+        ? how == 3 {
+            ? big[t] == 1 {
+                0 -> big[t]
+                (t, old_x[t], old_y[t], old_wide[t], old_high[t]) -> place
+            }
+        }
+        ! {
+            ? big[t] == 0 {
+                xs[t] -> old_x[t]
+                ys[t] -> old_y[t]
+                wides[t] -> old_wide[t]
+                highs[t] -> old_high[t]
+            }
+            1 -> big[t]
+            +half = screen.columns / 2
+            ? how == 0 { (t, 0, 1, half, screen.rows - 1) -> place }
+            ! ? how == 1 { (t, half, 1, screen.columns - half, screen.rows - 1) -> place }
+            ! { (t, 0, 1, screen.columns, screen.rows - 1) -> place }
+        }
+        t -> fit
+    }
+
+    // ---- the menu
+    open_menu <- {
+        0 -> entries
+        0 -> chosen
+        true -> menu
+        true -> fresh
+        "/programs" -> fat.look ! { done }
+        ? not fat.found_folder { done }
+        fat.found_first -> fat.enter
+        * entries < menu_most {
+            +more = fat.next_file ! false
+            ? not more { leave }
+            ? fat.found_folder or fat.found_name.length > 20 { next }
+            // Sorted in as it comes
+            +n = fat.found_name
+            +spot = 0
+            * spot < entries {
+                +m = names[spot * 24..spot * 24 + name_sizes[spot]]
+                +k = 0
+                * k < m.length and k < n.length and m[k] == n[k] { k + 1 -> k }
+                ? k == n.length or (k < m.length and n[k] < m[k]) { leave }
+                spot + 1 -> spot
+            }
+            *i : entries - spot {
+                +from = entries - 1 - i
+                names[from * 24..from * 24 + 24] -> names[from * 24 + 24..from * 24 + 48]
+                name_sizes[from] -> name_sizes[from + 1]
+            }
+            n -> names[spot * 24..]
+            n.length -> name_sizes[spot]
+            entries + 1 -> entries
+        }
+    }
+    close_menu <- {
+        false -> menu
+        true -> fresh
+    }
+    menu_open -> yes:bool { menu -> yes }
+    // The lines: a terminal, the programs, start again, switch off
+    lines -> n:u64 { entries + 3 -> n }
+    menu_step <- down:bool {
+        ? down { (chosen + 1) % lines -> chosen } ! { (chosen + lines - 1) % lines -> chosen }
+        true -> fresh
+    }
+    pick <- {
+        chosen -> launching
+        -> close_menu
+    }
+    // What was picked: 99 nothing, 0 a terminal, 1.. programs, then 200 again and 201 off
+    picked -> n:u64 {
+        launching == 99 ? 99 ! launching == 0 ? 0 ! launching <= entries ? launching ! 199 + launching - entries -> n
+        99 -> launching
+    }
+    picked_name <- n:u64 -> t:text { names[(n - 1) * 24..(n - 1) * 24 + name_sizes[n - 1]] -> t }
+    // A window that was clicked away
+    to_close -> t:u64 {
+        closing -> t
+        99 -> closing
+    }
+
+    // ---- drawing
+    draw_window <- (t:u64, active:bool) {
+        +x = xs[t]
+        +y = ys[t]
+        +w = wides[t]
+        +h = highs[t]
+        +bar:u64 = active ? inverse ! inverse | dim
+        +edge:u64 = active ? 0 ! dim
+        *i : w { (x + i, y, bar << 8 | ' ' -> u16) -> screen.put }
+        +title = (t -> programs.runs) ? (t -> programs.title) ! "shell"
+        (x + 1, y, bar, title) -> screen.text
+        (x + w - 4, y, bar << 8 | (big[t] == 1 ? 0x1F ! 0x1E) -> u16) -> screen.put
+        (x + w - 2, y, bar << 8 | 0x9E -> u16) -> screen.put
+        *i : 1..h - 1 {
+            (x, y + i, edge << 8 | 0xB3 -> u16) -> screen.put
+            (x + w - 1, y + i, edge << 8 | 0xB3 -> u16) -> screen.put
+        }
+        *i : w { (x + i, y + h - 1, edge << 8 | (i == 0 ? 0xC0 ! i == w - 1 ? 0xD9 ! 0xC4) -> u16) -> screen.put }
+        +cursor = active ? (t -> terminals.cursor) ! 0xFFFF
+        +columns = t -> terminals.columns
+        *cy : (t -> terminals.rows) {
+            *cx : columns {
+                +c = (t, cx, cy) -> terminals.get
+                ? cy * columns + cx == cursor { c ^ 0x100 -> c }
+                (x + 1 + cx, y + 1 + cy, c) -> screen.put
+            }
+        }
+    }
+    put_number <- (x:u64, y:u64, style:u64, n:u64, digits:u64) {
+        +left = n
+        *i : digits {
+            (x + digits - 1 - i, y, style << 8 | left % 10 + '0' -> u16) -> screen.put
+            left / 10 -> left
+        }
+    }
+    draw_bar <- {
+        *i : screen.columns { (i, 0, inverse << 8 | ' ' -> u16) -> screen.put }
+        (1, 0, menu ? 0 ! inverse, " COAL ") -> screen.text
+        +x = 9
+        *i : 8 {
+            ? not (i -> terminals.is_open) { next }
+            +style:u64 = front == i ? 0 ! inverse
+            +title = (i -> programs.runs) ? (i -> programs.title) ! "shell"
+            ? x + title.length + 26 > screen.columns { leave }
+            (x, 0, style, " ") -> screen.text
+            (x + 1, 0, style << 8 | i + '1' -> u16) -> screen.put
+            (x + 2, 0, style, " ") -> screen.text
+            (x + 3, 0, style, title) -> screen.text
+            (x + 3 + title.length, 0, style, " ") -> screen.text
+            x + title.length + 5 -> x
+        }
+        +now = time.unix
+        now -> time.split
+        +right = screen.columns
+        (right - 6, 0, inverse, now / 3600 % 24, 2) -> put_number
+        (right - 4, 0, inverse, ":") -> screen.text
+        (right - 3, 0, inverse, now / 60 % 60, 2) -> put_number
+        (right - 13, 0, inverse, time.day, 2) -> put_number
+        (right - 10, 0, inverse, months[time.month - 1]) -> screen.text
+        // All memory that is really in use, in KB
+        +kb = (machine.size / 4096 + ram.used) * 4
+        +size = kb >= 100000 ? 6 ! kb >= 10000 ? 5 ! kb >= 1000 ? 4 ! 3
+        (right - 18 - size, 0, inverse, kb, size) -> put_number
+        (right - 17, 0, inverse, "KB") -> screen.text
+    }
+    draw_menu <- {
+        *i : lines + 1 {
+            +y = i + 1
+            ? i == lines {
+                *x : menu_wide { (x, y, x == 0 ? 0xC0 ! x == menu_wide - 1 ? 0xD9 ! 0xC4) -> screen.put }
+                leave
+            }
+            +style:u64 = i == chosen ? inverse ! 0
+            *x : menu_wide { (x, y, style << 8 | ' ' -> u16) -> screen.put }
+            (0, y, 0xB3) -> screen.put
+            (menu_wide - 1, y, 0xB3) -> screen.put
+            i == 0 ? "Terminal" ! i <= entries ? (i -> picked_name) ! i == entries + 1 ? "Start again" ! "Switch off" -> title_line
+            (2, y, style) -> put_title
+        }
+    }
+    +title_is:u8[24] = 0
+    +title_size:u64 = 0
+    title_line <- text {
+        text -> title_is[0..]
+        text.length -> title_size
+    }
+    put_title <- (x:u64, y:u64, style:u64) { (x, y, style, title_is[0..title_size]) -> screen.text }
+
+    // Shows everything if something changed
+    paint <- {
+        *i : 8 { ? (i -> terminals.changed) { true -> fresh } }
+        ? time.unix / 60 != minute {
+            time.unix / 60 -> minute
+            true -> fresh
+        }
+        ? fresh {
+            false -> fresh
+            *y : 1..screen.rows { *x : screen.columns { (x, y, wall << 8 | ' ' -> u16) -> screen.put } }
+            *i : many { (order[i], i + 1 == many) -> draw_window }
+            -> draw_bar
+            ? menu { -> draw_menu }
+        }
+        -> screen.flush
+    }
+
+    // ---- the mouse, in letters
+    window_at <- (x:u64, y:u64) -> t:u64 {
+        99 -> t
+        *i : many {
+            +w = order[i]
+            ? x >= xs[w] and x < xs[w] + wides[w] and y >= ys[w] and y < ys[w] + highs[w] { w -> t }
+        }
+    }
+    press <- (x:u64, y:u64) {
+        ? menu {
+            ? x < menu_wide and y > 0 and y <= lines {
+                y - 1 -> chosen
+                -> pick
+            }
+            ! { -> close_menu }
+            done
+        }
+        ? y == 0 {
+            ? x < 8 { -> open_menu }
+            +at = 9
+            *i : 8 {
+                ? not (i -> terminals.is_open) { next }
+                +size = ((i -> programs.runs) ? (i -> programs.title) ! "shell").length + 5
+                ? x >= at and x < at + size { i -> raise }
+                at + size -> at
+            }
+            done
+        }
+        +t = (x, y) -> window_at
+        ? t == 99 {
+            -> open_menu
+            done
+        }
+        t -> raise
+        +dx = x - xs[t]
+        +dy = y - ys[t]
+        ? dy == 0 {
+            ? dx == wides[t] - 2 { t -> closing }
+            ! ? dx == wides[t] - 4 { (t, big[t] == 1 ? 3 ! 2) -> arrange }
+            ! {
+                1 -> drag
+                dx -> grab_x
+            }
+        }
+        ! ? dy == highs[t] - 1 and dx >= wides[t] - 2 { 2 -> drag }
+        ! ? dx > 0 and dx < wides[t] - 1 and dy < highs[t] - 1 { (t, dx - 1, dy - 1, true) -> terminals.click }
+    }
+    move <- (x:u64, y:u64) {
+        ? drag == 0 or many == 0 { done }
+        +t = front
+        ? drag == 1 {
+            0 -> big[t]
+            (t, x > grab_x ? x - grab_x ! 0, y, wides[t], highs[t]) -> place
+        }
+        ! {
+            0 -> big[t]
+            (t, xs[t], ys[t], x > xs[t] ? x - xs[t] + 1 ! 24, y > ys[t] ? y - ys[t] + 1 ! 5) -> place
+            t -> fit
+        }
+    }
+    release <- (x:u64, y:u64) {
+        ? drag != 0 {
+            0 -> drag
+            done
+        }
+        +t = (x, y) -> window_at
+        ? t == 99 or t != front { done }
+        ? x > xs[t] and y > ys[t] and x < xs[t] + wides[t] - 1 and y < ys[t] + highs[t] - 1 { (t, x - xs[t] - 1, y - ys[t] - 1, false) -> terminals.click }
+    }
+}

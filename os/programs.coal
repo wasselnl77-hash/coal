@@ -1,0 +1,29 @@
+// The running programs: one for each window.
+<- ram { Ram }
+<- files { Files }
+<- fat { Fat }
+<- time { Time }
+<- terminals { Terminals }
+<- wish { Wish }
+<- net { Net }
+<- process { Process, nobody, over }
+
+#Programs(machine, ram, files, fat, time, terminals, wish, net) {
+    +all:Process[8]
+    *i : 8 { Process(machine, ram, files, fat, time, terminals, wish, net) -> all ! { } }
+
+    start <- (t:u64, path:text, line:text, folder:text) { (path, line, folder, t) -> all[t].start }
+    runs <- t:u64 -> yes:bool { all[t].state_now != nobody -> yes }
+    is_over <- t:u64 -> yes:bool { all[t].state_now == over -> yes }
+    status <- t:u64 -> n:u64 { all[t].status_now -> n }
+    title <- t:u64 -> t_is:text { all[t].title -> t_is }
+    pages <- t:u64 -> n:u64 { all[t].pages -> n }
+    time_of <- t:u64 -> n:u64 { all[t].time_used -> n }
+    stop <- (t:u64, status:u64) { status -> all[t].stop }
+    free <- t:u64 { -> all[t].free }
+    // Gives everyone a turn. Answers whether somebody still has something to do.
+    turn -> busy:bool {
+        false -> busy
+        *p : all { ? true -> p { true -> busy } }
+    }
+}

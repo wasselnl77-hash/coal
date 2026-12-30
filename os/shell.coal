@@ -1,0 +1,581 @@
+// The line where you type commands, one in every window.
+<- ram { Ram }
+<- fat { Fat }
+<- files { Files }
+<- disk { Disk }
+<- pci { Pci }
+<- time { Time }
+<- path { Path }
+<- terminals { Terminals }
+<- programs { Programs }
+<- net { Net }
+<- keys { Keys, key_up, key_down, key_left, key_right, key_home, key_end, key_delete }
+<- num { number }
+
+months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+starts <- (text, with:text) = text.length >= with.length and text[0..with.length] == with
+
+trim <- text -> t:text {
+    +from = 0
+    +to = text.length
+    * from < to and text[from] == ' ' { from + 1 -> from }
+    * to > from and text[to - 1] == ' ' { to - 1 -> to }
+    text[from..to] -> t
+}
+word <- text -> t:text {
+    +n = 0
+    * n < text.length and text[n] != ' ' { n + 1 -> n }
+    text[0..n] -> t
+}
+rest_of <- text -> t:text {
+    +n = 0
+    * n < text.length and text[n] != ' ' { n + 1 -> n }
+    text[n..] -> trim -> t
+}
+
+#Shell(machine, ram, fat, files, disk, pci, time, terminals, programs, net, keys, t:u64) {
+    +path = Path()
+    +other = Path()
+    +folder:u8[512] = '/'
+    +folder_size:u64 = 1
+    +line:u8[256] = 0
+    +used:u64 = 0
+    +at:u64 = 0
+    // The last 8 lines
+    +old:u8[2048] = 0
+    +old_sizes:u64[8] = 0
+    +old_count:u64 = 0
+    +back:u64 = 0
+    // Where output goes instead of the window
+    +to_file = false
+    +file:u64 = 0
+    +file_at:u64 = 0
+    +wanted:u64 = 0
+
+    begin <- where:text {
+        where -> folder[0..]
+        where.length -> folder_size
+        0 -> used
+        0 -> at
+        0 -> wanted
+    }
+    where -> r:text { folder[0..folder_size] -> r }
+    // 1 off, 2 again, 3 close this window
+    wish -> n:u64 {
+        wanted -> n
+        0 -> wanted
+    }
+
+    say <- text {
+        ? not to_file {
+            (t, text) -> terminals.print
+            done
+        }
+        +n = 0
+        * n < text.length {
+            +w = (file, file_at, text[n..]) -> files.write
+            n + w -> n
+            file_at + w -> file_at
+        }
+    }
+    say_number <- n:u64 {
+        +digits:u8[20] = '0'
+        +left = n
+        +from = 20
+        * {
+            from - 1 -> from
+            (left % 10 + '0') -> u8 -> digits[from]
+            left / 10 -> left
+            ? left == 0 { leave }
+        }
+        digits[from..] -> say
+    }
+    // In a column of its own, to the right
+    say_wide <- (n:u64, width:u64) {
+        +size = 1
+        +left = n / 10
+        * left > 0 {
+            left / 10 -> left
+            size + 1 -> size
+        }
+        * size < width {
+            " " -> say
+            size + 1 -> size
+        }
+        n -> say_number
+    }
+    two <- n:u64 {
+        ? n < 10 { "0" -> say }
+        n -> say_number
+    }
+    say_time <- unix:u64 {
+        unix -> time.split
+        time.day -> two
+        " " -> say
+        months[time.month - 1] -> say
+        " " -> say
+        time.year -> say_number
+        " " -> say
+        unix / 3600 % 24 -> two
+        ":" -> say
+        unix / 60 % 60 -> two
+    }
+
+    ask <- {
+        (t, "\x1b[1m") -> terminals.print
+        (t, folder[0..folder_size]) -> terminals.print
+        (t, "\x1b[0m > ") -> terminals.print
+        0 -> used
+        0 -> at
+        old_count -> back
+    }
+
+    // ---- the line that is being typed
+    redraw_rest <- {
+        // From the cursor to the end, and back again
+        (t, line[at..used]) -> terminals.print
+        (t, " ") -> terminals.print
+        +letters = 1
+        *b : line[at..used] { ? b & 0xC0 != 0x80 { letters + 1 -> letters } }
+        *i : letters { (t, "\b") -> terminals.print }
+    }
+    insert <- text {
+        ? used + text.length > 200 { done }
+        line[at..used] -> line[at + text.length..]
+        text -> line[at..]
+        used + text.length -> used
+        (t, text) -> terminals.print
+        at + text.length -> at
+        ? at < used { -> redraw_rest }
+    }
+    left_one <- {
+        ? at > 0 {
+            at - 1 -> at
+            * at > 0 and line[at] & 0xC0 == 0x80 { at - 1 -> at }
+            (t, "\b") -> terminals.print
+        }
+    }
+    right_one <- {
+        ? at < used {
+            +from = at
+            at + 1 -> at
+            * at < used and line[at] & 0xC0 == 0x80 { at + 1 -> at }
+            (t, line[from..at]) -> terminals.print
+        }
+    }
+    delete_one <- {
+        ? at < used {
+            +n = 1
+            * at + n < used and line[at + n] & 0xC0 == 0x80 { n + 1 -> n }
+            line[at + n..used] -> line[at..]
+            used - n -> used
+            -> redraw_rest
+        }
+    }
+    all_gone <- {
+        * at > 0 { -> left_one }
+        (t, "\x1b[K") -> terminals.print
+        0 -> used
+    }
+    from_before <- i:u64 {
+        -> all_gone
+        +slot = i % 8
+        +size = old_sizes[slot]
+        old[slot * 256..slot * 256 + size] -> insert
+    }
+
+    // Tab: the rest of a name, as far as it is clear
+    complete <- {
+        +from = at
+        * from > 0 and line[from - 1] != ' ' { from - 1 -> from }
+        +cut = from
+        *i : from..at { ? line[i] == '/' { i + 1 -> cut } }
+        +is_command = from == 0 and cut == 0
+        +best:u8[256] = 0
+        +best_size = 0
+        +hits = 0
+        +is_folder = false
+        *round : (is_command ? 2 ! 1) {
+            (round == 1 ? "/programs" ! folder[0..folder_size], line[from..cut]) -> path
+            +fine = true
+            path.all -> fat.look ! { false -> fine }
+            ? not fine or not fat.found_folder { next }
+            fat.found_first -> fat.enter
+            * {
+                +more = fat.next_file ! false
+                ? not more { leave }
+                +n = fat.found_name
+                ? n[0] == '.' or not ((n, line[cut..at]) -> starts) { next }
+                ? hits == 0 {
+                    n -> best[0..]
+                    n.length -> best_size
+                    fat.found_folder -> is_folder
+                }
+                ! {
+                    +same = 0
+                    * same < best_size and same < n.length and best[same] == n[same] { same + 1 -> same }
+                    same -> best_size
+                }
+                hits + 1 -> hits
+            }
+        }
+        ? hits == 0 { done }
+        ? best_size > at - cut { best[at - cut..best_size] -> insert }
+        ? hits == 1 { is_folder ? "/" ! " " -> insert }
+    }
+
+    key <- k:u16 {
+        ? k == '\n' {
+            (t, "\n") -> terminals.print
+            ? used > 0 {
+                +slot = old_count % 8
+                line[0..used] -> old[slot * 256..]
+                used -> old_sizes[slot]
+                old_count + 1 -> old_count
+            }
+            line[0..used] -> trim -> run
+            ? not (t -> programs.runs) { -> ask }
+        }
+        ! ? k == '\b' {
+            ? at > 0 {
+                -> left_one
+                -> delete_one
+            }
+        }
+        ! ? k == key_left { -> left_one }
+        ! ? k == key_right { -> right_one }
+        ! ? k == key_home { * at > 0 { -> left_one } }
+        ! ? k == key_end { * at < used { -> right_one } }
+        ! ? k == key_delete { -> delete_one }
+        ! ? k == key_up {
+            ? back > 0 and back + 8 > old_count {
+                back - 1 -> back
+                back -> from_before
+            }
+        }
+        ! ? k == key_down {
+            ? back + 1 < old_count {
+                back + 1 -> back
+                back -> from_before
+            }
+            ! {
+                old_count -> back
+                -> all_gone
+            }
+        }
+        ! ? k == '\t' { -> complete ! { } }
+        ! ? k == 3 {
+            (t, "\n") -> terminals.print
+            -> ask
+        }
+        ! ? k == 12 {
+            (t, "\f") -> terminals.print
+            -> ask
+        }
+        ! ? k >= 32 and (k < 256 or k == 0x20AC) {
+            +one:u8[3] = 0
+            ? k < 0x80 {
+                k -> u8 -> one[0]
+                one[0..1] -> insert
+            }
+            ! ? k < 0x800 {
+                0xC0 | k >> 6 -> u8 -> one[0]
+                0x80 | k & 63 -> u8 -> one[1]
+                one[0..2] -> insert
+            }
+            ! {
+                0xE0 | k >> 12 -> u8 -> one[0]
+                0x80 | k >> 6 & 63 -> u8 -> one[1]
+                0x80 | k & 63 -> u8 -> one[2]
+                one[0..3] -> insert
+            }
+        }
+    }
+
+    // ---- commands
+    help <- {
+        "\x1b[1mfiles\x1b[0m     ls  cd  cat  cp  mv  rm  mkdir  echo TEXT > FILE\n" -> say
+        "\x1b[1mprograms\x1b[0m  type a name, or: ps  kill NUMBER\n" -> say
+        "\x1b[1mcomputer\x1b[0m  free  df  date  up  pci  ip  sync  keys de|us\n" -> say
+        "\x1b[1mthe end\x1b[0m   exit  reboot  off\n" -> say
+        "\x1b[1mwindows\x1b[0m   Alt+Enter new   Alt+Tab next   Alt+Q close\n" -> say
+        "          Alt+arrows left, right, big, small   Alt+Space menu\n" -> say
+        "Tab completes names, arrow up brings back old lines.\n" -> say
+        "Programs that are there:\n " -> say
+        "/programs" -> fat.look
+        fat.found_first -> fat.enter
+        * fat.next_file {
+            ? fat.found_folder { next }
+            " " -> say
+            fat.found_name -> say
+        }
+        "\n" -> say
+    }
+
+    list <- name:text {
+        (folder[0..folder_size], name) -> path
+        path.all -> fat.look
+        ? not fat.found_folder {
+            fat.found_size -> say_number
+            " bytes\n" -> say
+            done
+        }
+        fat.found_first -> fat.enter
+        +files_seen = 0
+        +bytes = 0
+        // Folders first, then files
+        *round : 2 {
+            ? round == 1 {
+                path.all -> fat.look
+                fat.found_first -> fat.enter
+            }
+            * fat.next_file {
+                ? fat.found_name == "." or fat.found_name == ".." or fat.found_folder != (round == 0) { next }
+                ? fat.found_folder { "         " -> say } ! {
+                    (fat.found_size, 9) -> say_wide
+                    files_seen + 1 -> files_seen
+                    bytes + fat.found_size -> bytes
+                }
+                "  " -> say
+                ? fat.found_date >> 16 == 0 { "                 " -> say } ! { fat.found_date -> time.from_stamp -> say_time }
+                "  " -> say
+                fat.found_name -> say
+                fat.found_folder ? "/\n" ! "\n" -> say
+            }
+        }
+        (bytes, 9) -> say_wide
+        "  in " -> say
+        files_seen -> say_number
+        " files\n" -> say
+    }
+
+    show <- name:text {
+        (folder[0..folder_size], name) -> path
+        +f = (path.all, false, false) -> files.open
+        +pos = 0
+        +last:u8 = '\n'
+        * {
+            +piece = (f, pos) -> files.read
+            ? piece.length == 0 { leave }
+            pos + piece.length -> pos
+            piece[piece.length - 1] -> last
+            // Copied, because writing somewhere else may need the place it lies in
+            +copy_is:u8[512] = 0
+            +n = piece.length
+            piece -> copy_is[0..]
+            copy_is[0..n] -> say ! why {
+                f -> files.close
+                fail why
+            }
+        }
+        f -> files.close
+        ? last != '\n' and not to_file { "\n" -> say }
+    }
+
+    copy <- (from:text, to:text) {
+        (folder[0..folder_size], from) -> path
+        (folder[0..folder_size], to) -> other
+        +as_folder = true
+        other.all -> fat.look ! { false -> as_folder }
+        ? as_folder and fat.found_folder {
+            +cut = 0
+            *i : from.length { ? from[i] == '/' { i + 1 -> cut } }
+            from[cut..] -> other.pieces
+        }
+        ? path.all == other.all { fail "this is the same file" }
+        +a = (path.all, false, false) -> files.open
+        +b = (other.all, true, true) -> files.open ! why {
+            a -> files.close
+            fail why
+        }
+        +pos = 0
+        +buffer:u8[512] = 0
+        * {
+            +piece = (a, pos) -> files.read
+            ? piece.length == 0 { leave }
+            +n = piece.length
+            piece -> buffer[0..]
+            +done_now = 0
+            * done_now < n {
+                +w = (b, pos + done_now, buffer[done_now..n]) -> files.write ! why {
+                    a -> files.close
+                    b -> files.close
+                    fail why
+                }
+                done_now + w -> done_now
+            }
+            pos + n -> pos
+        }
+        a -> files.close
+        b -> files.close
+    }
+
+    move <- (from:text, to:text) {
+        (folder[0..folder_size], from) -> path
+        (folder[0..folder_size], to) -> other
+        +as_folder = true
+        other.all -> fat.look ! { false -> as_folder }
+        ? as_folder and fat.found_folder {
+            +cut = 0
+            *i : from.length { ? from[i] == '/' { i + 1 -> cut } }
+            from[cut..] -> other.pieces
+        }
+        (path.all, other.all) -> files.rename
+    }
+
+    free_memory <- {
+        "kernel    " -> say
+        (machine.size / 1024, 7) -> say_wide
+        " KB\nin use    " -> say
+        (ram.used * 4, 7) -> say_wide
+        " KB\nfree      " -> say
+        ((ram.all - ram.used) * 4, 7) -> say_wide
+        " KB\n" -> say
+    }
+
+    list_programs <- {
+        "window  memory     time  name\n" -> say
+        *i : 8 {
+            ? not (i -> programs.runs) { next }
+            (i + 1, 6) -> say_wide
+            ((i -> programs.pages) * 4, 5) -> say_wide
+            " KB" -> say
+            ((i -> programs.time_of) / 1000, 7) -> say_wide
+            " s" -> say
+            "  " -> say
+            i -> programs.title -> say
+            "\n" -> say
+        }
+    }
+
+    devices <- {
+        *i : pci.count {
+            +k = i -> pci.kind
+            "  " -> say
+            +c = k >> 16
+            +s = k >> 8 & 255
+            c == 1 ? (s == 8 ? "NVMe disk" ! s == 6 ? "SATA disk" ! "disk") ! c == 2 ? "network" ! c == 3 ? "graphics" ! c == 4 ? "sound" ! c == 6 ? "bridge" ! c == 12 and s == 3 ? "USB" ! "something else" -> say
+            "\n" -> say
+        }
+    }
+
+    network <- {
+        ? not net.there {
+            "there is no network card I know\n" -> say
+            done
+        }
+        ? net.address == 0 {
+            "no address yet\n" -> say
+            done
+        }
+        *i : 4 {
+            net.address >> (24 - i * 8) & 255 -> say_number
+            i < 3 ? "." ! "\n" -> say
+        }
+    }
+
+    // Runs a program from a file. Looks next to you first, then in /programs.
+    launch <- (name:text, all:text) {
+        (folder[0..folder_size], name) -> path
+        +there = true
+        path.all -> fat.look ! { false -> there }
+        ? not there or fat.found_folder {
+            ("/programs", name) -> path
+            path.all -> fat.look ! { fail "I don't know that, try help" }
+        }
+        (t, path.all, all, folder[0..folder_size]) -> programs.start
+    }
+
+    command <- (verb:text, rest:text, all:text) {
+        ? verb == "help" { -> help }
+        ! ? verb == "ls" { rest -> list }
+        ! ? verb == "cd" {
+            (folder[0..folder_size], rest == "" ? "/" ! rest) -> path
+            path.all -> fat.look
+            ? not fat.found_folder { fail "this is not a folder" }
+            path.all -> folder[0..]
+            path.all.length -> folder_size
+        }
+        ! ? verb == "cat" { rest -> show }
+        ! ? verb == "echo" {
+            rest -> say
+            "\n" -> say
+        }
+        ! ? verb == "cp" or verb == "mv" {
+            +from = rest -> word
+            +to = rest -> rest_of
+            ? to == "" { fail "it needs two names" }
+            ? verb == "cp" { (from, to) -> copy } ! { (from, to) -> move }
+        }
+        ! ? verb == "rm" {
+            ? rest == "" { fail "which one?" }
+            (folder[0..folder_size], rest) -> path
+            path.all -> files.remove
+        }
+        ! ? verb == "mkdir" {
+            (folder[0..folder_size], rest) -> path
+            (path.all, time.stamp) -> fat.create_folder
+        }
+        ! ? verb == "ps" { -> list_programs }
+        ! ? verb == "kill" {
+            +n = rest -> number
+            ? n < 1 or n > 8 { fail "there is no such window" }
+            ? not (n - 1 -> programs.runs) { fail "nothing runs there" }
+            (n - 1, 137) -> programs.stop
+        }
+        ! ? verb == "free" { -> free_memory }
+        ! ? verb == "df" {
+            fat.free_space / 1048576 -> say_number
+            " MB free on the " -> say
+            disk.name -> say
+            " disk\n" -> say
+        }
+        ! ? verb == "date" {
+            time.unix -> say_time
+            "\n" -> say
+        }
+        ! ? verb == "up" {
+            time.ms / 60000 -> say_number
+            " minutes\n" -> say
+        }
+        ! ? verb == "pci" { -> devices }
+        ! ? verb == "ip" { -> network }
+        ! ? verb == "sync" { -> disk.settle }
+        ! ? verb == "keys" {
+            ? rest != "de" and rest != "us" { fail "keys de or keys us" }
+            rest == "us" -> keys.set_us
+        }
+        ! ? verb == "clear" { "\f" -> say }
+        ! ? verb == "exit" { 3 -> wanted }
+        ! ? verb == "reboot" { 2 -> wanted }
+        ! ? verb == "off" { 1 -> wanted }
+        ! { (verb, all) -> launch }
+    }
+
+    run <- all:text {
+        ? all == "" { done }
+        // ... > FILE
+        +cut = all.length
+        *i : all.length { ? all[i] == '>' { i -> cut } }
+        +what = all[0..cut] -> trim
+        ? cut < all.length {
+            (folder[0..folder_size], all[cut + 1..] -> trim) -> path
+            (path.all, true, true) -> files.open -> file ! why {
+                (t, why) -> terminals.print
+                (t, "\n") -> terminals.print
+                done
+            }
+            0 -> file_at
+            true -> to_file
+        }
+        (what -> word, what -> rest_of, what) -> command ! why {
+            (t, why) -> terminals.print
+            (t, "\n") -> terminals.print
+        }
+        ? to_file {
+            false -> to_file
+            file -> files.close ! { }
+        }
+    }
+}

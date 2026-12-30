@@ -1,0 +1,254 @@
+// The Coal operating system. Everything it can touch is created right here, from the bottom to the top.
+<- ram { Ram }
+<- pci { Pci }
+<- disk { Disk }
+<- fat { Fat }
+<- files { Files }
+<- time { Time }
+<- input { Input }
+<- keys { Keys, key_up, key_down, key_left, key_right, key_menu }
+<- screen { Screen }
+<- terminals { Terminals }
+<- wish { Wish }
+<- net { Net }
+<- programs { Programs }
+<- shell { Shell, word }
+<- desk { Desk }
+<- power { Power }
+
+#System(machine, input, keys, screen, terminals, programs, desk, disk, wish, power, net, ram, pci, fat, files, time) {
+    +shells:Shell[8]
+    *i : 8 { Shell(machine, ram, fat, files, disk, pci, time, terminals, programs, net, keys, i) -> shells ! { } }
+    // Windows that were opened for one program, and go with it: 1 it runs, 2 it failed and waits for a key
+    +single:u8[8] = 0
+    +mouse_x:i64 = 0
+    +mouse_y:i64 = 0
+    +button = false
+    +ended:u64 = 0
+
+    middle <- {
+        (screen.width / 2) -> i64 -> mouse_x
+        (screen.height / 2) -> i64 -> mouse_y
+    }
+    open_shell <- {
+        +t = desk.open
+        0 -> single[t]
+        "/" -> shells[t].begin
+        (t, "\x1b[1mCoal OS\x1b[0m   type help\n\n") -> terminals.print
+        -> shells[t].ask
+    }
+    // A window for one program
+    open_program <- (line:text, folder:text) {
+        +t = desk.open
+        1 -> single[t]
+        folder -> shells[t].begin
+        (line -> word, line) -> shells[t].launch ! why {
+            (t, why) -> terminals.print
+            2 -> single[t]
+        }
+    }
+    complain <- why:text {
+        ? desk.count > 0 {
+            (desk.front, why) -> terminals.print
+            (desk.front, "\n") -> terminals.print
+        }
+    }
+    close <- t:u64 {
+        ? t -> programs.runs {
+            (t, 137) -> programs.stop
+            t -> programs.free
+        }
+        t -> desk.close
+    }
+    finish <- how:u64 {
+        -> disk.settle ! { }
+        ? how == 1 { -> power.off ! why { why -> complain } }
+        ! { -> power.again }
+    }
+
+    key <- k:u16 {
+        ? desk.menu_open {
+            ? k == key_up { false -> desk.menu_step }
+            ! ? k == key_down { true -> desk.menu_step }
+            ! ? k == '\n' { -> desk.pick }
+            ! { -> desk.close_menu }
+            done
+        }
+        ? k == key_menu {
+            -> desk.open_menu
+            done
+        }
+        ? keys.held_alt {
+            ? k == '\n' { -> open_shell ! why { why -> complain } }
+            ! ? k == ' ' { -> desk.open_menu }
+            ! ? k == '\t' { -> desk.next_one }
+            ! ? k >= '1' and k <= '8' { ? (k - '1' -> terminals.is_open) { k - '1' -> desk.raise } }
+            ! ? desk.count == 0 { }
+            ! ? k == key_left { (desk.front, 0) -> desk.arrange }
+            ! ? k == key_right { (desk.front, 1) -> desk.arrange }
+            ! ? k == key_up { (desk.front, 2) -> desk.arrange }
+            ! ? k == key_down { (desk.front, 3) -> desk.arrange }
+            ! ? k == 'q' or k == 'Q' { desk.front -> close }
+            done
+        }
+        ? desk.count == 0 {
+            ? k == '\n' { -> open_shell ! { } }
+            done
+        }
+        +t = desk.front
+        ? t -> programs.runs {
+            // Ctrl+C ends what does not read its keys itself
+            ? k == 3 and not (t -> terminals.is_raw) { (t, 130) -> programs.stop }
+            ! { (t, k) -> terminals.key }
+        }
+        ! ? single[t] == 2 { t -> close }
+        ! { k -> shells[t].key }
+    }
+
+    mouse <- {
+        mouse_x + input.right -> mouse_x
+        mouse_y + input.down -> mouse_y
+        ? mouse_x < 0 { 0 -> mouse_x }
+        ? mouse_y < 0 { 0 -> mouse_y }
+        ? mouse_x >= (screen.width -> i64) { (screen.width -> i64) - 1 -> mouse_x }
+        ? mouse_y >= (screen.height -> i64) { (screen.height -> i64) - 1 -> mouse_y }
+        (mouse_x -> u64, mouse_y -> u64) -> screen.point
+        +x = (mouse_x -> u64) -> screen.column_at
+        +y = (mouse_y -> u64) -> screen.row_at
+        ? input.button and not button { (x, y) -> desk.press }
+        ! ? button and not input.button { (x, y) -> desk.release }
+        ! ? button { (x, y) -> desk.move }
+        input.button -> button
+    }
+
+    // The whole screen as text, over the serial line
+    report <- {
+        *y : screen.rows {
+            +line:u8[241] = ' '
+            *x : screen.columns {
+                +c = (x, y) -> screen.cell_at
+                c < 32 or c > 126 ? (c == 0 ? ' ' ! '#') ! c -> line[x]
+            }
+            +end = screen.columns
+            * end > 0 and line[end - 1] == ' ' { end - 1 -> end }
+            line[0..end] -> input.say
+            "\n" -> input.say
+        }
+        "\x04" -> input.say
+    }
+
+    // Everything that was typed and moved
+    events <- {
+        *i : 256 {
+            +kind = input.next
+            ? kind == 0 { leave }
+            ? kind == 1 {
+                +k = input.code -> keys
+                ? k != 0 { k -> key }
+            }
+            ! ? kind == 2 { -> mouse }
+            ! ? input.code == 5 { -> report }
+            ! ? input.code == 13 { '\n' -> key }
+            ! ? input.code == 127 { '\b' -> key }
+            ! { input.code -> u16 -> key }
+        }
+    }
+    // What happened to the programs, and what everybody wants
+    look_after <- {
+        *t : 8 {
+            ? t -> programs.is_over {
+                +status = t -> programs.status
+                t -> programs.free
+                t -> terminals.calm
+                (t, "\x1b[0m") -> terminals.print
+                ended + 1 -> ended
+                ? single[t] == 1 {
+                    ? status == 0 { t -> desk.close }
+                    ! {
+                        2 -> single[t]
+                        (t, "\npress a key") -> terminals.print
+                    }
+                }
+                ! {
+                    ? (t -> terminals.cursor) % (t -> terminals.columns) != 0 { (t, "\n") -> terminals.print }
+                    -> shells[t].ask
+                    // Typed while the program still ran
+                    * not (t -> programs.runs) {
+                        +early = t -> terminals.leftover ! 0
+                        ? early == 0 { leave }
+                        (early == 13 ? '\n' ! early == 127 ? '\b' ! early) -> u16 -> shells[t].key
+                    }
+                }
+            }
+            ? t -> terminals.is_open {
+                +w = shells[t].wish
+                ? w == 3 { t -> close }
+                ! ? w > 0 { w -> finish }
+            }
+        }
+        +gone = desk.to_close
+        ? gone != 99 { gone -> close }
+        +choice = desk.picked
+        ? choice == 0 { -> open_shell ! why { why -> complain } }
+        ! ? choice == 200 { 2 -> finish }
+        ! ? choice == 201 { 1 -> finish }
+        ! ? choice != 99 { (choice -> desk.picked_name, "/") -> open_program ! why { why -> complain } }
+        ? wish.wants_window {
+            (wish.what, wish.where) -> open_program ! why { why -> complain }
+            -> wish.fulfilled
+        }
+        ? wish.wants_save { -> disk.settle ! { } }
+    }
+}
+
+#Kernel(machine) {
+    +input = Input(machine)
+    +keys = Keys()
+    +ram = Ram(machine)
+    +pci = Pci(machine)
+    +disk = Disk(machine, ram, pci)
+    +fat = Fat(disk)
+    +time = Time(machine)
+    +files = Files(disk, fat, time)
+    +screen = Screen(machine)
+    +terminals = Terminals(machine, ram)
+    +wish = Wish()
+    +net = Net()
+    +programs = Programs(machine, ram, files, fat, time, terminals, wish, net)
+    +desk = Desk(machine, screen, terminals, programs, fat, time, ram)
+    +power = Power(machine)
+    +system = System(machine, input, keys, screen, terminals, programs, desk, disk, wish, power, net, ram, pci, fat, files, time)
+
+    -> input.start
+    -> screen.start ! why {
+        why -> input.say
+        !!
+    }
+    -> time.set
+    -> pci.scan
+    -> system.middle
+    +problem:text = ""
+    -> disk.find ! { "No Coal disk was found, so there are no files and programs.\n" -> problem }
+    ? problem == "" { -> fat.start ! { "The disk cannot be read.\n" -> problem } }
+    -> system.open_shell ! { }
+    ? problem != "" { problem -> system.complain }
+
+    +next_save = 0
+    +next_paint = 0
+    +dirty = true
+    * {
+        +busy = programs.turn
+        ? input.ready { -> system.events ! why { why -> system.complain } }
+        -> system.look_after ! why { why -> system.complain }
+        ? time.ms >= next_paint {
+            -> desk.paint
+            time.ms + 16 -> next_paint
+        }
+        // What was written reaches the disk after two seconds at the latest.
+        ? time.ms >= next_save {
+            -> disk.settle ! { }
+            time.ms + 2000 -> next_save
+        }
+        ? not busy { ?? input.ready or time.ms >= next_paint }
+    }
+}

@@ -25,6 +25,7 @@
     ready <- t:u64 -> n:u64 { all[t].ready -> n }
     at_end <- t:u64 -> yes:bool { all[t].at_end -> yes }
     next <- t:u64 -> c:u8 { all[t].next -> c }
+    leftover <- t:u64 -> c:u8 { all[t].leftover -> c }
     is_raw <- t:u64 -> yes:bool { all[t].is_raw -> yes }
     echoes <- t:u64 -> yes:bool { all[t].echoes -> yes }
     set_mode <- (t:u64, raw:bool, echo:bool) { (raw, echo) -> all[t].set_mode }

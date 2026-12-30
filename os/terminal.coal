@@ -507,6 +507,15 @@ glyph <- u:u32 -> c:u8 {
         (first + 1) % 1024 -> first
         waiting - 1 -> waiting
     }
+    // What was typed too early goes to whoever comes next: the unfinished line, too
+    leftover -> c:u8 {
+        ? waiting == 0 {
+            ? line_size == 0 { fail "no key is waiting" }
+            line[0..line_size] -> push
+            0 -> line_size
+        }
+        next -> c
+    }
     forget <- {
         0 -> waiting
         0 -> line_size

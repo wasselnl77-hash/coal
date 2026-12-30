@@ -1,0 +1,124 @@
+// Keyboard and mouse, both behind the old keyboard controller. Laptops still have it for their keyboard.
+
+#Controller(port) {
+    data      <- @0
+    send      -> @0
+    state     <- @4
+    command   -> @4
+}
+
+#Serial(port) {
+    data   -> @0
+    typed  <- @0
+    status <- @5
+    test   -> @7
+    tested <- @7
+}
+
+#Input(machine) {
+    +controller = Controller(machine @ 0x60)
+    +serial = Serial(machine @ 0x3F8)
+    +has_serial = false
+    +packet:u8[3] = 0
+    +got:u64 = 0
+    +last_mouse:u64 = 0
+    +dx:i64 = 0
+    +dy:i64 = 0
+    +pressed = false
+    +mouse_there = false
+
+    room <- {
+        +until = machine.clock.ms + 50
+        ?? controller.state & 2 == 0 or machine.clock.ms > until
+    }
+    empty <- {
+        *i : 32 {
+            ? controller.state & 1 == 0 { done }
+            +skip = controller.data
+        }
+    }
+    answer -> b:u8 {
+        +until = machine.clock.ms + 100
+        ?? controller.state & 1 == 1 or machine.clock.ms > until
+        controller.data -> b
+    }
+    to_mouse <- b:u8 {
+        -> room
+        0xD4 -> controller.command
+        -> room
+        b -> controller.send
+        answer == 0xFA -> mouse_there
+    }
+    start <- {
+        0x5A -> serial.test
+        serial.tested == 0x5A -> has_serial
+        ? controller.state == 0xFF { done }
+        -> empty
+        -> room
+        0xA8 -> controller.command
+        -> room
+        0x20 -> controller.command
+        // Both devices on, keys in the old numbers
+        +setup = (answer | 0x40) & 0xCF
+        -> room
+        0x60 -> controller.command
+        -> room
+        setup -> controller.send
+        0xF6 -> to_mouse
+        0xF4 -> to_mouse
+        -> empty
+    }
+    has_mouse -> yes:bool { mouse_there -> yes }
+    ready -> yes:bool { (controller.state & 1 == 1 and controller.state != 0xFF) or (has_serial and serial.status & 1 == 1) -> yes }
+
+    // 0 nothing, 1 a key number in key_code, 2 the mouse moved, 3 a letter came over the serial line
+    code -> c:u8 { packet[0] -> c }
+    next -> kind:u8 {
+        0 -> kind
+        ? has_serial and serial.status & 1 == 1 {
+            serial.typed -> packet[0]
+            0 -> got
+            3 -> kind
+            done
+        }
+        +state = controller.state
+        ? state & 1 == 0 or state == 0xFF { done }
+        +b = controller.data
+        ? state & 0x20 == 0 {
+            0 -> got
+            b -> packet[0]
+            1 -> kind
+            done
+        }
+        // Three bytes make one movement. After a pause, or if the first is impossible, it starts anew.
+        ? machine.clock.ms > last_mouse + 100 { 0 -> got }
+        machine.clock.ms -> last_mouse
+        ? got == 0 and b & 8 == 0 { done }
+        b -> packet[got]
+        got + 1 -> got
+        ? got == 3 {
+            0 -> got
+            true -> mouse_there
+            ? packet[0] & 0xC0 != 0 { done }
+            +left:i64 = packet[0] & 0x10 != 0 ? 256 ! 0
+            +up:i64 = packet[0] & 0x20 != 0 ? 256 ! 0
+            (packet[1] -> i64) - left -> dx
+            up - (packet[2] -> i64) -> dy
+            packet[0] & 1 == 1 -> pressed
+            2 -> kind
+        }
+    }
+    right -> n:i64 { dx -> n }
+    down -> n:i64 { dy -> n }
+    button -> yes:bool { pressed -> yes }
+
+    // The serial line, for tests and for computers without a screen
+    say <- text {
+        ? not has_serial { done }
+        *b : text {
+            +until = machine.clock.ms + 20
+            ?? serial.status & 0x20 != 0 or machine.clock.ms > until
+            b -> serial.data
+        }
+    }
+}

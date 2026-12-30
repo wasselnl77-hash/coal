@@ -1,0 +1,105 @@
+// Switching off and starting again, the way the computer itself describes it in its ACPI tables.
+<- ram { Info }
+
+#Table(memory) {
+    byte:u8[65536] <- @0
+}
+#Switch(port) {
+    get:u16 <- @0
+    put:u16 -> @0
+}
+#Button(port) { put -> @0 }
+
+#Power(machine) {
+    +info = Info(machine @ machine.info)
+
+    number <- (at:u64, size:u64) -> n:u64 {
+        +t = Table(machine @ at)
+        +sum = 0
+        *i : size { ? i < 8 { sum | (t.byte[i] -> u64) << (i * 8) -> sum } }
+        sum -> n
+    }
+    // Four letters as a number
+    named <- at:u64 -> n:u64 { (at, 4) -> number -> n }
+
+    root -> at:u64 {
+        info.acpi -> at
+        ? info.acpi != 0 { done }
+        *i : 8192 {
+            +here = 0xE0000 + i * 16
+            ? ((here, 8) -> number) == 0x2052545020445352 {
+                here -> at
+                done
+            }
+        }
+        fail "this computer does not say how to switch it off"
+    }
+    find <- want:u64 -> at:u64 {
+        +top = root
+        +long = ((top + 15, 1) -> number) >= 2 and ((top + 24, 8) -> number) != 0
+        +list = long ? ((top + 24, 8) -> number) ! ((top + 16, 4) -> number)
+        +size = long ? 8 ! 4
+        +length = (list + 4, 4) -> number
+        ? length < 36 or length > 65536 { fail "this computer does not say how to switch it off" }
+        *i : (length - 36) / size {
+            +entry = (list + 36 + i * size, size) -> number
+            ? entry != 0 and (entry -> named) == want {
+                entry -> at
+                done
+            }
+        }
+        fail "this computer does not say how to switch it off"
+    }
+    off <- {
+        +facts = 0x50434146 -> find
+        +code = (facts + 40, 4) -> number
+        +a = (facts + 64, 4) -> number
+        +b = (facts + 68, 4) -> number
+        +length = (code + 4, 4) -> number
+        ? length > 0x200000 or a == 0 or a > 0xFFFF { fail "this computer describes it in a way I don't know" }
+        // The kind of sleep that means off stands behind the name _S5_
+        +t = Table(machine @ code)
+        +kinds = 0
+        +found = false
+        *i : 36..length {
+            ? i % 60000 == 0 { }
+            +at = code + i
+            ? i < 65532 and t.byte[i] != '_' { next }
+            ? (at -> named) != 0x5F35535F { next }
+            +p = at + 4
+            ? ((p, 1) -> number) != 0x12 { next }
+            p + 1 -> p
+            p + (((p, 1) -> number) >> 6) + 2 -> p
+            ? ((p, 1) -> number) == 0x0A { p + 1 -> p }
+            (p, 1) -> number -> kinds
+            true -> found
+            leave
+        }
+        ? not found { fail "this computer describes it in a way I don't know" }
+        +one = Switch(machine @ a)
+        ? one.get & 1 == 0 {
+            +ask = (facts + 48, 4) -> number
+            ? ask != 0 and ask <= 0xFFFF {
+                +button = Button(machine @ ask)
+                ((facts + 52, 1) -> number) -> u8 -> button.put
+                +until = machine.clock.ms + 1000
+                ?? one.get & 1 == 1 or machine.clock.ms > until
+            }
+        }
+        kinds << 10 | 0x2000 -> u16 -> one.put
+        ? b != 0 and b <= 0xFFFF {
+            +two = Switch(machine @ b)
+            kinds << 10 | 0x2000 -> u16 -> two.put
+        }
+        +wait_for = machine.clock.ms + 1000
+        ?? machine.clock.ms > wait_for
+        fail "it did not switch off, hold the power button"
+    }
+    again <- {
+        +reset = Button(machine @ 0xCF9)
+        2 -> reset.put
+        6 -> reset.put
+        +old = Button(machine @ 0x64)
+        0xFE -> old.put
+    }
+}
