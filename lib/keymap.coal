@@ -1,58 +1,71 @@
 // What the keys of a keyboard write. A Wayland desktop describes its layout in a long text, and this understands
 // the part of it that matters: Latin letters, signs, the third level with AltGr, and accents that wait for a letter.
 
-Named = (code:u32, name:text)
+<- text { contains }
+
+// The letter, and what Linux calls it: a number, or in older versions a name
+Named = (code:u32, sym:u32, name:text)
 names:Named = [
-    (32, "space"), (33, "exclam"), (34, "quotedbl"), (35, "numbersign"), (36, "dollar"), (37, "percent"),
-    (38, "ampersand"), (39, "apostrophe"), (40, "parenleft"), (41, "parenright"), (42, "asterisk"), (43, "plus"),
-    (44, "comma"), (45, "minus"), (46, "period"), (47, "slash"), (58, "colon"), (59, "semicolon"),
-    (60, "less"), (61, "equal"), (62, "greater"), (63, "question"), (64, "at"), (91, "bracketleft"),
-    (92, "backslash"), (93, "bracketright"), (94, "asciicircum"), (95, "underscore"), (96, "grave"), (123, "braceleft"),
-    (124, "bar"), (125, "braceright"), (126, "asciitilde"), (160, "nobreakspace"), (161, "exclamdown"), (162, "cent"),
-    (163, "sterling"), (164, "currency"), (165, "yen"), (166, "brokenbar"), (167, "section"), (168, "diaeresis"),
-    (169, "copyright"), (170, "ordfeminine"), (171, "guillemotleft"), (172, "notsign"), (173, "hyphen"), (174, "registered"),
-    (175, "macron"), (176, "degree"), (177, "plusminus"), (178, "twosuperior"), (179, "threesuperior"), (180, "acute"),
-    (181, "mu"), (182, "paragraph"), (183, "periodcentered"), (184, "cedilla"), (185, "onesuperior"), (186, "masculine"),
-    (187, "guillemotright"), (188, "onequarter"), (189, "onehalf"), (190, "threequarters"), (191, "questiondown"), (192, "Agrave"),
-    (193, "Aacute"), (194, "Acircumflex"), (195, "Atilde"), (196, "Adiaeresis"), (197, "Aring"), (198, "AE"),
-    (199, "Ccedilla"), (200, "Egrave"), (201, "Eacute"), (202, "Ecircumflex"), (203, "Ediaeresis"), (204, "Igrave"),
-    (205, "Iacute"), (206, "Icircumflex"), (207, "Idiaeresis"), (208, "ETH"), (209, "Ntilde"), (210, "Ograve"),
-    (211, "Oacute"), (212, "Ocircumflex"), (213, "Otilde"), (214, "Odiaeresis"), (215, "multiply"), (216, "Oslash"),
-    (217, "Ugrave"), (218, "Uacute"), (219, "Ucircumflex"), (220, "Udiaeresis"), (221, "Yacute"), (222, "THORN"),
-    (223, "ssharp"), (224, "agrave"), (225, "aacute"), (226, "acircumflex"), (227, "atilde"), (228, "adiaeresis"),
-    (229, "aring"), (230, "ae"), (231, "ccedilla"), (232, "egrave"), (233, "eacute"), (234, "ecircumflex"),
-    (235, "ediaeresis"), (236, "igrave"), (237, "iacute"), (238, "icircumflex"), (239, "idiaeresis"), (240, "eth"),
-    (241, "ntilde"), (242, "ograve"), (243, "oacute"), (244, "ocircumflex"), (245, "otilde"), (246, "odiaeresis"),
-    (247, "division"), (248, "oslash"), (249, "ugrave"), (250, "uacute"), (251, "ucircumflex"), (252, "udiaeresis"),
-    (253, "yacute"), (254, "thorn"), (255, "ydiaeresis"), (338, "OE"), (339, "oe"), (376, "Ydiaeresis"),
-    (8211, "endash"), (8212, "emdash"), (8216, "leftsinglequotemark"), (8217, "rightsinglequotemark"), (8218, "singlelowquotemark"), (8220, "leftdoublequotemark"),
-    (8221, "rightdoublequotemark"), (8222, "doublelowquotemark"), (8226, "enfilledcircbullet"), (8230, "ellipsis"), (8364, "EuroSign"), (8482, "trademark"),
-    (8592, "leftarrow"), (8593, "uparrow"), (8594, "rightarrow"), (8595, "downarrow"), (48, "KP_0"), (49, "KP_1"),
-    (50, "KP_2"), (51, "KP_3"), (52, "KP_4"), (53, "KP_5"), (54, "KP_6"), (55, "KP_7"),
-    (56, "KP_8"), (57, "KP_9"), (47, "KP_Divide"), (42, "KP_Multiply"), (45, "KP_Subtract"), (43, "KP_Add"),
-    (46, "KP_Decimal"), (44, "KP_Separator"), (61, "KP_Equal"), (768, "dead_grave"), (769, "dead_acute"), (770, "dead_circumflex"),
-    (771, "dead_tilde"), (776, "dead_diaeresis"), (778, "dead_abovering"), (807, "dead_cedilla"), (171, "guillemetleft"), (186, "ordmasculine"),
-    (187, "guillemetright"), (256, "Amacron"), (257, "amacron"), (258, "Abreve"), (259, "abreve"), (260, "Aogonek"),
-    (261, "aogonek"), (262, "Cacute"), (263, "cacute"), (264, "Ccircumflex"), (265, "ccircumflex"), (266, "Cabovedot"),
-    (267, "cabovedot"), (268, "Ccaron"), (269, "ccaron"), (270, "Dcaron"), (271, "dcaron"), (272, "Dstroke"),
-    (273, "dstroke"), (274, "Emacron"), (275, "emacron"), (278, "Eabovedot"), (279, "eabovedot"), (280, "Eogonek"),
-    (281, "eogonek"), (282, "Ecaron"), (283, "ecaron"), (284, "Gcircumflex"), (285, "gcircumflex"), (286, "Gbreve"),
-    (287, "gbreve"), (288, "Gabovedot"), (289, "gabovedot"), (290, "Gcedilla"), (291, "gcedilla"), (292, "Hcircumflex"),
-    (293, "hcircumflex"), (294, "Hstroke"), (295, "hstroke"), (296, "Itilde"), (297, "itilde"), (298, "Imacron"),
-    (299, "imacron"), (300, "Ibreve"), (301, "ibreve"), (302, "Iogonek"), (303, "iogonek"), (304, "Iabovedot"),
-    (305, "idotless"), (308, "Jcircumflex"), (309, "jcircumflex"), (310, "Kcedilla"), (311, "kcedilla"), (312, "kra"),
-    (313, "Lacute"), (314, "lacute"), (315, "Lcedilla"), (316, "lcedilla"), (317, "Lcaron"), (318, "lcaron"),
-    (321, "Lstroke"), (322, "lstroke"), (323, "Nacute"), (324, "nacute"), (325, "Ncedilla"), (326, "ncedilla"),
-    (327, "Ncaron"), (328, "ncaron"), (330, "ENG"), (331, "eng"), (332, "Omacron"), (333, "omacron"),
-    (336, "Odoubleacute"), (337, "odoubleacute"), (340, "Racute"), (341, "racute"), (342, "Rcedilla"), (343, "rcedilla"),
-    (344, "Rcaron"), (345, "rcaron"), (346, "Sacute"), (347, "sacute"), (348, "Scircumflex"), (349, "scircumflex"),
-    (350, "Scedilla"), (351, "scedilla"), (352, "Scaron"), (353, "scaron"), (354, "Tcedilla"), (355, "tcedilla"),
-    (356, "Tcaron"), (357, "tcaron"), (358, "Tslash"), (359, "tslash"), (360, "Utilde"), (361, "utilde"),
-    (362, "Umacron"), (363, "umacron"), (364, "Ubreve"), (365, "ubreve"), (366, "Uring"), (367, "uring"),
-    (368, "Udoubleacute"), (369, "udoubleacute"), (370, "Uogonek"), (371, "uogonek"), (372, "Wcircumflex"), (373, "wcircumflex"),
-    (374, "Ycircumflex"), (375, "ycircumflex"), (377, "Zacute"), (378, "zacute"), (379, "Zabovedot"), (380, "zabovedot"),
-    (381, "Zcaron"), (382, "zcaron"), (711, "caron"), (728, "breve"), (731, "ogonek"), (733, "doubleacute"),
-    (780, "dead_caron"), (775, "dead_abovedot"), (808, "dead_ogonek"), (774, "dead_breve"), (772, "dead_macron"), (779, "dead_doubleacute")
+    (32, 0x20, "space"), (33, 0x21, "exclam"), (34, 0x22, "quotedbl"), (35, 0x23, "numbersign"), (36, 0x24, "dollar"),
+    (37, 0x25, "percent"), (38, 0x26, "ampersand"), (39, 0x27, "apostrophe"), (40, 0x28, "parenleft"), (41, 0x29, "parenright"),
+    (42, 0x2a, "asterisk"), (43, 0x2b, "plus"), (44, 0x2c, "comma"), (45, 0x2d, "minus"), (46, 0x2e, "period"),
+    (47, 0x2f, "slash"), (58, 0x3a, "colon"), (59, 0x3b, "semicolon"), (60, 0x3c, "less"), (61, 0x3d, "equal"),
+    (62, 0x3e, "greater"), (63, 0x3f, "question"), (64, 0x40, "at"), (91, 0x5b, "bracketleft"), (92, 0x5c, "backslash"),
+    (93, 0x5d, "bracketright"), (94, 0x5e, "asciicircum"), (95, 0x5f, "underscore"), (96, 0x60, "grave"), (123, 0x7b, "braceleft"),
+    (124, 0x7c, "bar"), (125, 0x7d, "braceright"), (126, 0x7e, "asciitilde"), (160, 0xa0, "nobreakspace"), (161, 0xa1, "exclamdown"),
+    (162, 0xa2, "cent"), (163, 0xa3, "sterling"), (164, 0xa4, "currency"), (165, 0xa5, "yen"), (166, 0xa6, "brokenbar"),
+    (167, 0xa7, "section"), (168, 0xa8, "diaeresis"), (169, 0xa9, "copyright"), (170, 0xaa, "ordfeminine"), (171, 0xab, "guillemotleft"),
+    (172, 0xac, "notsign"), (173, 0xad, "hyphen"), (174, 0xae, "registered"), (175, 0xaf, "macron"), (176, 0xb0, "degree"),
+    (177, 0xb1, "plusminus"), (178, 0xb2, "twosuperior"), (179, 0xb3, "threesuperior"), (180, 0xb4, "acute"), (181, 0xb5, "mu"),
+    (182, 0xb6, "paragraph"), (183, 0xb7, "periodcentered"), (184, 0xb8, "cedilla"), (185, 0xb9, "onesuperior"), (186, 0xba, "masculine"),
+    (187, 0xbb, "guillemotright"), (188, 0xbc, "onequarter"), (189, 0xbd, "onehalf"), (190, 0xbe, "threequarters"), (191, 0xbf, "questiondown"),
+    (192, 0xc0, "Agrave"), (193, 0xc1, "Aacute"), (194, 0xc2, "Acircumflex"), (195, 0xc3, "Atilde"), (196, 0xc4, "Adiaeresis"),
+    (197, 0xc5, "Aring"), (198, 0xc6, "AE"), (199, 0xc7, "Ccedilla"), (200, 0xc8, "Egrave"), (201, 0xc9, "Eacute"),
+    (202, 0xca, "Ecircumflex"), (203, 0xcb, "Ediaeresis"), (204, 0xcc, "Igrave"), (205, 0xcd, "Iacute"), (206, 0xce, "Icircumflex"),
+    (207, 0xcf, "Idiaeresis"), (208, 0xd0, "ETH"), (209, 0xd1, "Ntilde"), (210, 0xd2, "Ograve"), (211, 0xd3, "Oacute"),
+    (212, 0xd4, "Ocircumflex"), (213, 0xd5, "Otilde"), (214, 0xd6, "Odiaeresis"), (215, 0xd7, "multiply"), (216, 0xd8, "Oslash"),
+    (217, 0xd9, "Ugrave"), (218, 0xda, "Uacute"), (219, 0xdb, "Ucircumflex"), (220, 0xdc, "Udiaeresis"), (221, 0xdd, "Yacute"),
+    (222, 0xde, "THORN"), (223, 0xdf, "ssharp"), (224, 0xe0, "agrave"), (225, 0xe1, "aacute"), (226, 0xe2, "acircumflex"),
+    (227, 0xe3, "atilde"), (228, 0xe4, "adiaeresis"), (229, 0xe5, "aring"), (230, 0xe6, "ae"), (231, 0xe7, "ccedilla"),
+    (232, 0xe8, "egrave"), (233, 0xe9, "eacute"), (234, 0xea, "ecircumflex"), (235, 0xeb, "ediaeresis"), (236, 0xec, "igrave"),
+    (237, 0xed, "iacute"), (238, 0xee, "icircumflex"), (239, 0xef, "idiaeresis"), (240, 0xf0, "eth"), (241, 0xf1, "ntilde"),
+    (242, 0xf2, "ograve"), (243, 0xf3, "oacute"), (244, 0xf4, "ocircumflex"), (245, 0xf5, "otilde"), (246, 0xf6, "odiaeresis"),
+    (247, 0xf7, "division"), (248, 0xf8, "oslash"), (249, 0xf9, "ugrave"), (250, 0xfa, "uacute"), (251, 0xfb, "ucircumflex"),
+    (252, 0xfc, "udiaeresis"), (253, 0xfd, "yacute"), (254, 0xfe, "thorn"), (255, 0xff, "ydiaeresis"), (338, 0x13bc, "OE"),
+    (339, 0x13bd, "oe"), (376, 0x13be, "Ydiaeresis"), (8211, 0xaaa, "endash"), (8212, 0xaa9, "emdash"), (8216, 0xad0, "leftsinglequotemark"),
+    (8217, 0xad1, "rightsinglequotemark"), (8218, 0xafd, "singlelowquotemark"), (8220, 0xad2, "leftdoublequotemark"), (8221, 0xad3, "rightdoublequotemark"), (8222, 0xafe, "doublelowquotemark"),
+    (8226, 0xae6, "enfilledcircbullet"), (8230, 0xaae, "ellipsis"), (8364, 0x20ac, "EuroSign"), (8482, 0xac9, "trademark"), (8592, 0x8fb, "leftarrow"),
+    (8593, 0x8fc, "uparrow"), (8594, 0x8fd, "rightarrow"), (8595, 0x8fe, "downarrow"), (48, 0xffb0, "KP_0"), (49, 0xffb1, "KP_1"),
+    (50, 0xffb2, "KP_2"), (51, 0xffb3, "KP_3"), (52, 0xffb4, "KP_4"), (53, 0xffb5, "KP_5"), (54, 0xffb6, "KP_6"),
+    (55, 0xffb7, "KP_7"), (56, 0xffb8, "KP_8"), (57, 0xffb9, "KP_9"), (47, 0xffaf, "KP_Divide"), (42, 0xffaa, "KP_Multiply"),
+    (45, 0xffad, "KP_Subtract"), (43, 0xffab, "KP_Add"), (46, 0xffae, "KP_Decimal"), (44, 0xffac, "KP_Separator"), (61, 0xffbd, "KP_Equal"),
+    (768, 0xfe50, "dead_grave"), (769, 0xfe51, "dead_acute"), (770, 0xfe52, "dead_circumflex"), (771, 0xfe53, "dead_tilde"), (776, 0xfe57, "dead_diaeresis"),
+    (778, 0xfe58, "dead_abovering"), (807, 0xfe5b, "dead_cedilla"), (171, 0xab, "guillemetleft"), (186, 0xba, "ordmasculine"), (187, 0xbb, "guillemetright"),
+    (256, 0x3c0, "Amacron"), (257, 0x3e0, "amacron"), (258, 0x1c3, "Abreve"), (259, 0x1e3, "abreve"), (260, 0x1a1, "Aogonek"),
+    (261, 0x1b1, "aogonek"), (262, 0x1c6, "Cacute"), (263, 0x1e6, "cacute"), (264, 0x2c6, "Ccircumflex"), (265, 0x2e6, "ccircumflex"),
+    (266, 0x2c5, "Cabovedot"), (267, 0x2e5, "cabovedot"), (268, 0x1c8, "Ccaron"), (269, 0x1e8, "ccaron"), (270, 0x1cf, "Dcaron"),
+    (271, 0x1ef, "dcaron"), (272, 0x1d0, "Dstroke"), (273, 0x1f0, "dstroke"), (274, 0x3aa, "Emacron"), (275, 0x3ba, "emacron"),
+    (278, 0x3cc, "Eabovedot"), (279, 0x3ec, "eabovedot"), (280, 0x1ca, "Eogonek"), (281, 0x1ea, "eogonek"), (282, 0x1cc, "Ecaron"),
+    (283, 0x1ec, "ecaron"), (284, 0x2d8, "Gcircumflex"), (285, 0x2f8, "gcircumflex"), (286, 0x2ab, "Gbreve"), (287, 0x2bb, "gbreve"),
+    (288, 0x2d5, "Gabovedot"), (289, 0x2f5, "gabovedot"), (290, 0x3ab, "Gcedilla"), (291, 0x3bb, "gcedilla"), (292, 0x2a6, "Hcircumflex"),
+    (293, 0x2b6, "hcircumflex"), (294, 0x2a1, "Hstroke"), (295, 0x2b1, "hstroke"), (296, 0x3a5, "Itilde"), (297, 0x3b5, "itilde"),
+    (298, 0x3cf, "Imacron"), (299, 0x3ef, "imacron"), (300, 0x100012c, "Ibreve"), (301, 0x100012d, "ibreve"), (302, 0x3c7, "Iogonek"),
+    (303, 0x3e7, "iogonek"), (304, 0x2a9, "Iabovedot"), (305, 0x2b9, "idotless"), (308, 0x2ac, "Jcircumflex"), (309, 0x2bc, "jcircumflex"),
+    (310, 0x3d3, "Kcedilla"), (311, 0x3f3, "kcedilla"), (312, 0x3a2, "kra"), (313, 0x1c5, "Lacute"), (314, 0x1e5, "lacute"),
+    (315, 0x3a6, "Lcedilla"), (316, 0x3b6, "lcedilla"), (317, 0x1a5, "Lcaron"), (318, 0x1b5, "lcaron"), (321, 0x1a3, "Lstroke"),
+    (322, 0x1b3, "lstroke"), (323, 0x1d1, "Nacute"), (324, 0x1f1, "nacute"), (325, 0x3d1, "Ncedilla"), (326, 0x3f1, "ncedilla"),
+    (327, 0x1d2, "Ncaron"), (328, 0x1f2, "ncaron"), (330, 0x3bd, "ENG"), (331, 0x3bf, "eng"), (332, 0x3d2, "Omacron"),
+    (333, 0x3f2, "omacron"), (336, 0x1d5, "Odoubleacute"), (337, 0x1f5, "odoubleacute"), (340, 0x1c0, "Racute"), (341, 0x1e0, "racute"),
+    (342, 0x3a3, "Rcedilla"), (343, 0x3b3, "rcedilla"), (344, 0x1d8, "Rcaron"), (345, 0x1f8, "rcaron"), (346, 0x1a6, "Sacute"),
+    (347, 0x1b6, "sacute"), (348, 0x2de, "Scircumflex"), (349, 0x2fe, "scircumflex"), (350, 0x1aa, "Scedilla"), (351, 0x1ba, "scedilla"),
+    (352, 0x1a9, "Scaron"), (353, 0x1b9, "scaron"), (354, 0x1de, "Tcedilla"), (355, 0x1fe, "tcedilla"), (356, 0x1ab, "Tcaron"),
+    (357, 0x1bb, "tcaron"), (358, 0x3ac, "Tslash"), (359, 0x3bc, "tslash"), (360, 0x3dd, "Utilde"), (361, 0x3fd, "utilde"),
+    (362, 0x3de, "Umacron"), (363, 0x3fe, "umacron"), (364, 0x2dd, "Ubreve"), (365, 0x2fd, "ubreve"), (366, 0x1d9, "Uring"),
+    (367, 0x1f9, "uring"), (368, 0x1db, "Udoubleacute"), (369, 0x1fb, "udoubleacute"), (370, 0x3d9, "Uogonek"), (371, 0x3f9, "uogonek"),
+    (372, 0x1000174, "Wcircumflex"), (373, 0x1000175, "wcircumflex"), (374, 0x1000176, "Ycircumflex"), (375, 0x1000177, "ycircumflex"), (377, 0x1ac, "Zacute"),
+    (378, 0x1bc, "zacute"), (379, 0x1af, "Zabovedot"), (380, 0x1bf, "zabovedot"), (381, 0x1ae, "Zcaron"), (382, 0x1be, "zcaron"),
+    (711, 0x1b7, "caron"), (728, 0x1a2, "breve"), (731, 0x1b2, "ogonek"), (733, 0x1bd, "doubleacute"), (780, 0xfe5a, "dead_caron"),
+    (775, 0xfe56, "dead_abovedot"), (808, 0xfe5c, "dead_ogonek"), (774, 0xfe55, "dead_breve"), (772, 0xfe54, "dead_macron"), (779, 0xfe59, "dead_doubleacute")
 ]
 
 // An accent, the letter behind it, and what they are together
@@ -103,8 +116,12 @@ meaning <- name:text -> code:u32 {
             }
             sum * 16 + d -> sum
         }
-        // 0x1001E9E is U1E9E, everything else with 0x is something without a letter
-        ? all and from == 2 { sum >= 0x1000100 and sum <= 0x110FFFF ? sum - 0x1000000 ! 0 -> sum }
+        // 0x1001E9E is U1E9E, small numbers are the letter itself, and the others are known or have none
+        ? all and from == 2 {
+            +sym = sum
+            sum >= 0x1000100 and sum <= 0x110FFFF ? sum - 0x1000000 ! sum >= 0x20 and sum < 0x7F or sum >= 0xA0 and sum <= 0xFF ? sum ! 0 -> sum
+            ? sum == 0 { *n : names { ? n.sym == sym { n.code -> sum } } }
+        }
         ? all and sum <= 0x10FFFF {
             sum -> u32 -> code
             done
@@ -133,6 +150,8 @@ is_mark <- letter:u32 = letter >= 0x300 and letter < 0x370
 
 // The whole keyboard: the layout -> keymap.read, then (key, modifiers, group) -> keymap.letter
 #Keymap() {
+    // Whether shift turns number lock around
+    +pad_turns = true
     // 256 keys, up to 4 layouts, up to 4 levels: alone, with shift, with AltGr, with both
     +letters:u32[4096] = 0
     // The short name of every key, up to 4 letters of it
@@ -147,6 +166,7 @@ is_mark <- letter:u32 = letter >= 0x300 and letter < 0x370
     }
     read <- text {
         0 -> groups
+        true -> pad_turns
         *i : 4096 { 0 -> letters[i] }
         *i : 256 { 0 -> names_of[i] }
         +at = 0
@@ -161,6 +181,12 @@ is_mark <- letter:u32 = letter >= 0x300 and letter < 0x370
             // What stands in quotes only is for people
             ? c == '"' {
                 at + 1 -> at
+                // Except how the number pad works: the first thing behind its name are the keys that change it
+                ? at + 7 < text.length and text[at..at + 7] == "KEYPAD\"" {
+                    +to = at
+                    * to < text.length and text[to] != ';' { to + 1 -> to }
+                    (text[at..to], "Shift") -> contains -> pad_turns
+                }
                 * at < text.length and text[at] != '"' { at + 1 -> at }
                 at + 1 -> at
                 next
@@ -240,7 +266,11 @@ is_mark <- letter:u32 = letter >= 0x300 and letter < 0x370
         // Caps lock only is for letters that have a big one, and number lock for keys that write nothing without it
         +has_case = (low >= 'a' and low <= 'z' and low - 32 == up) or (low >= 0xE0 and low < 0xFF and low != 0xF7 and low - 32 == up)
         ? held & 2 == 2 and has_case and not third { not shift -> shift }
-        ? held & 16 == 16 and low == 0 and up != 0 { not shift -> shift }
+        ? low == 0 and up != 0 {
+            +numbers = held & 16 == 16
+            // In newer layouts, shift does nothing there
+            ? numbers or not pad_turns { (pad_turns ? not shift ! numbers) -> shift }
+        }
         +got = letters[base + (shift ? 1 ! 0) + (third ? 2 ! 0)]
         // Many keys only have one level
         ? got == 0 and shift and not third and up == 0 { low -> got }
@@ -268,6 +298,8 @@ is_mark <- letter:u32 = letter >= 0x300 and letter < 0x370
 test "names of letters" {
     must ("q" -> meaning) == 'q' and ("adiaeresis" -> meaning) == 0xE4 and ("U1E9E" -> meaning) == 0x1E9E
     must ("0x1001e9e" -> meaning) == 0x1E9E and ("Escape" -> meaning) == 0 and ("Up" -> meaning) == 0
+    must ("0x65" -> meaning) == 'e' and ("0xe4" -> meaning) == 0xE4 and ("0x20ac" -> meaning) == 0x20AC and ("0xff1b" -> meaning) == 0
+    must ("0xfe52" -> meaning) == ("dead_circumflex" -> meaning) and ("0xffb7" -> meaning) == '7' and ("0x1b1" -> meaning) == 0x105
     must ("KP_7" -> meaning) == '7' and ("EuroSign" -> meaning) == 0x20AC
 }
 
