@@ -6,8 +6,8 @@ pub const VERSION: str = "0.2"
 const USAGE: str = r#"coal run FILE [ARGS...]     build it and run it; a kernel runs 3 seconds in QEMU, or say how many
 coal open FILE              boot a kernel in a window you can type in
 coal test FILE              run the tests in it
-coal build FILE [-o OUT]    make a Linux program or a kernel
-coal image FILE [-o OUT]    make a disk image with the kernel for a USB stick (BIOS)
+coal build FILE [-o OUT]    make a Linux program or a kernel; --any: for every 64-bit PC, not just this one
+coal image FILE [-o OUT]    make a disk image with the kernel for a USB stick; --with DIR puts files on it
 coal check FILE             only look for mistakes
 coal fmt FILE...            tidy up the indentation
 coal new NAME [kernel]      start a new project in a folder
@@ -86,15 +86,15 @@ fn prove(p: Program, obj: str) -> Map<str, u64>
     frames
 }
 
-/// Builds a normal Linux program for this very computer.
-fn build_linux(p: Program, out: str)
+/// Builds a normal Linux program for this very computer, or for any 64-bit one.
+fn build_linux(p: Program, out: str, any: bool)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
     let dir = "$out.parts"
     std.sys.Fs.make_dir_all(dir)?
     std.sys.write_text("$dir/main.ll", p.ir)?
     // Without a C library around it, tightly packed code can put a hot loop at a slow address.
     // Clang leaves loops alone when it tunes for some processors, although unrolling them is faster there, too.
-    let _ = tool(["clang", "-O3", "-march=native", "-falign-loops=64", "-mllvm", "-unroll-allow-partial", "-mllvm", "-unroll-runtime",
+    let _ = tool(["clang", "-O3", if any { "-march=x86-64" } else { "-march=native" }, "-falign-loops=64", "-mllvm", "-unroll-allow-partial", "-mllvm", "-unroll-runtime",
         "-fstack-size-section", "-Wno-override-module", "-c", "$dir/main.ll", "-o", "$dir/main.o"])?
     let _ = prove(p, "$dir/main.o")?
     let _ = tool(["ld.lld", "-static", "--gc-sections", "-z", "noseparate-code", "--build-id=none",
@@ -130,28 +130,50 @@ fn build_kernel(p: Program, out: str) -> u64
     most
 }
 
-/// Puts the kernel at `elf` behind a boot sector.
-fn build_image(elf: str, out: str)
+/// The way the firmware wants its text: two bytes per letter.
+fn wide(text: str) -> str {
+    let out = ".word "
+    for i in 0..text.len() { out.push("${text.byte(i)}, ") }
+    "${out}13, 10, 0"
+}
+
+/// Assembles `asm` and answers the plain bytes.
+fn flat(dir: str, name: str, asm: str, at: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed } {
+    std.sys.write_text("$dir/$name.S", asm)?
+    let _ = tool(["clang", "--target=x86_64-unknown-none-elf", "-c", "$dir/$name.S", "-o", "$dir/$name.o"])?
+    let _ = tool(["ld.lld", "-Ttext", at.clone(), "--oformat", "binary", "$dir/$name.o", "-o", "$dir/$name.bin"])?
+    std.sys.Fs.read("$dir/$name.bin")?
+}
+
+/// Puts the kernel at `elf` behind a boot sector, and next to it a file system if it wants to draw.
+fn build_image(elf: str, out: str, draws: bool, with: Option<str>)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
     let dir = "$out.parts"
     std.sys.Fs.make_dir_all(dir)?
     let _ = tool(["llvm-objcopy", "-O", "binary", elf.clone(), "$dir/kernel.bin"])?
     let kernel = std.sys.Fs.read("$dir/kernel.bin")?
-    let sectors = (kernel.len() + 511) / 512
+    let sectors = (kernel.len() + 511) / 512 + 2
     // The BIOS loads to 0x10000 and up, and its own things start at 0x9FC00.
-    if sectors > 1024 { fail Bad { pos: 0, msg: "the kernel has ${kernel.len()} bytes, but a boot sector can only load 524288" } }
-    let head = tool(["llvm-readobj", "--file-headers", elf.clone()])?
-    let entry = ""
-    for line in head.lines() { if line.trim().starts_with("Entry: ") { entry = line.trim()[7..line.trim().len()].clone() } }
-    std.sys.write_text("$dir/disk.S", DISK_ASM.replace("SECTORS", "$sectors").replace("ENTRY", entry))?
-    let _ = tool(["clang", "--target=x86_64-unknown-none-elf", "-c", "$dir/disk.S", "-o", "$dir/disk.o"])?
-    let _ = tool(["ld.lld", "-Ttext", "0x7C00", "--oformat", "binary", "$dir/disk.o", "-o", "$dir/disk.bin"])?
-    let image = std.sys.Fs.read("$dir/disk.bin")?
+    if sectors > 1024 { fail Bad { pos: 0, msg: "the kernel has ${kernel.len()} bytes, but a boot sector can only load 523264" } }
+    let parts = if draws { PART_SECTORS } else { 2048 }
+    let image = flat(dir, "disk", DISK_ASM.replace("SECTORS", "$sectors").replace("PARTITION", "$parts"), "0x7C00")?
     if image.len() != 512 { fail ToolFailed { tool: "ld.lld", text: "the boot sector has ${image.len()} bytes instead of 512\n" } }
+    let stage = flat(dir, "stage", STAGE_ASM.replace("SECTORS", "$sectors").replace(".if GRAPHICS", if draws { ".if 1" } else { ".if 0" }), "0")?
+    for b in stage { image.push(b) }
     for b in kernel { image.push(b) }
-    // Some computers ignore very small disks.
-    while image.len() < 1048576 { image.push(0) }
+    while image.len() < PART_START * 512 { image.push(0) }
+    if draws {
+        let asm = EFI_ASM.replace("KERNEL", "$dir/kernel.bin").replace("NO_MEMORY", wide("Coal: there is not enough memory"))
+            .replace("NO_MAP", wide("Coal: the firmware does not let go")).replace("TAKEN", wide("Coal: something else is at 1 MB of memory"))
+        let efi = flat(dir, "efi", asm, "0")?
+        for b in file_system(efi, with)? { image.push(b) }
+    }
     std.sys.Fs.write(out, image)?
+    // The rest is empty, and does not even take room here.
+    let fd = std.sys.Fs.open(out, .ReadWrite)?
+    let grown = try { std.sys.Fs.truncate(fd, (PART_START + parts) * 512)?; true } catch { _ => false }
+    std.sys.Fs.close(move fd)?
+    if !grown { fail ToolFailed { tool: "coal", text: "the disk is too full for $out\n" } }
     std.sys.Fs.remove_tree(dir)?
 }
 
@@ -249,12 +271,25 @@ fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
     let out = if p.linux { base.clone() } else { "$base.elf" }
     if verb == "test" { out = "$file.test" }
     if verb == "image" { out = "$base.img" }
-    if (verb == "build" || verb == "image") && args.len() == 4 && args[2] == "-o" { out = args[3].clone() }
+    let with: Option<str> = .None
+    let any = false
+    if verb == "build" || verb == "image" {
+        let i: u64 = 2
+        while i < args.len() {
+            let more = i + 1 < args.len()
+            if args[i] == "-o" && more { out = args[i + 1].clone() }
+            else if args[i] == "--with" && more && verb == "image" { with = .Some(args[i + 1].clone()) }
+            else if args[i] == "--any" && verb == "build" { any = true; i -= 1 }
+            else { fail Bad { pos: 0, msg: "I don't know what ${args[i]} means here" } }
+            i += 2
+        }
+    }
+    if with.is_some() && !p.draws { fail Bad { pos: 0, msg: "files need a kernel that uses machine.info, only that gets a file system" } }
     if verb == "image" || verb == "open" {
         if p.linux { fail Bad { pos: 0, msg: "this is a Linux program, only a #Kernel can start on its own" } }
     }
     if p.linux {
-        build_linux(p, out)?
+        build_linux(p, out, any)?
         if verb == "build" {
             std.sys.Stdio.eprintln("built $out")
             return 0
@@ -270,7 +305,7 @@ fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
     let elf = if verb == "image" { "$out.elf" } else { out.clone() }
     let most = build_kernel(p, elf)?
     if verb == "image" {
-        build_image(elf, out)?
+        build_image(elf, out, p.draws, with)?
         std.sys.Fs.remove(elf)?
     }
     std.sys.Stdio.eprintln("built $out, stack proven: at most $most of ${stack_for(most)} bytes")

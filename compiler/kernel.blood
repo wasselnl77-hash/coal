@@ -2,13 +2,128 @@
 /// processor refuses to do. Interrupts only wake the processor up, they never run anybody's code.
 namespace coal
 
-pub const KERNEL_CALLS: [(str, str); 3] = [("kernel_main", "coal.trap"), ("coal.trap", "coal.stop"), ("kernel_main", "coal.move")]
+pub const KERNEL_CALLS: [(str, str); 7] = [("kernel_main", "coal.trap"), ("coal.trap", "coal.stop"), ("kernel_main", "coal.move"),
+    ("kernel_main", "coal.reach"), ("kernel_main", "coal.knock"), ("coal.reach", "coal.map"), ("coal.map", "coal.stop")]
 
 /// Ticks per second of the kernel's clock.
 pub const TICKS: u64 = 250
 
 pub const KERNEL_RUNTIME: str = r#"@__image_end = external global i8
 @coal.ticks = external global i64
+@coal.guest = external global i8
+@coal.info = external global i8
+@__pt_start = external global i64
+@__pool = external global i8
+@coal.pool.used = internal global i64 0
+declare i64 @coal.enter()
+
+@coal.map.full = private constant [52 x i8] c"the processor stopped: too many far apart addresses\0A"
+
+; Makes memory reachable at its own address, in steps of 2 MB. What is there already stays as it is.
+define void @coal.map(i64 %at, i64 %bytes, i64 %flags) noinline ATTRS {
+entry:
+  %first = and i64 %at, -2097152
+  %last = add i64 %at, %bytes
+  br label %next
+next:
+  %p = phi i64 [ %first, %entry ], [ %p2, %done ]
+  %more = icmp ult i64 %p, %last
+  br i1 %more, label %walk, label %out
+walk:
+  %s4 = lshr i64 %p, 39
+  %i4 = and i64 %s4, 511
+  %e4 = getelementptr i64, ptr @__pt_start, i64 %i4
+  %l3 = call i64 @coal.map.table(ptr %e4)
+  %t3 = inttoptr i64 %l3 to ptr
+  %s3 = lshr i64 %p, 30
+  %i3 = and i64 %s3, 511
+  %e3 = getelementptr i64, ptr %t3, i64 %i3
+  %l2 = call i64 @coal.map.table(ptr %e3)
+  %t2 = inttoptr i64 %l2 to ptr
+  %s2 = lshr i64 %p, 21
+  %i2 = and i64 %s2, 511
+  %e2 = getelementptr i64, ptr %t2, i64 %i2
+  %old = load volatile i64, ptr %e2
+  %empty = icmp eq i64 %old, 0
+  br i1 %empty, label %fill, label %done
+fill:
+  %a = or i64 %p, 131
+  %b = or i64 %a, %flags
+  store volatile i64 %b, ptr %e2
+  br label %done
+done:
+  %p2 = add i64 %p, 2097152
+  br label %next
+out:
+  ret void
+}
+
+define internal i64 @coal.map.table(ptr %entry) alwaysinline ATTRS {
+  %old = load volatile i64, ptr %entry
+  %empty = icmp eq i64 %old, 0
+  br i1 %empty, label %make, label %have
+have:
+  %a = and i64 %old, 4503599627366400
+  ret i64 %a
+make:
+  %used = load i64, ptr @coal.pool.used
+  %full = icmp uge i64 %used, 32768
+  br i1 %full, label %stop, label %take
+stop:
+  call void @coal.stop(ptr @coal.map.full, i64 52)
+  unreachable
+take:
+  %u2 = add i64 %used, 4096
+  store i64 %u2, ptr @coal.pool.used
+  %pool = ptrtoint ptr @__pool to i64
+  %t = add i64 %pool, %used
+  %e = or i64 %t, 3
+  store volatile i64 %e, ptr %entry
+  ret i64 %t
+}
+
+; Whether a place may lie at this memory: anywhere but inside the kernel. Makes it reachable, too.
+define internal i1 @coal.reach(i64 %at, i64 %bytes) noinline ATTRS {
+  %last = add i64 %at, %bytes
+  %image = ptrtoint ptr @__image_end to i64
+  %below = icmp ule i64 %last, 1048576
+  %above = icmp uge i64 %at, %image
+  %out = or i1 %below, %above
+  %g1 = icmp uge i64 %at, 1052672
+  %g2 = icmp ule i64 %last, 1054720
+  %gate = and i1 %g1, %g2
+  %free = or i1 %out, %gate
+  %low = icmp ult i64 %last, 281474976710656
+  %order = icmp ule i64 %at, %last
+  %x = and i1 %free, %low
+  %ok = and i1 %x, %order
+  br i1 %ok, label %good, label %bad
+good:
+  call void @coal.map(i64 %at, i64 %bytes, i64 0)
+  ret i1 true
+bad:
+  ret i1 false
+}
+
+; Whether these ports are free: not beyond the end, and not the ones of the interrupt chips and the timer.
+define internal i1 @coal.knock(i64 %lo, i64 %hi) noinline ATTRS {
+  %a1 = icmp ugt i64 %lo, 33
+  %a2 = icmp ult i64 %hi, 32
+  %a = or i1 %a1, %a2
+  %b1 = icmp ugt i64 %lo, 65
+  %b2 = icmp ult i64 %hi, 64
+  %b = or i1 %b1, %b2
+  %c1 = icmp ugt i64 %lo, 161
+  %c2 = icmp ult i64 %hi, 160
+  %c = or i1 %c1, %c2
+  %d1 = icmp ult i64 %hi, 65536
+  %d2 = icmp ule i64 %lo, %hi
+  %d = and i1 %d1, %d2
+  %x = and i1 %a, %b
+  %y = and i1 %c, %d
+  %ok = and i1 %x, %y
+  ret i1 %ok
+}
 
 ; Says over the first serial port and in the top line of the screen what went wrong, then halts for good.
 define internal void @coal.stop(ptr %where, i64 %len) noinline cold ATTRS {

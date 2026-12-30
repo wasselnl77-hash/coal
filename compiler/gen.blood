@@ -406,10 +406,19 @@ fn Cg.make(mut g: Cg, mut f: Fx, name: str, node: u64, dest: str, b: u64) -> Loc
                 a = f.let("extractvalue { ptr, i32 } $got, 1")
                 local.opened = a.clone()
             } else {
-                if !(v.ty is .Lit) { bad<()>(arg_pos, "the address has to be a number written in the code")? }
+                if !(v.ty is .Lit) {
+                    if want is .File { bad<()>(arg_pos, "the number of a file has to be written in the code")? }
+                    a = g.found(mut f, v, b, want, arg_pos)?
+                    args.push(", ${ir_ty(want)} $a")
+                    continue
+                }
                 let (lo, hi) = g.covers(b, v.num, arg_pos)?
                 if want is .Port && hi > 0xFFFF { bad<()>(arg_pos, "ports end at 0xFFFF")? }
-                if want is .Memory && hi > 0x3FFFFFFF { bad<()>(arg_pos, "memory ends at 1 GB for now, 0x3FFFFFFF")? }
+                if want is .Memory && hi > 0xFFFFFFFFFFFF { bad<()>(arg_pos, "memory ends at 0xFFFFFFFFFFFF")? }
+                if want is .Memory && (hi > 0x3FFFFFFF || (hi >= 0x100000 && lo < 0x4000000)) {
+                    // Out of what is always reachable, or where the kernel may lie: that is looked at when it runs.
+                    let _ = g.found(mut f, v, b, want, arg_pos)?
+                }
                 if want is .File && hi > 0x7FFFFFFF { bad<()>(arg_pos, "file numbers end at 0x7FFFFFFF")? }
                 if want is .Port && ((lo <= 0x21 && hi >= 0x20) || (lo <= 0x41 && hi >= 0x40) || (lo <= 0xA1 && hi >= 0xA0)) {
                     bad<()>(arg_pos, "these ports run the clock and wake the processor, use machine.clock instead")?
@@ -443,6 +452,10 @@ fn Cg.make(mut g: Cg, mut f: Fx, name: str, node: u64, dest: str, b: u64) -> Loc
             if local.uses.contains(arg_name) { bad<()>(arg_pos, "$made gets $arg_name twice")? }
             local.uses.push(arg_name)
             a = ptr
+        } else if want is .Machine {
+            let is_machine = g.ast.nodes[arg].kind is .Name && f.find(g.ast.nodes[arg].text) is .Some(i) && f.scope[i].ty is .Machine
+            if !is_machine { bad<()>(arg_pos, "$made needs the machine itself")? }
+            a = "null"
         } else if want is .Linux {
             let is_linux = g.ast.nodes[arg].kind is .Name && f.find(g.ast.nodes[arg].text) is .Some(i) && f.scope[i].ty is .Linux
             if !is_linux { bad<()>(arg_pos, "$made needs linux")? }
@@ -463,6 +476,29 @@ fn Cg.make(mut g: Cg, mut f: Fx, name: str, node: u64, dest: str, b: u64) -> Loc
     let _ = g.call(mut f, c, args, pos)?
     for i in given { f.scope[i].name = "=> ${f.scope[i].name}" }
     local
+}
+
+/// An address that is only known when the kernel runs: it is checked then, and made reachable.
+fn Cg.found(mut g: Cg, mut f: Fx, v: Val, b: u64, want: Ty, pos: u64) -> str fails { Bad } {
+    let (lo, hi) = g.covers(b, 0, pos)?
+    let x = g.fit(mut f, v, .Int(64), pos)?
+    let from = f.let("add i64 ${x.a}, $lo")
+    let ok = ""
+    if want is .Port {
+        let to = f.let("add i64 ${x.a}, $hi")
+        ok = f.let("call i1 @coal.knock(i64 $from, i64 $to)")
+        g.calls.push((f.name.clone(), "coal.knock"))
+    } else {
+        ok = f.let("call i1 @coal.reach(i64 $from, i64 ${hi - lo + 1})")
+        g.calls.push((f.name.clone(), "coal.reach"))
+    }
+    let good = f.label("free")
+    let out = f.label("taken")
+    f.put("br i1 $ok, label %$good, label %$out")
+    f.start(out)
+    g.stop(mut f, if want is .Port { "these ports do not exist or belong to the kernel" } else { "this memory belongs to the kernel or cannot exist" }, pos)
+    f.start(good)
+    if want is .Port { f.let("trunc i64 ${x.a} to i16") } else { x.a.clone() }
 }
 
 /// Which blueprint a `Make` node means.
@@ -660,6 +696,13 @@ fn Cg.send(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
             if asked && through != "" { f.mark(through, true) }
         },
         .Local(i) => g.send_local(mut f, value, i, to, asked, soon)?,
+        .Row(b, reg) => {
+            if asked { bad<()>(pos, "memory gets everything right away, use ->")? }
+            let r = g.register(mut f, b, "%self", reg, .None, pos, true)?
+            if r.readable { bad<()>(pos, "$reg can only be read, its arrow is <-")? }
+            let base = f.let("inttoptr i64 ${r.base} to ptr")
+            g.copy_to(mut f, value, base, r.count, to)?
+        },
     }
 }
 
@@ -720,13 +763,19 @@ fn Cg.send_local(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64, asked: bool,
 /// `text -> line[a..b]` needs exactly that much text, `text -> line[a..]` only that it fits.
 fn Cg.copy_in(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64) fails { Bad } {
     let pos = g.ast.nodes[to].pos
-    let kids = g.ast.nodes[to].kids.clone()
     if f.scope[i].ty != Ty.Int(8) { bad<()>(pos, "text only fits into an array of u8")? }
+    let base = f.scope[i].a.clone()
+    g.copy_to(mut f, value, base, f.scope[i].count, to)?
+}
+
+/// The same for any row of `count` bytes at `base`.
+fn Cg.copy_to(mut g: Cg, mut f: Fx, value: u64, base: str, count: u64, to: u64) fails { Bad } {
+    let pos = g.ast.nodes[to].pos
+    let kids = g.ast.nodes[to].kids.clone()
     let v = g.expr(mut f, value)?
     let x = g.fit(mut f, v, .Text, pos)?
-    let base = f.scope[i].a.clone()
     let to_end: Option<u64> = if kids.len() > 1 { .Some(kids[1]) } else { .None }
-    let (at, room) = g.cut(mut f, base, "${f.scope[i].count}", kids[0], to_end, pos)?
+    let (at, room) = g.cut(mut f, base, "$count", kids[0], to_end, pos)?
     let ok = f.let("icmp ${if to_end.is_some() { "eq" } else { "ule" }} i64 ${x.b}, $room")
     let good = f.label("fits")
     let out = f.label("toolong")
@@ -1314,7 +1363,7 @@ fn Cg.catch_block(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
 
 fn Cg.need_local(g: Cg, mut f: Fx, name: str, ty: Ty, a: str, b: str, pos: u64) fails { Bad } {
     if f.find(name).is_some() { bad<()>(pos, "$name is needed twice")? }
-    let role: Role = if ty is .Place(_) { .Place } else if ty is .Linux { .Machine } else { .Value }
+    let role: Role = if ty is .Place(_) { .Place } else if ty is .Linux | .Machine { .Machine } else { .Value }
     f.scope.push(Local { name: name.clone(), role, ty, a: a.clone(), b: b.clone(), fixed: true })
 }
 
@@ -1509,5 +1558,5 @@ pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false) -> Pro
         ir.push(KERNEL_RUNTIME.replace("ATTRS", KERNEL_ATTRS))
         for c in KERNEL_CALLS { g.calls.push((c.0.clone(), c.1.clone())) }
     }
-    Program { ir, calls: std.mem.take(mut g.calls), limits: std.mem.take(mut g.limits), linux: g.linux }
+    Program { ir, calls: std.mem.take(mut g.calls), limits: std.mem.take(mut g.limits), linux: g.linux, draws: !g.linux && g.out.contains("@coal.info") }
 }

@@ -129,6 +129,8 @@ enum Dest {
     Calc(u64)
     Cast(Ty)
     Local(u64)
+    /// A piece of a row of registers of the place itself: blueprint, register.
+    Row(u64, str)
 }
 
 pub struct Limit {
@@ -145,6 +147,8 @@ pub struct Program {
     pub limits: Vec<Limit>
     /// A Linux program instead of a kernel.
     pub linux: bool
+    /// A kernel that asked for `machine.info` wants a screen to draw on, and can start with UEFI.
+    pub draws: bool = false
 }
 
 fn bad<T>(pos: u64, msg: str) -> T fails { Bad } { fail Bad { pos, msg: msg.clone() } }

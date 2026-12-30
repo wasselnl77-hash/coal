@@ -1,4 +1,5 @@
-/// What runs before the kernel: 32-bit entry (PVH), identity map of the first 1 GiB, 64-bit mode.
+/// What runs before the kernel. Whoever loads it, everything meets at `_boot`: 32-bit code that maps the
+/// first GB of memory, goes to 64-bit mode, starts the clock and prepares the gate for programs.
 namespace coal
 
 /// Least stack a kernel gets. It grows with what is proven.
@@ -6,6 +7,8 @@ pub const BOOT_STACK: u64 = 16384
 /// What an interrupt or a refused instruction may need on top.
 pub const INTERRUPT_STACK: u64 = 512
 
+/// The first page is code, the one behind it is the gate: both stay visible while a program runs, so
+/// the processor finds its tables and a way back. All else belongs to the kernel alone.
 pub const BOOT_ASM: str = r#".section .note.pvh,"a",@note
 .balign 4
 .long 4
@@ -15,8 +18,18 @@ pub const BOOT_ASM: str = r#".section .note.pvh,"a",@note
 .long _start32
 .section .text.boot,"ax",@progbits
 .code32
+/* Loaders jump to 0x100000 with %esi pointing at what they found out. */
+.globl _boot
+_boot:
+    jmp common
+.balign 8
+.long __image_end
 .globl _start32
 _start32:
+    /* QEMU and other machines that load an ELF file themselves: %ebx points at their notes. */
+    xorl %esi, %esi
+    movl %ebx, %ebp
+common:
     cli
     cld
     movl $__stack_top, %esp
@@ -40,15 +53,17 @@ _start32:
     cmpl $512, %ecx
     jne 1b
     movl %edi, %cr3
-    movl %cr4, %eax
-    orl $0x20, %eax
+    /* Big addresses, and saving the floating point registers of programs */
+    movl $0x620, %eax
     movl %eax, %cr4
+    /* 64 bits, the syscall instruction, and memory that may not run */
     movl $0xC0000080, %ecx
     rdmsr
-    orl $0x100, %eax
+    orl $0x901, %eax
     wrmsr
     movl %cr0, %eax
-    orl $0x80000001, %eax
+    andl $0x9FFFFFFB, %eax
+    orl $0x80010023, %eax
     movl %eax, %cr0
     lgdt gdt_ptr
     ljmp $8, $start64
@@ -62,28 +77,79 @@ start64:
     movw %ax, %fs
     movw %ax, %gs
     movl $__stack_top, %esp
-    xorl %ebp, %ebp
+    movl %esi, %esi
+    movl %ebp, %ebp
 
+    /* What the loader found out */
+    movl $coal.info, %edi
+    testl %esi, %esi
+    jz 2f
+    movl $136, %ecx
+    rep movsq
+    jmp 5f
+2:  movq 32(%rbp), %rax
+    movq %rax, 40(%rdi)
+    movl 48(%rbp), %ecx
+    movq 40(%rbp), %rsi
+    addq $64, %rdi
+    xorl %edx, %edx
+3:  testl %ecx, %ecx
+    jz 4f
+    decl %ecx
+    addq $24, %rsi
+    cmpl $1, -8(%rsi)
+    jne 3b
+    cmpl $64, %edx
+    je 4f
+    movq -24(%rsi), %rax
+    stosq
+    movq -16(%rsi), %rax
+    stosq
+    incl %edx
+    jmp 3b
+4:  movq %rdx, coal.info + 48(%rip)
+5:
     /* 48 gates: 32 for what the processor refuses, 16 for the hardware. */
-    leaq coal.idt(%rip), %rdi
-    leaq stubs(%rip), %rax
+    movl $coal.idt, %edi
+    movl $stubs, %eax
     movl $48, %ecx
-3:  movw %ax, (%rdi)
+6:  movw %ax, (%rdi)
     movw $8, 2(%rdi)
     movw $0x8E00, 4(%rdi)
-    movq %rax, %rdx
-    shrq $16, %rdx
+    movl %eax, %edx
+    shrl $16, %edx
     movw %dx, 6(%rdi)
-    shrq $16, %rdx
-    movl %edx, 8(%rdi)
-    movl $0, 12(%rdi)
-    addq $16, %rdi
-    addq $16, %rax
+    addl $16, %edi
+    addl $16, %eax
     decl %ecx
-    jnz 3b
+    jnz 6b
     lidt idt_ptr(%rip)
+    movl $tss, %eax
+    movw %ax, gdt + 42(%rip)
+    shrl $16, %eax
+    movb %al, gdt + 44(%rip)
+    movb %ah, gdt + 47(%rip)
+    movl $gate_stack, tss + 4(%rip)
+    movw $0x28, %ax
+    ltr %ax
+    movl $0xC0000081, %ecx
+    xorl %eax, %eax
+    movl $0x00100008, %edx
+    wrmsr
+    movl $0xC0000082, %ecx
+    movl $called, %eax
+    xorl %edx, %edx
+    wrmsr
+    movl $0xC0000084, %ecx
+    movl $0x47700, %eax
+    wrmsr
+    /* Entry 4 of the memory types: writes may be put together, that is what a screen likes. */
+    movl $0x277, %ecx
+    movl $0x00070406, %eax
+    movl $0x00070401, %edx
+    wrmsr
 
-    /* Hardware interrupts go to 32 and up; only the clock and the keyboard may knock. */
+    /* The old interrupt chips are moved out of the way and stay silent. */
     movb $0x11, %al
     outb %al, $0x20
     outb %al, $0xA0
@@ -98,89 +164,325 @@ start64:
     movb $1, %al
     outb %al, $0x21
     outb %al, $0xA1
-    movb $0xFC, %al
-    outb %al, $0x21
     movb $0xFF, %al
+    outb %al, $0x21
     outb %al, $0xA1
-    /* 1193182 / 4773 = 250 ticks per second */
-    movb $0x34, %al
+
+    /* How many cycles a millisecond has: the loader may know, else the old timer counts 10 ms. */
+    movq coal.info + 32(%rip), %r12
+    testq %r12, %r12
+    jnz 9f
+    inb $0x61, %al
+    andb $0xFC, %al
+    orb $1, %al
+    outb %al, $0x61
+    movb $0xB0, %al
     outb %al, $0x43
-    movw $4773, %ax
-    outb %al, $0x40
-    movb %ah, %al
-    outb %al, $0x40
-    sti
+    movb $0x9C, %al
+    outb %al, $0x42
+    movb $0x2E, %al
+    outb %al, $0x42
+    call cycles
+    movq %rax, %r12
+    movl $4000000, %ecx
+7:  inb $0x61, %al
+    testb $0x20, %al
+    jnz 8f
+    decl %ecx
+    jnz 7b
+8:  call cycles
+    subq %r12, %rax
+    xorl %edx, %edx
+    movl $10, %ecx
+    divq %rcx
+    movq %rax, %r12
+    movq %r12, coal.info + 32(%rip)
+9:
+    /* The processor's own timer knocks 250 times a second. */
+    movl $0x1B, %ecx
+    rdmsr
+    orl $0x800, %eax
+    wrmsr
+    btl $10, %eax
+    setc far_style(%rip)
+    andl $0xFFFFF000, %eax
+    movl %eax, near_base(%rip)
+    movl %eax, %edi
+    movl $4096, %esi
+    xorl %edx, %edx
+    call coal.map
+    movl $0xF0, %ecx
+    movl $0x12F, %eax
+    call apic
+    movl $0x3E0, %ecx
+    movl $3, %eax
+    call apic
+    movl $0x320, %ecx
+    movl $0x10020, %eax
+    call apic
+    movl $0x380, %ecx
+    movl $0xFFFFFFFF, %eax
+    call apic
+    call cycles
+    leaq (%r12,%r12,4), %r13
+    leaq (%rax,%r13,2), %r13
+1:  pause
+    call cycles
+    cmpq %r13, %rax
+    jb 1b
+    cmpb $0, far_style(%rip)
+    jne 2f
+    movl near_base(%rip), %eax
+    movl 0x390(%rax), %eax
+    jmp 3f
+2:  movl $0x839, %ecx
+    rdmsr
+3:  notl %eax
+    movl $2, %ecx
+    mulq %rcx
+    movl $5, %ecx
+    divq %rcx
+    movl %eax, %r14d
+    movl $0x320, %ecx
+    movl $0x20020, %eax
+    call apic
+    movl $0x380, %ecx
+    movl %r14d, %eax
+    call apic
+
+    /* The screen */
+    movq coal.info(%rip), %rdi
+    testq %rdi, %rdi
+    jz 4f
+    movq coal.info + 24(%rip), %rsi
+    imulq coal.info + 16(%rip), %rsi
+    movl $0x1000, %edx
+    call coal.map
+4:  sti
     call kernel_main
-2:  cli
+5:  cli
     hlt
-    jmp 2b
+    jmp 5b
+
+cycles:
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    ret
+/* Writes %eax to register %ecx of the processor's interrupt controller. Changes %rdx and %rcx. */
+apic:
+    cmpb $0, far_style(%rip)
+    jne 1f
+    movl near_base(%rip), %edx
+    movl %eax, (%rdx,%rcx)
+    ret
+1:  shrl $4, %ecx
+    addl $0x800, %ecx
+    xorl %edx, %edx
+    wrmsr
+    ret
+
 .balign 16
 stubs:
 .set n, 0
-.rept 32
+.rept 48
 .balign 16
+    .if !(n == 8 || (n >= 10 && n <= 14) || n == 17 || n == 21 || n == 29 || n == 30)
+    pushq $0
+    .endif
     pushq $n
-    jmp refused
+    jmp knocked
 .set n, n + 1
 .endr
-.balign 16
+/* On the stack: number, detail, then what the processor pushed: rip, cs, flags, rsp, ss. */
+knocked:
+    testb $3, 24(%rsp)
+    jnz from_guest
+    cmpq $32, (%rsp)
+    jb refused
     pushq %rax
-    incq coal.ticks(%rip)
-    jmp seen
-.rept 7
-.balign 16
-    pushq %rax
-    jmp seen
-.endr
-.rept 8
-.balign 16
-    pushq %rax
-    jmp seen_far
-.endr
-seen_far:
-    movb $0x20, %al
-    outb %al, $0xA0
-seen:
-    movb $0x20, %al
-    outb %al, $0x20
+    pushq %rcx
+    pushq %rdx
+    movq 24(%rsp), %rcx
+    call noticed
+    popq %rdx
+    popq %rcx
     popq %rax
+    addq $16, %rsp
     iretq
+/* Counts the clock and tells the controller that vector %rcx was seen. */
+noticed:
+    cmpl $47, %ecx
+    je 1f
+    cmpl $32, %ecx
+    jne 2f
+    incq coal.ticks(%rip)
+2:  movl $0xB0, %ecx
+    xorl %eax, %eax
+    call apic
+1:  ret
 refused:
     popq %rdi
     andq $-16, %rsp
     cld
     call coal.trap
-.section .bss.boot,"aw",@nobits
-.balign 16
+
+/* Runs the program described in coal.guest until it wants something, does something wrong, or the clock
+   ticks. Answers the interrupt number, or 256 for a system call. */
+.globl coal.enter
+coal.enter:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    cli
+    movq %rsp, back(%rip)
+    movl $0xC0000100, %ecx
+    movl coal.guest + 144(%rip), %eax
+    movl coal.guest + 148(%rip), %edx
+    wrmsr
+    fxrstorq coal.guest + 256(%rip)
+    movl $gate_stack, %esp
+    pushq $0x1B
+    pushq coal.guest + 56(%rip)
+    movq coal.guest + 136(%rip), %rax
+    andl $0x40CD5, %eax
+    orl $0x202, %eax
+    pushq %rax
+    pushq $0x23
+    pushq coal.guest + 128(%rip)
+    movq coal.guest + 152(%rip), %rax
+    movq coal.guest + 8(%rip), %rbx
+    movq coal.guest + 16(%rip), %rcx
+    movq coal.guest + 24(%rip), %rdx
+    movq coal.guest + 32(%rip), %rsi
+    movq coal.guest + 40(%rip), %rdi
+    movq coal.guest + 48(%rip), %rbp
+    movq coal.guest + 64(%rip), %r8
+    movq coal.guest + 72(%rip), %r9
+    movq coal.guest + 80(%rip), %r10
+    movq coal.guest + 88(%rip), %r11
+    movq coal.guest + 96(%rip), %r12
+    movq coal.guest + 104(%rip), %r13
+    movq coal.guest + 112(%rip), %r14
+    movq coal.guest + 120(%rip), %r15
+    movq %rax, %cr3
+    movq coal.guest(%rip), %rax
+    iretq
+
+called:
+    movq %rsp, coal.guest + 56(%rip)
+    movq %rcx, coal.guest + 128(%rip)
+    movq %r11, coal.guest + 136(%rip)
+    movq $256, coal.guest + 160(%rip)
+    movl $gate_stack, %esp
+    call keep
+    movl $__pt_start, %eax
+    movq %rax, %cr3
+    jmp home
+from_guest:
+    popq coal.guest + 160(%rip)
+    popq coal.guest + 168(%rip)
+    popq coal.guest + 128(%rip)
+    addq $8, %rsp
+    popq coal.guest + 136(%rip)
+    popq coal.guest + 56(%rip)
+    addq $8, %rsp
+    call keep
+    movq %cr2, %rax
+    movq %rax, coal.guest + 176(%rip)
+    movl $__pt_start, %eax
+    movq %rax, %cr3
+    movq coal.guest + 160(%rip), %rcx
+    cmpl $32, %ecx
+    jb home
+    call noticed
+home:
+    cld
+    fxsaveq coal.guest + 256(%rip)
+    movw $16, %ax
+    movw %ax, %ss
+    movw %ax, %ds
+    movw %ax, %es
+    movq back(%rip), %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    movq coal.guest + 160(%rip), %rax
+    sti
+    ret
+keep:
+    movq %rax, coal.guest(%rip)
+    movq %rbx, coal.guest + 8(%rip)
+    movq %rcx, coal.guest + 16(%rip)
+    movq %rdx, coal.guest + 24(%rip)
+    movq %rsi, coal.guest + 32(%rip)
+    movq %rdi, coal.guest + 40(%rip)
+    movq %rbp, coal.guest + 48(%rip)
+    movq %r8, coal.guest + 64(%rip)
+    movq %r9, coal.guest + 72(%rip)
+    movq %r10, coal.guest + 80(%rip)
+    movq %r11, coal.guest + 88(%rip)
+    movq %r12, coal.guest + 96(%rip)
+    movq %r13, coal.guest + 104(%rip)
+    movq %r14, coal.guest + 112(%rip)
+    movq %r15, coal.guest + 120(%rip)
+    ret
+
+.section .gate,"aw",@progbits
+.balign 4096
+/* The first 2 KB may be used by the kernel: machine.guest and machine.info */
+.globl coal.guest
+coal.guest: .skip 768
+.globl coal.info
+coal.info: .skip 1088
+.balign 2048
 coal.idt: .skip 768
-.globl coal.ticks
-coal.ticks: .skip 8
-.section .rodata.boot,"a"
 .balign 8
-gdt: .quad 0, 0x00AF9A000000FFFF, 0x00CF92000000FFFF
+gdt: .quad 0, 0x00AF9A000000FFFF, 0x00CF92000000FFFF, 0x00CFF2000000FFFF, 0x00AFFA000000FFFF, 0x0000890000000067, 0
 gdt_ptr: .word gdt_ptr - gdt - 1
-    .long gdt
+    .quad gdt
+.balign 8
 idt_ptr: .word 767
     .quad coal.idt
+.balign 16
+tss: .skip 104
+.globl coal.ticks
+coal.ticks: .quad 0
+back: .quad 0
+near_base: .long 0
+far_style: .byte 0
+.balign 16
+    .skip 1024
+gate_stack:
 "#
 
 pub const LINK_SCRIPT: str = r#"ENTRY(_start32)
-PHDRS { text PT_LOAD FLAGS(5); ro PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); note PT_NOTE FLAGS(4); }
+PHDRS { text PT_LOAD FLAGS(5); gate PT_LOAD FLAGS(6); code PT_LOAD FLAGS(5); ro PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); note PT_NOTE FLAGS(4); }
 SECTIONS {
   . = 0x100000;
-  .text : { *(.text.boot) *(.text .text.*) } :text
+  .text.boot : { *(.text.boot) } :text
+  . = 0x101000;
+  .gate : { *(.gate) . = ALIGN(4096); } :gate
+  .text : { *(.text .text.*) } :code
   . = ALIGN(4096);
   .note.pvh : { KEEP(*(.note.pvh)) } :ro :note
   .rodata : { *(.rodata .rodata.*) } :ro
   . = ALIGN(4096);
   .data : { *(.data .data.*) } :data
-  .bss : { . = ALIGN(4); __bss_start = .; *(.bss .bss.*) *(COMMON) . = ALIGN(4096); __pt_start = .; . += 0x3000; . += STACK; __stack_top = .; __image_end = .; } :data
+  .bss : { . = ALIGN(4); __bss_start = .; *(.bss .bss.*) *(COMMON) . = ALIGN(4096); __pt_start = .; . += 0x3000; __pool = .; . += 0x8000; . += STACK; __stack_top = .; __image_end = .; } :data
   /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note.GNU-stack) *(.stack_sizes) *(.llvm_addrsig) }
+  ASSERT(SIZEOF(.text.boot) <= 4096 && SIZEOF(.gate) == 4096, "the boot code is too big")
 }
 "#
 
-/// First sector of a bootable disk or USB stick: reads the kernel behind it into low memory with the
-/// BIOS, moves it to 1 MB and starts it. SECTORS and ENTRY are filled in.
+/// First sector of a bootable disk or USB stick: reads what lies behind it into low memory with the BIOS and
+/// goes on there. SECTORS is how many, PARTITION is the size of the file system behind it.
 pub const DISK_ASM: str = r#".code16
 .globl _start
 _start:
@@ -238,28 +540,7 @@ good:
     addw %ax, packet + 6
     jmp read
 loaded:
-    cli
-    lgdt gdt_ptr
-    movl %cr0, %eax
-    orb $1, %al
-    movl %eax, %cr0
-    ljmp $8, $wide
-.code32
-wide:
-    movw $16, %ax
-    movw %ax, %ds
-    movw %ax, %es
-    movw %ax, %ss
-    movl $0x10000, %esi
-    movl $0x100000, %edi
-    movl $(SECTORS * 128), %ecx
-    rep movsl
-    movl $ENTRY, %eax
-    jmp *%eax
-.balign 4
-gdt: .quad 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
-gdt_ptr: .word 23
-    .long gdt
+    ljmp $0x1000, $0
 packet: .byte 16, 0
     .word 0, 0, 0x1000
     .long 1, 0
@@ -268,8 +549,402 @@ drive: .byte 0
 tries: .byte 0
 broken: .asciz "Coal cannot read this disk"
 .org 446
-    .byte 0x80, 0, 2, 0, 0x7F, 0xFE, 0xFF, 0xFF
-    .long 1, 2047
+    .byte 0x80, 0, 2, 0, 0xEF, 0xFE, 0xFF, 0xFF
+    .long 2048, PARTITION
 .org 510
     .word 0xAA55
+"#
+
+/// The 1024 bytes in front of the kernel on such a disk: ask the BIOS for a screen and for memory, then
+/// move the kernel to 1 MB and start it. GRAPHICS is 1 if the kernel wants to draw.
+pub const STAGE_ASM: str = r#".code16
+.globl _start
+_start:
+    movw %cs, %ax
+    movw %ax, %ds
+    xorw %ax, %ax
+    movw %ax, %es
+    movw $0x500, %di
+    movw $544, %cx
+    rep stosw
+    movb $1, %es:0x538
+.if GRAPHICS
+    movw $0x1000, %di
+    movl $0x32454256, %es:(%di)
+    movw $0x4F00, %ax
+    int $0x10
+    cmpw $0x4F, %ax
+    jne 9f
+    movw %es:0x100E, %si
+    movw %es:0x1010, %ax
+    movw %ax, %fs
+1:  movw %fs:(%si), %cx
+    addw $2, %si
+    cmpw $0xFFFF, %cx
+    je 2f
+    pusha
+    movw $0x1200, %di
+    movw $0x4F01, %ax
+    int $0x10
+    cmpw $0x4F, %ax
+    popa
+    jne 1b
+    movw %es:0x1200, %ax
+    andw $0x91, %ax
+    cmpw $0x91, %ax
+    jne 1b
+    cmpb $32, %es:0x1219
+    jne 1b
+    movw %es:0x1212, %ax
+    cmpw $1024, %ax
+    ja 1b
+    cmpw %es:0x508, %ax
+    jb 1b
+    movw %es:0x1214, %bx
+    cmpw $768, %bx
+    ja 1b
+    cmpw %es:0x510, %bx
+    jbe 1b
+    movw %cx, mode
+    movw %ax, %es:0x508
+    movw %bx, %es:0x510
+    movw %es:0x1210, %ax
+    movw %ax, %es:0x518
+    movl %es:0x1228, %eax
+    movl %eax, %es:0x500
+    jmp 1b
+2:  movw mode, %bx
+    testw %bx, %bx
+    jz 9f
+    orw $0x4000, %bx
+    movw $0x4F02, %ax
+    int $0x10
+    cmpw $0x4F, %ax
+    je 9f
+    movl $0, %es:0x500
+9:
+.endif
+    /* Which memory is there */
+    xorl %ebx, %ebx
+    movw $0x540, %bp
+3:  movl $0xE820, %eax
+    movl $0x534D4150, %edx
+    movl $24, %ecx
+    movw $0x1400, %di
+    int $0x15
+    jc 5f
+    cmpl $0x534D4150, %eax
+    jne 5f
+    cmpl $1, %es:0x1410
+    jne 4f
+    movw $0x1400, %si
+    movw %bp, %di
+    movw $8, %cx
+    pushw %ds
+    pushw %es
+    popw %ds
+    rep movsw
+    popw %ds
+    movw %di, %bp
+    incw %es:0x530
+    cmpw $64, %es:0x530
+    je 5f
+4:  testl %ebx, %ebx
+    jnz 3b
+5:  cli
+    lgdt gdt_ptr
+    movl %cr0, %eax
+    orb $1, %al
+    movl %eax, %cr0
+    ljmpl $8, $(0x10000 + wide)
+.code32
+wide:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl $0x10400, %esi
+    movl $0x100000, %edi
+    movl $((SECTORS - 2) * 128), %ecx
+    rep movsl
+    movl $0x500, %esi
+    movl $0x100000, %eax
+    jmp *%eax
+.balign 4
+gdt: .quad 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+gdt_ptr: .word 23
+    .long 0x10000 + gdt
+mode: .word 0
+.org 1024
+"#
+
+/// The same for UEFI: a program for the firmware with the kernel inside. It asks for the screen, the
+/// memory and the speed of the processor, says goodbye to the firmware, and starts the kernel.
+pub const EFI_ASM: str = r#".code64
+.globl _start
+.set BLOB_PAGES, (blob_end - blob + 4095) / 4096
+.set MAP_AT, (1 + BLOB_PAGES) * 4096
+top:
+    .ascii "MZ"
+    .org 60
+    .long pe
+pe: .ascii "PE\0\0"
+    .word 0x8664, 1
+    .long 0, 0, 0
+    .word head_end - head, 0x0022
+head:
+    .word 0x20B
+    .byte 2, 0
+    .long end - code, 0, 0, _start - top, code - top
+    .quad 0
+    .long 4096, 512
+    .word 0, 0, 0, 0, 0, 0
+    .long 0, end - top, code - top, 0
+    .word 10, 0
+    .quad 0, 0, 0, 0
+    .long 0, 6
+    .quad 0, 0, 0, 0, 0, 0
+head_end:
+    .ascii ".text\0\0\0"
+    .long end - code, code - top, end - code, code - top, 0, 0
+    .word 0, 0
+    .long 0xE0000020
+.balign 4096
+code:
+_start:
+    pushq %rbx
+    pushq %rbp
+    pushq %rsi
+    pushq %rdi
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $0x88, %rsp
+    cld
+    movq %rcx, %r12
+    movq %rdx, %r13
+    movq 96(%rdx), %rbx
+    /* Memory below 4 GB: a page of notes, the kernel, and room for the memory map */
+    movl $0xFFFFFFFF, %eax
+    movq %rax, 0x40(%rsp)
+    movl $1, %ecx
+    movl $2, %edx
+    movl $(1 + BLOB_PAGES + 32), %r8d
+    leaq 0x40(%rsp), %r9
+    call *40(%rbx)
+    leaq no_memory(%rip), %rsi
+    testq %rax, %rax
+    jnz failed
+    movq 0x40(%rsp), %r14
+    movq %r14, %rdi
+    movl $512, %ecx
+    xorl %eax, %eax
+    rep stosq
+    movb $2, 56(%r14)
+    leaq blob(%rip), %rsi
+    leaq 4096(%r14), %rdi
+    movl $((blob_end - blob + 7) / 8), %ecx
+    rep movsq
+    leaq narrow(%rip), %rsi
+    leaq 2048(%r14), %rdi
+    movl $(narrow_end - narrow), %ecx
+    rep movsb
+
+    leaq screen_id(%rip), %rcx
+    xorl %edx, %edx
+    leaq 0x48(%rsp), %r8
+    call *320(%rbx)
+    testq %rax, %rax
+    jnz 1f
+    movq 0x48(%rsp), %rax
+    movq 24(%rax), %rax
+    movq 8(%rax), %rcx
+    cmpl $2, 12(%rcx)
+    ja 1f
+    movq 24(%rax), %rdx
+    movq %rdx, (%r14)
+    movl 4(%rcx), %edx
+    movq %rdx, 8(%r14)
+    movl 8(%rcx), %edx
+    movq %rdx, 16(%r14)
+    movl 32(%rcx), %edx
+    shlq $2, %rdx
+    movq %rdx, 24(%r14)
+1:
+    /* The ACPI tables, for switching off */
+    movq 104(%r13), %rcx
+    movq 112(%r13), %rax
+    movq acpi_id(%rip), %r8
+    movq acpi_id + 8(%rip), %r9
+2:  testq %rcx, %rcx
+    jz 3f
+    decq %rcx
+    addq $24, %rax
+    cmpq %r8, -24(%rax)
+    jne 2b
+    cmpq %r9, -16(%rax)
+    jne 2b
+    movq -8(%rax), %rax
+    movq %rax, 40(%r14)
+3:
+    /* 20 milliseconds, counted in cycles */
+    rdtsc
+    shlq $32, %rdx
+    orq %rax, %rdx
+    movq %rdx, %rbp
+    movl $20000, %ecx
+    call *248(%rbx)
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    subq %rbp, %rax
+    xorl %edx, %edx
+    movl $20, %ecx
+    divq %rcx
+    movq %rax, 32(%r14)
+
+    movl $4, %ebp
+retry:
+    movq $0x20000, 0x50(%rsp)
+    leaq 0x50(%rsp), %rcx
+    leaq MAP_AT(%r14), %rdx
+    leaq 0x58(%rsp), %r8
+    leaq 0x60(%rsp), %r9
+    leaq 0x68(%rsp), %rax
+    movq %rax, 0x20(%rsp)
+    call *56(%rbx)
+    leaq no_map(%rip), %rsi
+    testq %rax, %rax
+    jnz failed
+    /* Everything that is free once the firmware is gone, neighbours put together */
+    leaq MAP_AT(%r14), %rsi
+    movq 0x50(%rsp), %rdi
+    addq %rsi, %rdi
+    movl 4096 + 8(%r14), %r15d
+    leaq 64(%r14), %r9
+    xorl %r10d, %r10d
+4:  cmpq %rdi, %rsi
+    jae 7f
+    movl (%rsi), %eax
+    movq 8(%rsi), %rcx
+    movq 24(%rsi), %rdx
+    shlq $12, %rdx
+    addq 0x60(%rsp), %rsi
+    cmpl $7, %eax
+    je 5f
+    subl $1, %eax
+    cmpl $3, %eax
+    jbe 5f
+    /* Something that has to stay: not where the kernel goes, please. */
+    cmpq %r15, %rcx
+    jae 4b
+    addq %rcx, %rdx
+    cmpq $0x100000, %rdx
+    jbe 4b
+    leaq taken(%rip), %rsi
+    jmp failed
+5:  testl %r10d, %r10d
+    jz 6f
+    movq -16(%r9), %rax
+    addq -8(%r9), %rax
+    cmpq %rax, %rcx
+    jne 6f
+    addq %rdx, -8(%r9)
+    jmp 4b
+6:  cmpl $64, %r10d
+    je 4b
+    movq %rcx, (%r9)
+    movq %rdx, 8(%r9)
+    addq $16, %r9
+    incl %r10d
+    jmp 4b
+7:  movq %r10, 48(%r14)
+    movq %r12, %rcx
+    movq 0x58(%rsp), %rdx
+    call *232(%rbx)
+    testq %rax, %rax
+    jz gone
+    decl %ebp
+    jnz retry
+    leaq no_map(%rip), %rsi
+failed:
+    movq 64(%r13), %rcx
+    movq %rsi, %rdx
+    movq 8(%rcx), %rax
+    call *%rax
+    movl $5000000, %ecx
+    call *248(%rbx)
+    movl $1, %eax
+    addq $0x88, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rdi
+    popq %rsi
+    popq %rbp
+    popq %rbx
+    ret
+gone:
+    cli
+    leaq 2048 + slim_gdt - narrow(%r14), %rax
+    movq %rax, 2048 + slim_ptr + 2 - narrow(%r14)
+    lgdt 2048 + slim_ptr - narrow(%r14)
+    movq %cr4, %rax
+    btrq $23, %rax
+    movq %rax, %cr4
+    movl %r14d, %ebp
+    leaq 2048(%r14), %rax
+    movq %r14, %rsp
+    addq $4096, %rsp
+    pushq $8
+    pushq %rax
+    lretq
+/* Copied to low memory, runs from there: out of 64-bit mode, because the kernel starts like everywhere else. */
+.code32
+narrow:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %cr0, %eax
+    andl $0x7FFFFFFF, %eax
+    movl %eax, %cr0
+    xorl %eax, %eax
+    movl %eax, %cr4
+    movl $0xC0000080, %ecx
+    rdmsr
+    andl $0xFFFFFEFF, %eax
+    wrmsr
+    leal 4096(%ebp), %esi
+    movl $0x100000, %edi
+    movl $((blob_end - blob + 3) / 4), %ecx
+    cld
+    rep movsl
+    movl %ebp, %esi
+    movl $0x100000, %eax
+    jmp *%eax
+.balign 8
+slim_gdt: .quad 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+slim_ptr: .word 23
+    .quad 0
+narrow_end:
+.balign 8
+screen_id: .long 0x9042A9DE
+    .word 0x23DC, 0x4A38
+    .byte 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A
+acpi_id: .long 0x8868E871
+    .word 0xE4F1, 0x11D3
+    .byte 0xBC, 0x22, 0, 0x80, 0xC7, 0x3C, 0x88, 0x81
+no_memory: NO_MEMORY
+no_map: NO_MAP
+taken: TAKEN
+.balign 8
+blob:
+    .incbin "KERNEL"
+.balign 8
+blob_end:
+.balign 4096
+end:
 "#

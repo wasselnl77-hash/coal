@@ -178,10 +178,11 @@ struct RegAt {
     port: bool
     bits: u64
     readable: bool
+    count: u64
 }
 
 /// Finds the register `name` of the place whose IR pointer is `ptr`.
-fn Cg.register(mut g: Cg, mut f: Fx, blueprint: u64, ptr: str, name: str, index: Option<u64>, pos: u64) -> RegAt fails { Bad } {
+fn Cg.register(mut g: Cg, mut f: Fx, blueprint: u64, ptr: str, name: str, index: Option<u64>, pos: u64, all: bool = false) -> RegAt fails { Bad } {
     let bp = g.ast.blueprints[blueprint].name.clone()
     for i in 0..g.ast.blueprints[blueprint].regs.len() {
         if g.ast.blueprints[blueprint].regs[i].name != name { continue }
@@ -190,11 +191,13 @@ fn Cg.register(mut g: Cg, mut f: Fx, blueprint: u64, ptr: str, name: str, index:
         let offset = g.ast.blueprints[blueprint].regs[i].offset
         let count = g.ast.blueprints[blueprint].regs[i].count
         if count == 1 && index.is_some() { bad<()>(pos, "$name is a single register, leave out the brackets")? }
-        if count > 1 && index.is_none() { bad<()>(pos, "$name is $count registers, pick one: $name[0]")? }
+        if all && (bits != 8 || count == 1) { bad<()>(pos, "only a row of u8 registers can be used as text")? }
+        if count > 1 && index.is_none() && !all { bad<()>(pos, "$name is $count registers, pick one: $name[0]")? }
         for k in 0..g.ast.blueprints[blueprint].needs.len() {
             let t = g.need_ty(blueprint, k)?
             if !(t is .Port | .Memory) { continue }
             let port = t is .Port
+            if port && all { bad<()>(pos, "ports are read one by one, only memory can be used as text")? }
             if port && bits == 64 { bad<()>(pos, "ports have no 64-bit registers")? }
             let ty = ir_ty(t)
             let field = f.let("getelementptr inbounds %$bp, ptr $ptr, i32 0, i32 $k")
@@ -205,9 +208,9 @@ fn Cg.register(mut g: Cg, mut f: Fx, blueprint: u64, ptr: str, name: str, index:
                 let n = g.within(mut f, v, "$count", pos)?
                 let far = f.let("mul i64 $n, ${bits / 8}")
                 let step = if port { f.let("trunc i64 $far to i16") } else { far }
-                return RegAt { base: f.let("add $ty $base, $step"), port, bits, readable }
+                return RegAt { base: f.let("add $ty $base, $step"), port, bits, readable, count }
             }
-            return RegAt { base, port, bits, readable }
+            return RegAt { base, port, bits, readable, count }
         }
         bad<()>(pos, "$bp has registers but needs no port or memory they could be at")?
     }
@@ -478,8 +481,14 @@ fn Cg.machine_field(mut g: Cg, mut f: Fx, ty: Ty, name: str, pos: u64) -> Val fa
     if name == "random" { return Val { ty: .Random, a: "0" } }
     if ty is .Machine {
         // Everything the running kernel occupies, stack and page tables included.
+        if name == "info" { return Val { ty: .Int(64), a: "ptrtoint (ptr @coal.info to i64)" } }
+        if name == "guest" { return Val { ty: .Int(64), a: "ptrtoint (ptr @coal.guest to i64)" } }
+        if name == "enter" {
+            g.calls.push((f.name.clone(), "coal.enter"))
+            return Val { ty: .Int(64), a: f.let("call i64 @coal.enter()") }
+        }
         if name == "size" { return Val { ty: .Int(64), a: "sub (i64 ptrtoint (ptr @__image_end to i64), i64 1048576)" } }
-        bad<()>(pos, "machine has size, clock and random, everything else is at an address: machine @ 0x3F8")?
+        bad<()>(pos, "machine has size, clock, random, info, guest and enter, everything else is at an address: machine @ 0x3F8")?
     }
     if name == "count" { return Val { ty: .Int(64), a: f.let("load i64, ptr @coal.argc") } }
     if name == "args" { bad<()>(pos, "pick one of the arguments: linux.args[0], there are linux.count")? }
@@ -499,6 +508,23 @@ fn Cg.row(mut g: Cg, mut f: Fx, n: u64, pos: u64) -> (str, str, bool, bool) fail
             if t.ty != Ty.Int(8) { bad<()>(pos, "only u8 items can be used as text")? }
             return (t.name.clone(), "${t.count}", false, true)
         }
+    }
+    // Bytes in memory that a blueprint reads as registers
+    let owner: Option<(u64, str, str)> = .None
+    if g.ast.nodes[n].kind is .Name && f.find(g.ast.nodes[n].text).is_none() && f.me is .Some(me) {
+        if g.has_register(me, g.ast.nodes[n].text) { owner = .Some((me, "%self", g.ast.nodes[n].text.clone())) }
+    }
+    if g.ast.nodes[n].kind is .Field && g.ast.nodes[g.ast.nodes[n].kids[0]].kind is .Name {
+        let name = g.ast.nodes[g.ast.nodes[n].kids[0]].text.clone()
+        if f.find(name) is .Some(i) && f.scope[i].role is .Place {
+            let (b, ptr) = g.place(f, name, pos)?
+            if g.has_register(b, g.ast.nodes[n].extra) { owner = .Some((b, ptr, g.ast.nodes[n].extra.clone())) }
+        }
+    }
+    if owner is .Some(o) {
+        let r = g.register(mut f, o.0, o.1, o.2, .None, pos, true)?
+        if !r.readable { bad<()>(pos, "${o.2} can only be written, its arrow is ->")? }
+        return (f.let("inttoptr i64 ${r.base} to ptr"), "${r.count}", false, false)
     }
     let v = g.expr(mut f, n)?
     if !(v.ty is .Text) { bad<()>(pos, "[ ] picks from text, arrays and rows of registers, not from ${g.show_ty(v.ty)}")? }
@@ -771,6 +797,7 @@ fn Cg.aim(mut g: Cg, mut f: Fx, to: u64) -> Dest fails { Bad } {
     }
     if extra != "" { bad<()>(pos, "$text does not exist here, create it first")? }
     if f.me is .Some(me) {
+        if g.has_register(me, text) && (how == TO_PIECE || how == TO_REST) { return .Row(me, text) }
         if g.has_register(me, text) { return .Reg(me, "%self", text, if how == TO_ITEM { .Some(kids[0]) } else { .None }) }
         if g.find_door(me, text) is .Some(d) { return .Door(me, "%self", d, "") }
     }
@@ -808,7 +835,7 @@ fn Cg.apply(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
             let (args, local) = g.arguments(mut f, inputs, .Some(b), value, name, pos)?
             g.enter(mut f, b, ptr, d, args, local, through, false, pos)?
         },
-        .Reg(_, _, _, _) => bad(pos, "a register gives nothing back, so nothing can be sent on")?,
+        .Reg(_, _, _, _) | .Row(_, _) => bad(pos, "a register gives nothing back, so nothing can be sent on")?,
         .Local(i) => {
             if f.scope[i].role is .Array { return g.read_file(mut f, value, i, to)? }
             if f.scope[i].role is .Group && g.ast.nodes[value].kind is .Make { return g.join_group(mut f, value, i, pos)? }
