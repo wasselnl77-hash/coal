@@ -2,7 +2,7 @@
 <- ram { Info }
 
 #Table(memory) {
-    byte:u8[65536] <- @0
+    byte:u8[8] <- @0
 }
 #Switch(port) {
     get:u16 <- @0
@@ -58,13 +58,10 @@
         +length = (code + 4, 4) -> number
         ? length > 0x200000 or a == 0 or a > 0xFFFF { fail "this computer describes it in a way I don't know" }
         // The kind of sleep that means off stands behind the name _S5_
-        +t = Table(machine @ code)
         +kinds = 0
         +found = false
         *i : 36..length {
-            ? i % 60000 == 0 { }
             +at = code + i
-            ? i < 65532 and t.byte[i] != '_' { next }
             ? (at -> named) != 0x5F35535F { next }
             +p = at + 4
             ? ((p, 1) -> number) != 0x12 { next }
