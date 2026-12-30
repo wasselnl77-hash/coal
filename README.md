@@ -38,6 +38,7 @@ distrobox, write its name into `toolchain/box`.
 The operating system in a window:
 
 ```
+gunzip coal-os-0.3.img.gz
 qemu-system-x86_64 -drive format=raw,file=coal-os-0.3.img -m 32 -nic user,model=e1000
 ```
 
