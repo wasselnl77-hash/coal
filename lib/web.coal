@@ -1,6 +1,7 @@
-// Asks a web server for something: "http://host/path" -> web.open, then * web.next { web.piece ... }
+// Asks a web server for something: "https://host/path" -> web.open, then * web.next { web.piece ... }
 <- os { Names, Socket }
 <- num { number }
+<- tls { Tls }
 
 same_letters <- (a:text, b:text) -> yes:bool {
     a.length == b.length -> yes
@@ -11,7 +12,10 @@ same_letters <- (a:text, b:text) -> yes:bool {
 #Web(linux) {
     +names = Names(linux)
     +socket = Socket(linux)
-    +buffer:u8[4096] = 0
+    +tls = Tls(linux, socket)
+    // Whether this conversation is hidden from others
+    +secret = false
+    +buffer:u8[32768] = 0
     +from:u64 = 0
     +to:u64 = 0
     +answer:u64 = 0
@@ -37,9 +41,16 @@ same_letters <- (a:text, b:text) -> yes:bool {
             0 -> from
             0 -> to
         }
-        ? to == 4096 { fail "the server sends something strange" }
+        ? to > 32768 - 16384 { fail "the server sends something strange" }
+        ? secret {
+            +t = tls.read
+            ? t == "" { true -> over }
+            t -> buffer[to..to + t.length]
+            to + t.length -> to
+            done
+        }
         ? not (15000 -> socket.wait) { fail "the server does not answer" }
-        +n = (0, socket.number, buffer[to..], 4096 - to) -> linux.call
+        +n = (0, socket.number, buffer[to..], 16384) -> linux.call
         ? n < 0 { fail "the connection is gone" }
         ? n == 0 { true -> over }
         to + (n -> u64) -> to
@@ -67,16 +78,18 @@ same_letters <- (a:text, b:text) -> yes:bool {
     }
 
     open <- url:text {
-        ? url.length > 8 and url[0..8] == "https://" { fail "https needs encryption, and that is not built yet" }
-        +begin = url.length > 7 and url[0..7] == "http://" ? 7 ! 0
+        -> close
+        url.length > 8 and url[0..8] == "https://" -> secret
+        +begin = secret ? 8 ! url.length > 7 and url[0..7] == "http://" ? 7 ! 0
         +slash = begin
         * slash < url.length and url[slash] != '/' { slash + 1 -> slash }
         +colon = begin
         * colon < slash and url[colon] != ':' { colon + 1 -> colon }
-        +where_to = 80
+        +where_to:u64 = secret ? 443 ! 80
         ? colon < slash { url[colon + 1..slash] -> number -> where_to }
         +ip = url[begin..colon] -> names
         (1, ip, where_to) -> socket.open
+        ? secret { url[begin..colon] -> tls.start }
         // The request in one piece
         0 -> to
         "GET " -> add
@@ -84,7 +97,7 @@ same_letters <- (a:text, b:text) -> yes:bool {
         " HTTP/1.1\x0d\nHost: " -> add
         url[begin..slash] -> add
         "\x0d\nUser-Agent: coal\x0d\nAccept: text/html, text/plain, */*\x0d\nConnection: close\x0d\n\x0d\n" -> add
-        buffer[0..to] -> socket.write
+        ? secret { buffer[0..to] -> tls.write } ! { buffer[0..to] -> socket.write }
         0 -> from
         0 -> to
         false -> over
@@ -166,5 +179,85 @@ same_letters <- (a:text, b:text) -> yes:bool {
         true -> more
     }
     piece -> t:text { buffer[piece_from..piece_to] -> t }
-    close <- { -> socket.close }
+    close <- {
+        ? secret { -> tls.finish }
+        false -> secret
+        -> socket.close
+    }
+}
+
+// How many letters of an address say how to talk
+start_of <- url:text -> n:u64 { url.length > 8 and url[0..8] == "https://" ? 8 ! url.length > 7 and url[0..7] == "http://" ? 7 ! 0 -> n }
+
+// Where we are, and where links lead from there: "http://a.com/b/c" -> address.set, "../d" or "/e" -> address.go
+#Address {
+    +now:u8[512] = 0
+    +new:u8[512] = 0
+    +size:u64 = 0
+    here -> t:text { now[0..size] -> t }
+    secret -> yes:bool { (now[0..size] -> start_of) == 8 -> yes }
+    set <- text {
+        ? text.length > 512 { fail "this address is too long" }
+        text -> now[0..text.length]
+        text.length -> size
+    }
+    go <- text {
+        +t = text
+        +full = t.length
+        *i : t.length { ? t[i] == '#' and i < full { i -> full } }
+        +n = 0
+        ? (t[0..full] -> start_of) > 0 or size == 0 {
+            ? full > 512 { fail "this address is too long" }
+            t[0..full] -> now[0..]
+            full -> size
+            done
+        }
+        ? full > 7 and t[0..7] == "mailto:" { fail "this is a mail address" }
+        // Relative to where we are
+        +from = now[0..size] -> start_of
+        +slash = from
+        * slash < size and now[slash] != '/' { slash + 1 -> slash }
+        ? full == 0 { done }
+        ? full > 1 and t[0] == '/' and t[1] == '/' {
+            // The same way of talking, somewhere else
+            ? from + full > 512 { fail "this address is too long" }
+            now[0..from] -> new[0..from]
+            t[2..full] -> new[from..]
+            from + full - 2 -> n
+        }
+        ! {
+            ? t[0] == '/' { slash -> n }
+            ! {
+                +last = slash
+                +query = size
+                *i : slash..size { ? now[i] == '?' and query == size { i -> query } }
+                *i : slash..query { ? now[i] == '/' { i -> last } }
+                last -> n
+            }
+            now[0..n] -> new[0..]
+            ? t[0] != '/' {
+                '/' -> new[n]
+                n + 1 -> n
+            }
+            ? n + full > 512 { fail "this address is too long" }
+            t[0..full] -> new[n..]
+            n + full -> n
+        }
+        new[0..n] -> now[0..]
+        n -> size
+    }
+}
+
+test "where links lead" {
+    +a = Address()
+    "https://a.com/b/c?d/e" -> a.set
+    "f.html#there" -> a.go
+    must a.here == "https://a.com/b/f.html"
+    "/g" -> a.go
+    must a.here == "https://a.com/g" and a.secret
+    "//b.com/h" -> a.go
+    must a.here == "https://b.com/h"
+    "http://c.com" -> a.go
+    "i" -> a.go
+    must a.here == "http://c.com/i" and not a.secret
 }

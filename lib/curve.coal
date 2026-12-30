@@ -135,6 +135,35 @@ p384_order:u8 = [
     0x58, 0x1A, 0x0D, 0xB2, 0x48, 0xB0, 0xA7, 0x7A, 0xEC, 0xEC, 0x19, 0x6A, 0xCC, 0xC5, 0x29, 0x73
 ]
 
+// The same as Secret, on P-256 for those who don't know X25519. A public key has 65 bytes: 4, then x and y.
+#OldSecret(random) {
+    +c = Curve[8]()
+    +key:u8[32] = 0
+    +mine:u8[65] = 4
+    +shared:u8[32] = 0
+    -> c.p256
+    * {
+        *i : 4 {
+            +r = random.next
+            *k : 8 { r >> (k * 8) & 255 -> u8 -> key[i * 8 + k] }
+        }
+        ? key[0..] -> c.usable { leave }
+    }
+    public -> t:text {
+        -> c.p256
+        key[0..] -> c.climb
+        c.x -> mine[1..33]
+        c.y -> mine[33..65]
+        mine[0..] -> t
+    }
+    common <- theirs:text -> t:text {
+        ? not (theirs -> c.use) { fail "this is no key" }
+        key[0..] -> c.climb
+        c.x -> shared[0..]
+        shared[0..] -> t
+    }
+}
+
 // Points are x : y : z in three registers behind each other. The curves are y² = x³ - 3x + b.
 #Curve[size] {
     +f = Mod[size]()
@@ -204,13 +233,11 @@ p384_order:u8 = [
         (a + 1, 16) -> f.same
         (a + 2, 17) -> f.same
     }
-    // Whether (r, s) is the signature of this hash, made with the key that belongs to the point `key`: 4, then x and y
-    signed <- (key:text, hash:text, r:text, s:text) -> yes:bool {
+    // Puts a point into 4 to 6, if it lies on the curve
+    known_point <- key:text -> yes:bool {
         false -> yes
         ? key.length != wide * 2 + 1 or key[0] != 4 { done }
         ? not (key[1..wide + 1] -> f.below) or not (key[wide + 1..] -> f.below) { done }
-        ? not (r -> o.below) or not (s -> o.below) { done }
-        // 4 to 6 is the key. It has to lie on the curve.
         (4, key[1..wide + 1]) -> f.load
         (5, key[wide + 1..]) -> f.load
         (6, 1) -> f.small
@@ -220,7 +247,42 @@ p384_order:u8 = [
         (10, 10, 4) -> f.mul
         (10, 10, 0) -> f.add
         (12, 5, 5) -> f.mul
-        ? not ((10, 12) -> f.equal) { done }
+        (10, 12) -> f.equal -> yes
+    }
+    // The same, and `climb` starts from there
+    use <- key:text -> yes:bool {
+        key -> known_point -> yes
+        ? yes { *k : 3 { (1 + k, 4 + k) -> f.same } }
+    }
+    usable <- number:text -> yes:bool {
+        +some:u8 = 0
+        *b : number { some | b -> some }
+        some != 0 and (number -> o.below) -> yes
+    }
+    x -> t:text { 18 -> f.bytes -> t }
+    y -> t:text { 19 -> f.bytes -> t }
+    // Registers 18 to 20 become `times` times the point in 1 to 3. How long it takes says nothing about the number.
+    climb <- times:text {
+        (18, 0) -> f.small
+        (19, 1) -> f.small
+        (20, 0) -> f.small
+        *i : times.length * 8 {
+            (18, 18) -> plus
+            *k : 3 { (7 + k, 18 + k) -> f.same }
+            (7, 1) -> plus
+            +one = (times[i / 8] >> (7 - i % 8) & 1) -> u32
+            *k : 3 { (7 + k, 18 + k, one) -> f.swap }
+        }
+        (20, 20) -> f.invert
+        (18, 18, 20) -> f.mul
+        (19, 19, 20) -> f.mul
+    }
+    // Whether (r, s) is the signature of this hash, made with the key that belongs to the point `key`: 4, then x and y
+    signed <- (key:text, hash:text, r:text, s:text) -> yes:bool {
+        false -> yes
+        ? not (r -> o.below) or not (s -> o.below) { done }
+        // 4 to 6 is the key
+        ? not (key -> known_point) { done }
         (0, r) -> o.load
         (1, s) -> o.load
         ? (0 -> o.zero) or (1 -> o.zero) { done }

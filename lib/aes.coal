@@ -1,0 +1,378 @@
+// Hides text and notices when somebody changed it, like Seal in seal.coal: AES-128-GCM, which every server knows.
+// The nonce has 12 bytes and must never be the same twice with one key.
+
+// There are no tables here. A table would be faster, but how long it takes would tell others something about the key.
+// So 64 bytes lie across: p[k] has bit k of all of them, and one calculation is good for all 64.
+numbers64 <- (t:text, at:u64) -> n:u64 {
+    0 -> n
+    *i : 8 { n << 8 | t[at + i] -> n }
+}
+// The bits from right to left
+mirrored <- a:u64 -> r:u64 {
+    +x = a
+    (x & 0x5555555555555555) << 1 | x >> 1 & 0x5555555555555555 -> x
+    (x & 0x3333333333333333) << 2 | x >> 2 & 0x3333333333333333 -> x
+    (x & 0x0F0F0F0F0F0F0F0F) << 4 | x >> 4 & 0x0F0F0F0F0F0F0F0F -> x
+    (x & 0x00FF00FF00FF00FF) << 8 | x >> 8 & 0x00FF00FF00FF00FF -> x
+    (x & 0x0000FFFF0000FFFF) << 16 | x >> 16 & 0x0000FFFF0000FFFF -> x
+    x << 32 | x >> 32 -> r
+}
+// Multiplies without carrying, the lower 64 bits. Holes between the bits catch the carries.
+crossed <- (x:u64, y:u64) -> r:u64 {
+    +m = 0x1111111111111111
+    +a0 = x & m
+    +a1 = x & m << 1
+    +a2 = x & m << 2
+    +a3 = x & m << 3
+    +b0 = y & m
+    +b1 = y & m << 1
+    +b2 = y & m << 2
+    +b3 = y & m << 3
+    +c0 = (a0 * b0 ^ a1 * b3 ^ a2 * b2 ^ a3 * b1) & m
+    +c1 = (a0 * b1 ^ a1 * b0 ^ a2 * b3 ^ a3 * b2) & m << 1
+    +c2 = (a0 * b2 ^ a1 * b1 ^ a2 * b0 ^ a3 * b3) & m << 2
+    +c3 = (a0 * b3 ^ a1 * b2 ^ a2 * b1 ^ a3 * b0) & m << 3
+    c0 | c1 | c2 | c3 -> r
+}
+// Turns 8 times 8 bits on their side
+sideways <- a:u64 -> r:u64 {
+    +x = a
+    +t = (x ^ x >> 7) & 0x00AA00AA00AA00AA
+    x ^ t ^ t << 7 -> x
+    (x ^ x >> 14) & 0x0000CCCC0000CCCC -> t
+    x ^ t ^ t << 14 -> x
+    (x ^ x >> 28) & 0x00000000F0F0F0F0 -> t
+    x ^ t ^ t << 28 -> r
+}
+
+#Aes[size] {
+    +p:u64[8] = 0
+    +keys:u64[88] = 0
+    +bytes:u8[64] = 0
+    +data:u8[size + 16] = 0
+    // What the check multiplies with, and its sum: high half, low half
+    +h1:u64 = 0
+    +h0:u64 = 0
+    +y1:u64 = 0
+    +y0:u64 = 0
+    +tag:u8[16] = 0
+
+    // Every byte becomes another one, all at once (Boyar and Peralta)
+    exchange <- {
+        +q14 = p[4] ^ p[2]
+        +q13 = p[7] ^ p[1]
+        +q9 = p[7] ^ p[4]
+        +q8 = p[7] ^ p[2]
+        +t0 = p[6] ^ p[5]
+        +q1 = t0 ^ p[0]
+        +q4 = q1 ^ p[4]
+        +q12 = q13 ^ q14
+        +q2 = q1 ^ p[7]
+        +q5 = q1 ^ p[1]
+        +q3 = q5 ^ q8
+        +t1 = p[3] ^ q12
+        +q15 = t1 ^ p[2]
+        +q20 = t1 ^ p[6]
+        +q6 = q15 ^ p[0]
+        +q10 = q15 ^ t0
+        +q11 = q20 ^ q9
+        +q7 = p[0] ^ q11
+        +q17 = q10 ^ q11
+        +q19 = q10 ^ q8
+        +q16 = t0 ^ q11
+        +q21 = q13 ^ q16
+        +q18 = p[7] ^ q16
+        +t2 = q12 & q15
+        +t3 = q3 & q6
+        +t4 = t3 ^ t2
+        +t5 = q4 & p[0]
+        +t6 = t5 ^ t2
+        +t7 = q13 & q16
+        +t8 = q5 & q1
+        +t9 = t8 ^ t7
+        +t10 = q2 & q7
+        +t11 = t10 ^ t7
+        +t12 = q9 & q11
+        +t13 = q14 & q17
+        +t14 = t13 ^ t12
+        +t15 = q8 & q10
+        +t16 = t15 ^ t12
+        +t17 = t4 ^ t14
+        +t18 = t6 ^ t16
+        +t19 = t9 ^ t14
+        +t20 = t11 ^ t16
+        +t21 = t17 ^ q20
+        +t22 = t18 ^ q19
+        +t23 = t19 ^ q21
+        +t24 = t20 ^ q18
+        +t25 = t21 ^ t22
+        +t26 = t21 & t23
+        +t27 = t24 ^ t26
+        +t28 = t25 & t27
+        +t29 = t28 ^ t22
+        +t30 = t23 ^ t24
+        +t31 = t22 ^ t26
+        +t32 = t31 & t30
+        +t33 = t32 ^ t24
+        +t34 = t23 ^ t33
+        +t35 = t27 ^ t33
+        +t36 = t24 & t35
+        +t37 = t36 ^ t34
+        +t38 = t27 ^ t36
+        +t39 = t29 & t38
+        +t40 = t25 ^ t39
+        +t41 = t40 ^ t37
+        +t42 = t29 ^ t33
+        +t43 = t29 ^ t40
+        +t44 = t33 ^ t37
+        +t45 = t42 ^ t41
+        +z0 = t44 & q15
+        +z1 = t37 & q6
+        +z2 = t33 & p[0]
+        +z3 = t43 & q16
+        +z4 = t40 & q1
+        +z5 = t29 & q7
+        +z6 = t42 & q11
+        +z7 = t45 & q17
+        +z8 = t41 & q10
+        +z9 = t44 & q12
+        +z10 = t37 & q3
+        +z11 = t33 & q4
+        +z12 = t43 & q13
+        +z13 = t40 & q5
+        +z14 = t29 & q2
+        +z15 = t42 & q9
+        +z16 = t45 & q14
+        +z17 = t41 & q8
+        +t46 = z15 ^ z16
+        +t47 = z10 ^ z11
+        +t48 = z5 ^ z13
+        +t49 = z9 ^ z10
+        +t50 = z2 ^ z12
+        +t51 = z2 ^ z5
+        +t52 = z7 ^ z8
+        +t53 = z0 ^ z3
+        +t54 = z6 ^ z7
+        +t55 = z16 ^ z17
+        +t56 = z12 ^ t48
+        +t57 = t50 ^ t53
+        +t58 = z4 ^ t46
+        +t59 = z3 ^ t54
+        +t60 = t46 ^ t57
+        +t61 = z14 ^ t57
+        +t62 = t52 ^ t58
+        +t63 = t49 ^ t58
+        +t64 = z4 ^ t59
+        +t65 = t61 ^ t62
+        +t66 = z1 ^ t63
+        +s0 = t59 ^ t63
+        +s6 = t56 ^ t62 ^ 0xFFFFFFFFFFFFFFFF
+        +s7 = t48 ^ t60 ^ 0xFFFFFFFFFFFFFFFF
+        +t67 = t64 ^ t65
+        +s3 = t53 ^ t66
+        +s4 = t51 ^ t66
+        +s5 = t47 ^ t65
+        +s1 = t64 ^ s3 ^ 0xFFFFFFFFFFFFFFFF
+        +s2 = t55 ^ t67 ^ 0xFFFFFFFFFFFFFFFF
+        s0 -> p[7]
+        s1 -> p[6]
+        s2 -> p[5]
+        s3 -> p[4]
+        s4 -> p[3]
+        s5 -> p[2]
+        s6 -> p[1]
+        s7 -> p[0]
+    }
+    lay <- {
+        *k : 8 { 0 -> p[k] }
+        *g : 8 {
+            +x:u64 = 0
+            *i : 8 { x | (bytes[g * 8 + i] -> u64) << (i * 8) -> x }
+            x -> sideways -> x
+            *k : 8 { p[k] | (x >> (k * 8) & 255) << (g * 8) -> p[k] }
+        }
+    }
+    stand <- {
+        *g : 8 {
+            +x:u64 = 0
+            *k : 8 { x | (p[k] >> (g * 8) & 255) << (k * 8) -> x }
+            x -> sideways -> x
+            *i : 8 { x >> (i * 8) & 255 -> u8 -> bytes[g * 8 + i] }
+        }
+    }
+    <- text {
+        ? text.length != 16 { fail "this key needs 16 bytes" }
+        +k:u8[176] = 0
+        text -> k[0..16]
+        +extra:u8 = 1
+        *n : 4..44 {
+            +four:u8[4] = 0
+            *i : 4 { k[n * 4 - 4 + i] -> four[i] }
+            ? n % 4 == 0 {
+                *i : 64 { 0 -> bytes[i] }
+                *i : 4 { k[n * 4 - 4 + (i + 1) % 4] -> bytes[i] }
+                -> lay
+                -> exchange
+                -> stand
+                *i : 4 { bytes[i] -> four[i] }
+                four[0] ^ extra -> four[0]
+                (extra >= 128 ? extra << 1 ^ 0x1B ! extra << 1) -> extra
+            }
+            *i : 4 { k[n * 4 - 16 + i] ^ four[i] -> k[n * 4 + i] }
+        }
+        *r : 11 {
+            *i : 64 { k[r * 16 + i % 16] -> bytes[i] }
+            -> lay
+            *i : 8 { p[i] -> keys[r * 8 + i] }
+        }
+        // The check multiplies with what zeros become
+        *i : 64 { 0 -> bytes[i] }
+        -> four_blocks
+        (bytes[0..], 0) -> numbers64 -> h1
+        (bytes[0..], 8) -> numbers64 -> h0
+    }
+    four_blocks <- {
+        -> lay
+        *i : 8 { p[i] ^ keys[i] -> p[i] }
+        *r : 1..11 {
+            -> exchange
+            *i : 8 {
+                +x = p[i]
+                +a = x & 0x1111111111111111 | x >> 4 & 0x0222022202220222 | x << 12 & 0x2000200020002000
+                a | x >> 8 & 0x0044004400440044 | x << 8 & 0x4400440044004400 | x << 4 & 0x8880888088808880 | x >> 12 & 0x0008000800080008 -> p[i]
+            }
+            ? r < 10 {
+                +t:u64[8] = 0
+                *i : 8 {
+                    +x = p[i]
+                    +one = x >> 1 & 0x7777777777777777 | x << 3 & 0x8888888888888888
+                    x ^ one -> t[i]
+                    one ^ (t[i] >> 2 & 0x3333333333333333 | t[i] << 2 & 0xCCCCCCCCCCCCCCCC) -> p[i]
+                }
+                p[0] ^ t[7] -> p[0]
+                *i : 1..8 { p[i] ^ t[i - 1] -> p[i] }
+                p[1] ^ t[7] -> p[1]
+                p[3] ^ t[7] -> p[3]
+                p[4] ^ t[7] -> p[4]
+            }
+            *i : 8 { p[i] ^ keys[r * 8 + i] -> p[i] }
+        }
+        -> stand
+    }
+    // Four blocks that look like chance, from this number on
+    make <- (nonce:text, count:u64) {
+        *b : 4 {
+            nonce[0..12] -> bytes[b * 16..b * 16 + 12]
+            *i : 4 { count + b >> (24 - i * 8) & 255 -> u8 -> bytes[b * 16 + 12 + i] }
+        }
+        -> four_blocks
+    }
+    turn <- (nonce:text, long:u64) {
+        +at = 0
+        +count = 2
+        * at < long {
+            (nonce, count) -> make
+            +n = long - at < 64 ? long - at ! 64
+            *i : n { data[at + i] ^ bytes[i] -> data[at + i] }
+            at + 64 -> at
+            count + 4 -> count
+        }
+    }
+    sixteen <- (high:u64, low:u64) {
+        y1 ^ high -> y1
+        y0 ^ low -> y0
+        +h0r = h0 -> mirrored
+        +h1r = h1 -> mirrored
+        +y0r = y0 -> mirrored
+        +y1r = y1 -> mirrored
+        +z0 = (y0, h0) -> crossed
+        +z1 = (y1, h1) -> crossed
+        +z2 = ((y0 ^ y1, h0 ^ h1) -> crossed) ^ z0 ^ z1
+        +w0 = (y0r, h0r) -> crossed
+        +w1 = (y1r, h1r) -> crossed
+        +w2 = ((y0r ^ y1r, h0r ^ h1r) -> crossed) ^ w0 ^ w1
+        (w0 -> mirrored) >> 1 -> w0
+        (w1 -> mirrored) >> 1 -> w1
+        (w2 -> mirrored) >> 1 -> w2
+        +v0 = z0
+        +v1 = w0 ^ z2
+        +v2 = z1 ^ w2
+        +v3 = w1
+        v3 << 1 | v2 >> 63 -> v3
+        v2 << 1 | v1 >> 63 -> v2
+        v1 << 1 | v0 >> 63 -> v1
+        v0 << 1 -> v0
+        v2 ^ v0 ^ v0 >> 1 ^ v0 >> 2 ^ v0 >> 7 -> v2
+        v1 ^ v0 << 63 ^ v0 << 62 ^ v0 << 57 -> v1
+        v3 ^ v1 ^ v1 >> 1 ^ v1 >> 2 ^ v1 >> 7 -> y1
+        v2 ^ v1 << 63 ^ v1 << 62 ^ v1 << 57 -> y0
+    }
+    padded <- t:text {
+        +at = 0
+        * at + 16 <= t.length {
+            ((t, at) -> numbers64, (t, at + 8) -> numbers64) -> sixteen
+            at + 16 -> at
+        }
+        ? at < t.length {
+            +last:u8[16] = 0
+            t[at..] -> last[0..t.length - at]
+            ((last[0..], 0) -> numbers64, (last[0..], 8) -> numbers64) -> sixteen
+        }
+    }
+    check <- (nonce:text, extra:text, hidden:text) {
+        0 -> y1
+        0 -> y0
+        extra -> padded
+        hidden -> padded
+        (extra.length * 8, hidden.length * 8) -> sixteen
+        (nonce, 1) -> make
+        *i : 8 {
+            y1 >> (56 - i * 8) & 255 -> u8 -> tag[i]
+            y0 >> (56 - i * 8) & 255 -> u8 -> tag[8 + i]
+        }
+        *i : 16 { tag[i] ^ bytes[i] -> tag[i] }
+    }
+    // `extra` is protected, but stays readable for everybody. The answer is 16 bytes longer than the text.
+    shut <- (nonce:text, extra:text, plain:text) -> sealed:text {
+        ? plain.length > size { fail "too much at once" }
+        plain -> data[0..plain.length]
+        (nonce, plain.length) -> turn
+        (nonce, extra, data[0..plain.length]) -> check
+        tag[0..] -> data[plain.length..plain.length + 16]
+        data[0..plain.length + 16] -> sealed
+    }
+    open <- (nonce:text, extra:text, sealed:text) -> plain:text {
+        ? sealed.length < 16 or sealed.length > size + 16 { fail "this was not sealed like that" }
+        +long = sealed.length - 16
+        (nonce, extra, sealed[0..long]) -> check
+        // Every byte is looked at, so nobody learns from the time it takes which one was wrong
+        +wrong:u8 = 0
+        *i : 16 { wrong | tag[i] ^ sealed[long + i] -> wrong }
+        ? wrong != 0 { fail "somebody changed this on the way" }
+        sealed[0..long] -> data[0..long]
+        (nonce, long) -> turn
+        data[0..long] -> plain
+    }
+}
+
+test "the example of the standard" {
+    +a = Aes[100]()
+    +key:u8[] = [0xFE, 0xFF, 0xE9, 0x92, 0x86, 0x65, 0x73, 0x1C, 0x6D, 0x6A, 0x8F, 0x94, 0x67, 0x30, 0x83, 0x08]
+    +nonce:u8[] = [0xCA, 0xFE, 0xBA, 0xBE, 0xFA, 0xCE, 0xDB, 0xAD, 0xDE, 0xCA, 0xF8, 0x88]
+    +extra:u8[] = [0xFE, 0xED, 0xFA, 0xCE, 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED, 0xFA, 0xCE, 0xDE, 0xAD, 0xBE, 0xEF,
+        0xAB, 0xAD, 0xDA, 0xD2]
+    +plain:u8[] = [0xD9, 0x31, 0x32, 0x25, 0xF8, 0x84, 0x06, 0xE5, 0xA5, 0x59, 0x09, 0xC5, 0xAF, 0xF5, 0x26, 0x9A,
+        0x86, 0xA7, 0xA9, 0x53, 0x15, 0x34, 0xF7, 0xDA, 0x2E, 0x4C, 0x30, 0x3D, 0x8A, 0x31, 0x8A, 0x72,
+        0x1C, 0x3C, 0x0C, 0x95, 0x95, 0x68, 0x09, 0x53, 0x2F, 0xCF, 0x0E, 0x24, 0x49, 0xA6, 0xB5, 0x25,
+        0xB1, 0x6A, 0xED, 0xF5, 0xAA, 0x0D, 0xE6, 0x57, 0xBA, 0x63, 0x7B, 0x39]
+    +hidden:u8[] = [0x42, 0x83, 0x1E, 0xC2, 0x21, 0x77, 0x74, 0x24, 0x4B, 0x72, 0x21, 0xB7, 0x84, 0xD0, 0xD4, 0x9C,
+        0xE3, 0xAA, 0x21, 0x2F, 0x2C, 0x02, 0xA4, 0xE0, 0x35, 0xC1, 0x7E, 0x23, 0x29, 0xAC, 0xA1, 0x2E,
+        0x21, 0xD5, 0x14, 0xB2, 0x54, 0x66, 0x93, 0x1C, 0x7D, 0x8F, 0x6A, 0x5A, 0xAC, 0x84, 0xAA, 0x05,
+        0x1B, 0xA3, 0x0B, 0x39, 0x6A, 0x0A, 0xAC, 0x97, 0x3D, 0x58, 0xE0, 0x91, 0x5B, 0xC9, 0x4F, 0xBC,
+        0x32, 0x21, 0xA5, 0xDB, 0x94, 0xFA, 0xE9, 0x5A, 0xE7, 0x12, 0x1A, 0x47]
+    key[0..] -> a
+    must ((nonce[0..], extra[0..], plain[0..]) -> a.shut) == hidden[0..]
+    must ((nonce[0..], extra[0..], hidden[0..]) -> a.open) == plain[0..]
+    hidden[70] ^ 1 -> hidden[70]
+    must ((nonce[0..], extra[0..], hidden[0..]) -> a.open ! "no") == "no"
+}

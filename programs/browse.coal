@@ -1,6 +1,6 @@
-// Reads web pages as text: browse ADDRESS. Only http, because https needs encryption that is not built yet.
+// Reads web pages as text: browse ADDRESS
 <- os { Console, up, down, left_key, home, end_key, page_up, page_down, clicked }
-<- web { Web }
+<- web { Web, Address }
 <- num { number }
 
 most = 524288
@@ -387,7 +387,7 @@ one_of <- (word:text, list:text) -> yes:bool {
     +old:u8[4096] = 0
     +sizes:u64[8] = 0
     +many:u64 = 0
-    +new:u8[1024] = 0
+    +at = Address()
 
     here -> t:text { now[0..size] -> t }
     keep <- {
@@ -409,46 +409,10 @@ one_of <- (word:text, list:text) -> yes:bool {
         0 -> sizes[many % 8]
     }
     go <- text {
-        +t = text
-        +full = t.length
-        *i : t.length { ? t[i] == '#' and i < full { i -> full } }
-        +n = 0
-        ? (full > 7 and t[0..7] == "http://") or (full > 8 and t[0..8] == "https://") or size == 0 {
-            ? full > 512 { fail "this address is too long" }
-            t[0..full] -> now[0..]
-            full -> size
-            done
-        }
-        ? full > 7 and t[0..7] == "mailto:" { fail "this is a mail address" }
-        // Relative to where we are
-        +from = size > 7 and now[0..7] == "http://" ? 7 ! 0
-        +slash = from
-        * slash < size and now[slash] != '/' { slash + 1 -> slash }
-        ? full == 0 { done }
-        ? full > 1 and t[0] == '/' and t[1] == '/' {
-            t[2..full] -> new[0..]
-            full - 2 -> n
-        }
-        ! {
-            ? t[0] == '/' { slash -> n }
-            ! {
-                +last = slash
-                +query = size
-                *i : slash..size { ? now[i] == '?' and query == size { i -> query } }
-                *i : slash..query { ? now[i] == '/' { i -> last } }
-                last -> n
-            }
-            now[0..n] -> new[0..]
-            ? t[0] != '/' {
-                '/' -> new[n]
-                n + 1 -> n
-            }
-            t[0..full] -> new[n..]
-            n + full -> n
-        }
-        ? n > 512 { fail "this address is too long" }
-        new[0..n] -> now[0..]
-        n -> size
+        now[0..size] -> at.set
+        text -> at.go
+        at.here -> now[0..]
+        at.here.length -> size
     }
 }
 
@@ -525,7 +489,7 @@ one_of <- (word:text, list:text) -> yes:bool {
     +note:text = ""
     ? linux.count > 0 { linux.args[0] -> browser.visit ! why { why -> note } }
     ! {
-        +first = ("open: http://", 0) -> question ! ""
+        +first = ("open: ", 0) -> question ! ""
         ? first == "" {
             -> console.stop
             !!
@@ -554,7 +518,7 @@ one_of <- (word:text, list:text) -> yes:bool {
             ? fine { -> browser.load ! why { why -> note } }
         }
         ! ? k == 'o' {
-            +new_one = ("open: http://", 0) -> question ! ""
+            +new_one = ("open: ", 0) -> question ! ""
             ? new_one != "" { -> way.leave_here }
             ? new_one != "" { new_one -> browser.visit ! why { why -> note } }
         }

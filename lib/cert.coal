@@ -352,6 +352,7 @@ read_cert <- t:text -> all_of:Cert {
             }
         }
     }
+    real <- (key:text, how:u64, message:text, signature:text) -> yes:bool { (key, how, message, signature) -> signatures.real ! false -> yes }
     named <- (t:text, c:Cert, host:text) -> yes:bool {
         false -> yes
         +numbers = host -> is_address

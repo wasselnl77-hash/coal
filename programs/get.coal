@@ -1,6 +1,6 @@
-// Fetches a file from the web: get http://example.com/file.txt [NAME]. Without a name it shows what it got.
+// Fetches a file from the web: get https://example.com/file.txt [NAME]. Without a name it shows what it got.
 <- io { Out }
-<- web { Web }
+<- web { Web, Address }
 
 #Main(linux) {
     +out = Out(linux @ 1)
@@ -10,10 +10,22 @@
         !! 2
     }
     +web = Web(linux)
-    linux.args[0] -> web.open ! why {
-        why -> errors
-        "\n" -> errors
-        !! 1
+    +address = Address()
+    linux.args[0] -> address.set
+    // The file may have moved, up to 6 times
+    *hop : 7 {
+        address.here -> web.open ! why {
+            why -> errors
+            "\n" -> errors
+            !! 1
+        }
+        ? web.status < 300 or web.status > 399 or web.leads_to == "" or hop == 6 { leave }
+        +was = address.secret
+        web.leads_to -> address.go
+        ? was and not address.secret {
+            "this leads to a place without encryption: \(address.here)\n" -> errors
+            !! 1
+        }
     }
     ? web.status != 200 {
         "the server says " -> errors

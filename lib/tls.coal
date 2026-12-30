@@ -1,0 +1,506 @@
+// Talks with a server so that nobody else can read or change it: TLS 1.3 with X25519 or P-256, and ChaCha20-Poly1305
+// or AES-128-GCM.
+// "example.com" -> tls.start on an open socket, text -> tls.write, and tls.read until it answers "".
+<- cert { Trust, Cert, piece_of, read_cert }
+<- aes { Aes }
+<- curve { Secret, OldSecret }
+<- hash { Sha256, Signed }
+<- os { Socket }
+<- seal { Seal }
+
+// What a server answers instead of a hello when it wants another kind of key
+again:u8 = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C
+]
+most = 16384
+
+#Tls(linux, socket) {
+    +trust = Trust(linux)
+    +talk = Sha256()
+    +empty = Sha256()
+    +mac = Signed()
+    +opener = Seal[most + 256]()
+    +closer = Seal[1100]()
+    // The same with the other cipher, when the server wants that one
+    +old_opener = Aes[most + 256]()
+    +old_closer = Aes[1100]()
+    +old = false
+
+    // One record as it comes in, and messages that may lie in several of them
+    +record:u8[most + 261] = 0
+    +got:u64 = 0
+    +kind:u64 = 0
+    +body_at:u64 = 0
+    +body_to:u64 = 0
+    +plain:u8[most + 256] = 0
+    +plain_size:u64 = 0
+    +words:u8[70000] = 0
+    +words_from:u64 = 0
+    +words_to:u64 = 0
+    +message_from:u64 = 0
+    +message_to:u64 = 0
+    +hidden = false
+    +hiding = false
+    +ended = false
+
+    +out:u8[2048] = 0
+    +used:u64 = 0
+    +made:u8[32] = 0
+    +base:u8[32] = 0
+    +theirs:u8[32] = 0
+    +mine:u8[32] = 0
+    +their_nonce:u8[12] = 0
+    +my_nonce:u8[12] = 0
+    +their_count:u64 = 0
+    +my_count:u64 = 0
+    +leaf_key:u8[2048] = 0
+    +leaf_size:u64 = 0
+
+    // --- Keys
+    extract <- (salt:text, secret:text) {
+        salt -> mac.key
+        secret -> mac
+        -> mac.finish
+        mac.now -> made[0..]
+    }
+    expand <- (secret:text, label:text, about:text, size:u64) {
+        +head:u8[3] = 0
+        size -> u8 -> head[1]
+        label.length + 6 -> u8 -> head[2]
+        +one:u8[1] = 0
+        secret -> mac.key
+        head[0..] -> mac
+        "tls13 " -> mac
+        label -> mac
+        about.length -> u8 -> one[0]
+        one[0..] -> mac
+        about -> mac
+        1 -> one[0]
+        one[0..] -> mac
+        -> mac.finish
+        mac.now -> made[0..]
+    }
+    use_theirs <- {
+        (theirs[0..], "key", "", old ? 16 ! 32) -> expand
+        ? old { made[0..16] -> old_opener } ! { made[0..] -> opener }
+        (theirs[0..], "iv", "", 12) -> expand
+        made[0..12] -> their_nonce[0..]
+        0 -> their_count
+        true -> hidden
+    }
+    use_mine <- {
+        (mine[0..], "key", "", old ? 16 ! 32) -> expand
+        ? old { made[0..16] -> old_closer } ! { made[0..] -> closer }
+        (mine[0..], "iv", "", 12) -> expand
+        made[0..12] -> my_nonce[0..]
+        0 -> my_count
+        true -> hiding
+    }
+
+    // --- Records
+    more <- need:u64 {
+        * got < need {
+            ? not (20000 -> socket.wait) { fail "the server does not answer" }
+            +n = (0, socket.number, record[got..], need - got) -> linux.call
+            ? n < 0 { fail "the connection is gone" }
+            ? n == 0 { fail "the connection was cut off" }
+            got + (n -> u64) -> got
+        }
+    }
+    // Reads the next one. What was in it is in plain[0..plain_size], and `kind` says what that is.
+    receive <- {
+        0 -> got
+        5 -> more
+        record[0] -> kind
+        +size = (record[3] -> u64) << 8 | record[4]
+        ? size > most + 256 or record[1] != 3 or kind < 20 or kind > 23 { fail "this server does not speak TLS" }
+        5 + size -> more
+        ? hidden and kind == 23 {
+            +nonce:u8[12] = 0
+            their_nonce[0..] -> nonce[0..]
+            *i : 8 { nonce[4 + i] ^ (their_count >> (56 - i * 8) & 255 -> u8) -> nonce[4 + i] }
+            their_count + 1 -> their_count
+            +inside:text = ""
+            ? old { (nonce[0..], record[0..5], record[5..5 + size]) -> old_opener.open -> inside }
+            ! { (nonce[0..], record[0..5], record[5..5 + size]) -> opener.open -> inside }
+            // Behind the text stands what kind it is, and zeros that hide how long it was
+            +long = inside.length
+            * long > 0 and inside[long - 1] == 0 { long - 1 -> long }
+            ? long == 0 { fail "the server sends something strange" }
+            inside[long - 1] -> kind
+            long - 1 -> plain_size
+            inside[0..plain_size] -> plain[0..plain_size]
+        } ! {
+            // Once there are keys, only the empty signal of older versions may come without them
+            ? hidden and kind != 20 { fail "the server sends something strange" }
+            ? size > most { fail "the server sends something strange" }
+            record[5..5 + size] -> plain[0..size]
+            size -> plain_size
+        }
+        ? kind == 21 {
+            ? plain_size == 2 and plain[1] == 0 { true -> ended }
+            ! {
+                +n:u64 = plain_size == 2 ? plain[1] ! 0
+                ? n == 40 or n == 70 or n == 71 { fail "the server and Coal know no common kind of encryption" }
+                ? n == 112 { fail "the server does not know this name" }
+                fail "the server refuses to talk (\(n))"
+            }
+        }
+    }
+    // Header and content leave in one piece. Some servers get stuck when they come separately.
+    send_record <- (what:u8, text) {
+        +inside:u8[1100] = 0
+        ? not hiding {
+            what -> inside[0]
+            3 -> inside[1]
+            // The very first one pretends to be older, for old machines on the way
+            (what == 22 ? 1 ! 3) -> u8 -> inside[2]
+            text.length >> 8 & 255 -> u8 -> inside[3]
+            text.length & 255 -> u8 -> inside[4]
+            text -> inside[5..5 + text.length]
+            inside[0..5 + text.length] -> socket.write
+            done
+        }
+        text -> inside[0..text.length]
+        what -> inside[text.length]
+        inside[0..text.length + 1] -> send_hidden
+    }
+    send_hidden <- text {
+        +whole:u8[1200] = 0
+        23 -> whole[0]
+        3 -> whole[1]
+        3 -> whole[2]
+        +size = text.length + 16
+        size >> 8 -> u8 -> whole[3]
+        size & 255 -> u8 -> whole[4]
+        +nonce:u8[12] = 0
+        my_nonce[0..] -> nonce[0..]
+        *i : 8 { nonce[4 + i] ^ (my_count >> (56 - i * 8) & 255 -> u8) -> nonce[4 + i] }
+        my_count + 1 -> my_count
+        ? old { (nonce[0..], whole[0..5], text) -> old_closer.shut -> whole[5..5 + size] }
+        ! { (nonce[0..], whole[0..5], text) -> closer.shut -> whole[5..5 + size] }
+        whole[0..5 + size] -> socket.write
+    }
+
+    // --- Messages of the greeting
+    // The next one lies in words[message_from..message_to], with four bytes in front that say what it is
+    message -> what:u64 {
+        * {
+            ? words_to - words_from >= 4 {
+                +size = (words[words_from + 1] -> u64) << 16 | (words[words_from + 2] -> u64) << 8 | words[words_from + 3]
+                ? size > 65000 { fail "the server says too much" }
+                ? words_to - words_from >= size + 4 {
+                    words_from -> message_from
+                    words_from + 4 + size -> message_to
+                    message_to -> words_from
+                    words[message_from] -> what
+                    done
+                }
+            }
+            -> receive
+            -> keep
+        }
+    }
+    // Puts what came in behind the other messages
+    keep <- {
+        ? kind == 20 { done }
+        ? kind != 22 or plain_size == 0 { fail "the server sends something strange" }
+        ? words_to + plain_size > 70000 {
+            // What was read already can go
+            +rest = words_to - words_from
+            *i : rest { words[words_from + i] -> words[i] }
+            0 -> words_from
+            rest -> words_to
+            ? words_to + plain_size > 70000 { fail "the server says too much" }
+        }
+        plain[0..plain_size] -> words[words_to..words_to + plain_size]
+        words_to + plain_size -> words_to
+    }
+    heard <- { words[message_from..message_to] -> talk }
+
+    byte <- n:u64 {
+        n & 255 -> u8 -> out[used]
+        used + 1 -> used
+    }
+    pair <- n:u64 {
+        n >> 8 -> byte
+        n -> byte
+    }
+    add <- text {
+        ? used + text.length > 2000 { fail "this name is too long" }
+        text -> out[used..used + text.length]
+        used + text.length -> used
+    }
+    chance <- { *k : 4 {
+            +r = linux.random.next
+            *i : 8 { r >> (i * 8) -> byte }
+    } }
+
+    start <- host:text {
+        ? host.length == 0 or host.length > 253 { fail "this is no name" }
+        false -> hidden
+        false -> hiding
+        false -> ended
+        0 -> words_from
+        0 -> words_to
+        -> talk.clear
+        +secret = Secret(linux.random)
+        +old_secret = OldSecret(linux.random)
+        // The hello: version, 32 random bytes, a number for this conversation, and what we know
+        0 -> used
+        1 -> byte
+        0 -> byte
+        0 -> pair
+        0x0303 -> pair
+        -> chance
+        32 -> byte
+        -> chance
+        4 -> pair
+        0x1303 -> pair
+        0x1301 -> pair
+        0x0100 -> pair
+        +extras = used
+        0 -> pair
+        ? not (host -> is_number) {
+            0 -> pair
+            host.length + 5 -> pair
+            host.length + 3 -> pair
+            0 -> byte
+            host.length -> pair
+            host -> add
+        }
+        // Curves: X25519 and P-256
+        10 -> pair
+        6 -> pair
+        4 -> pair
+        0x001D -> pair
+        0x0017 -> pair
+        // Signatures we can check
+        13 -> pair
+        18 -> pair
+        16 -> pair
+        0x0403 -> pair
+        0x0503 -> pair
+        0x0804 -> pair
+        0x0805 -> pair
+        0x0806 -> pair
+        0x0401 -> pair
+        0x0501 -> pair
+        0x0601 -> pair
+        // What we want to talk about
+        16 -> pair
+        11 -> pair
+        9 -> pair
+        8 -> byte
+        "http/1.1" -> add
+        // Only TLS 1.3
+        43 -> pair
+        3 -> pair
+        2 -> byte
+        0x0304 -> pair
+        51 -> pair
+        107 -> pair
+        105 -> pair
+        0x001D -> pair
+        32 -> pair
+        secret.public -> add
+        0x0017 -> pair
+        65 -> pair
+        old_secret.public -> add
+        +end = used
+        extras -> used
+        end - extras - 2 -> pair
+        2 -> used
+        end - 4 -> pair
+        out[0..end] -> talk
+        (22, out[0..end]) -> send_record
+
+        // --- Their hello
+        ? message != 2 or message_to - message_from < 76 { fail "the server sends something strange" }
+        +from = message_from + 4
+        ? words[from + 2..from + 34] == again[0..] { fail "the server and Coal know no common kind of key" }
+        +at = from + 34
+        at + 1 + words[at] -> at
+        ? at + 5 > message_to { fail "the server sends something strange" }
+        +cipher = (words[at] -> u64) << 8 | words[at + 1]
+        at + 5 -> at
+        +version:u64 = 0
+        +key_at:u64 = 0
+        +key_long:u64 = 0
+        * at + 4 <= message_to {
+            +what = (words[at] -> u64) << 8 | words[at + 1]
+            +size = (words[at + 2] -> u64) << 8 | words[at + 3]
+            ? at + 4 + size > message_to { fail "the server sends something strange" }
+            ? what == 43 and size == 2 { (words[at + 4] -> u64) << 8 | words[at + 5] -> version }
+            ? what == 51 and size > 4 and words[at + 4] == 0 {
+                at + 8 -> key_at
+                size - 4 -> key_long
+                ? words[at + 6] != 0 or words[at + 7] != key_long or key_long != (words[at + 5] == 0x1D ? 32 ! words[at + 5] == 0x17 ? 65 ! 0) { 0 -> key_at }
+            }
+            at + 4 + size -> at
+        }
+        ? version != 0x0304 { fail "this server only knows older encryption than TLS 1.3" }
+        ? cipher != 0x1303 and cipher != 0x1301 or key_at == 0 { fail "the server and Coal know no common kind of encryption" }
+        cipher == 0x1301 -> old
+        -> heard
+        +nothing:u8[32] = 0
+        -> empty.clear
+        -> empty.finish
+        (nothing[0..], nothing[0..]) -> extract
+        made[0..] -> base[0..]
+        (base[0..], "derived", empty.now, 32) -> expand
+        made[0..] -> base[0..]
+        +theirs_is = words[key_at..key_at + key_long]
+        ? key_long == 65 { (base[0..], theirs_is -> old_secret.common) -> extract } ! { (base[0..], theirs_is -> secret.common) -> extract }
+        made[0..] -> base[0..]
+        -> talk.peek
+        (base[0..], "s hs traffic", talk.now, 32) -> expand
+        made[0..] -> theirs[0..]
+        (base[0..], "c hs traffic", talk.now, 32) -> expand
+        made[0..] -> mine[0..]
+        // Nothing may be left over from before there were keys
+        ? words_from != words_to { fail "the server sends something strange" }
+        -> use_theirs
+
+        // --- Who they are. The order is fixed.
+        ? message != 8 { fail "the server sends something strange" }
+        -> heard
+        +next_is = message
+        +asked = next_is == 13
+        ? asked {
+            -> heard
+            message -> next_is
+        }
+        ? next_is != 11 { fail "the server shows no certificate" }
+        +c = message_from + 4
+        ? message_to - c < 9 or words[c] != 0 { fail "the server shows no certificate" }
+        +list = words[c + 4..message_to]
+        ? list.length != ((words[c + 1] -> u64) << 16 | (words[c + 2] -> u64) << 8 | words[c + 3]) { fail "the server sends something strange" }
+        (list, host, linux.clock.unix) -> trust.check
+        +leaf_long = (list[0] -> u64) << 16 | (list[1] -> u64) << 8 | list[2]
+        +leaf = list[3..3 + leaf_long]
+        +its:Cert = leaf -> read_cert
+        its.key_to - its.key_from -> leaf_size
+        ? leaf_size > 2048 { fail "the key of the server is too long" }
+        leaf[its.key_from..its.key_to] -> leaf_key[0..leaf_size]
+        -> heard
+        -> talk.peek
+        // They sign what was said so far, so it is really them and not somebody with a copy of the certificate
+        ? message != 15 or message_to - message_from < 8 { fail "the server does not prove who it is" }
+        +signed:u8[130] = ' '
+        "TLS 1.3, server CertificateVerify" -> signed[64..97]
+        0 -> signed[97]
+        talk.now -> signed[98..130]
+        message_from + 4 -> c
+        +how = (words[c] -> u64) << 8 | words[c + 1]
+        +long = (words[c + 2] -> u64) << 8 | words[c + 3]
+        ? c + 4 + long != message_to or how >> 8 != 8 and how != 0x0403 and how != 0x0503 { fail "the server does not prove who it is" }
+        ? not ((leaf_key[0..leaf_size], how, signed[0..], words[c + 4..message_to]) -> trust.real) { fail "the server does not prove who it is" }
+        -> heard
+        -> talk.peek
+        (theirs[0..], "finished", "", 32) -> expand
+        made[0..] -> mac.key
+        talk.now -> mac
+        -> mac.finish
+        ? message != 20 or message_to - message_from != 36 { fail "the server sends something strange" }
+        +wrong:u8 = 0
+        *i : 32 { wrong | mac.now[i] ^ words[message_from + 4 + i] -> wrong }
+        ? wrong != 0 { fail "somebody changed the greeting on the way" }
+        -> heard
+        ? words_from != words_to { fail "the server sends something strange" }
+
+        // --- Our end of it, still with the keys of the greeting
+        -> talk.peek
+        +so_far:u8[32] = 0
+        talk.now -> so_far[0..]
+        +signal:u8[1] = 1
+        (20, signal[0..]) -> send_record
+        -> use_mine
+        ? asked {
+            // We have no certificate of our own
+            +none:u8[] = [11, 0, 0, 4, 0, 0, 0, 0]
+            none[0..] -> talk
+            (22, none[0..]) -> send_record
+        }
+        -> talk.peek
+        (mine[0..], "finished", "", 32) -> expand
+        made[0..] -> mac.key
+        talk.now -> mac
+        -> mac.finish
+        +fin:u8[36] = 0
+        20 -> fin[0]
+        32 -> fin[3]
+        mac.now -> fin[4..36]
+        (22, fin[0..]) -> send_record
+
+        // --- The keys for everything else
+        (base[0..], "derived", empty.now, 32) -> expand
+        made[0..] -> base[0..]
+        (base[0..], nothing[0..]) -> extract
+        made[0..] -> base[0..]
+        (base[0..], "s ap traffic", so_far[0..], 32) -> expand
+        made[0..] -> theirs[0..]
+        (base[0..], "c ap traffic", so_far[0..], 32) -> expand
+        made[0..] -> mine[0..]
+        -> use_theirs
+        -> use_mine
+    }
+    is_number <- host:text -> yes:bool {
+        true -> yes
+        *b : host { ? (b < '0' or b > '9') and b != '.' { false -> yes } }
+    }
+
+    write <- text {
+        +at = 0
+        * at < text.length {
+            +n = text.length - at < 1000 ? text.length - at ! 1000
+            (23, text[at..at + n]) -> send_record
+            at + n -> at
+        }
+    }
+    // The next piece, or "" when the server has said everything
+    read -> t:text {
+        * not ended {
+            -> receive
+            ? ended { leave }
+            ? kind == 23 {
+                ? plain_size == 0 { next }
+                plain[0..plain_size] -> t
+                done
+            }
+            -> keep
+            // Tickets for the next time are not used. New keys are.
+            * words_to - words_from >= 4 {
+                +size = (words[words_from + 1] -> u64) << 16 | (words[words_from + 2] -> u64) << 8 | words[words_from + 3]
+                ? size > 65000 { fail "the server says too much" }
+                ? words_to - words_from < size + 4 { leave }
+                +what = words[words_from]
+                +wants = size == 1 and words[words_from + 4] == 1
+                words_from + 4 + size -> words_from
+                ? what == 24 {
+                    ? words_from != words_to { fail "the server sends something strange" }
+                    (theirs[0..], "traffic upd", "", 32) -> expand
+                    made[0..] -> theirs[0..]
+                    -> use_theirs
+                    ? wants {
+                        +answer:u8[] = [24, 0, 0, 1, 0]
+                        (22, answer[0..]) -> send_record
+                        (mine[0..], "traffic upd", "", 32) -> expand
+                        made[0..] -> mine[0..]
+                        -> use_mine
+                    }
+                } ! ? what != 4 { fail "the server sends something strange" }
+            }
+        }
+        "" -> t
+    }
+    // Says goodbye, so the other side knows that this was all
+    finish <- {
+        ? hiding {
+            +bye:u8[] = [1, 0]
+            (21, bye[0..]) -> send_record ! { }
+        }
+        false -> hiding
+    }
+}

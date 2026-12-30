@@ -354,7 +354,8 @@ ip_number <- text -> n:u64 {
     write <- text {
         +at = 0
         * at < text.length {
-            +n = (1, fd, text[at..], text.length - at) -> linux.call
+            // 0x4000: when nobody listens any more, that is an answer and not the end of the program
+            +n = (44, fd, text[at..], text.length - at, 0x4000, 0, 0) -> linux.call
             ? n <= 0 { fail "the connection is gone" }
             at + (n -> u64) -> at
         }
