@@ -1,0 +1,313 @@
+/// Gives every value a real register. The ones that are used most choose first, and whoever finds
+/// nothing free lives on the stack. Nobody saves registers for anybody: functions never send to
+/// themselves, so whoever calls one already knows exactly which registers it changes.
+namespace coal.native
+
+/// Where a value is: 0 to 15 are registers, 16 to 31 the ones for decimal numbers, and then the stack.
+pub const SPILL: u64 = 0x100000000
+pub const OUTGOING: u64 = 0x200000000
+pub const INCOMING: u64 = 0x300000000
+
+/// Registers for what goes into a function, and for what comes out. 4 is the stack, and 10 and 11 (and 30 and 31)
+/// belong to whoever writes the bytes.
+pub const GOES_IN: [u64; 8] = [7, 6, 2, 1, 8, 9, 0, 3]
+pub const COMES_OUT: [u64; 4] = [0, 2, 1, 6]
+const CHOICE: [u64; 13] = [0, 1, 2, 6, 7, 8, 9, 3, 5, 12, 13, 14, 15]
+
+pub struct Placed {
+    pub at: Vec<u64>
+    pub spill: u64 = 0
+    pub used: u64 = 0
+}
+
+/// Every register an instruction reads.
+pub fn reads(f: Func, i: Ins, mut out: Vec<u64>) {
+    out.clear()
+    if i.a is .R(r) { out.push(r) }
+    if i.b is .R(r) { out.push(r) }
+    if i.c is .R(r) { out.push(r) }
+    if i.op is .Call | .Asm | .Ret | .Pick { for a in f.more[i.x].args { if a is .R(r) { out.push(r) } } }
+}
+
+pub fn writes(f: Func, i: Ins, mut out: Vec<u64>) {
+    out.clear()
+    if i.d != NO { out.push(i.d) }
+    if i.op is .Call | .Asm { for r in f.more[i.x].gets { out.push(r) } }
+}
+
+/// Where a block leads.
+pub fn leads(f: Func, b: u64, mut out: Vec<u64>) {
+    out.clear()
+    let n = f.blocks[b].ins.len()
+    if n == 0 { return }
+    let i = f.blocks[b].ins[n - 1]
+    if i.op is .Jmp { out.push(i.x) }
+    if i.op is .Br { out.push(i.x); out.push(i.y) }
+    if i.op is .Switch { for w in f.more[i.x].ways { out.push(w) }; out.push(i.y) }
+}
+
+fn bit(r: u64) -> u64 { 1u64 << r }
+
+/// Registers an instruction changes besides its result, and whether what it reads has to survive that.
+fn spoils(u: Unit, f: Func, i: Ins) -> (u64, bool) {
+    match i.op {
+        .UDiv | .URem | .SDiv | .SRem | .High => (bit(0) | bit(2), true),
+        .Shl | .Shr | .Sar => (if i.b is .R(_) { bit(1) } else { 0 }, true),
+        .Copy => (bit(0), true),
+        .Asm => {
+            let m = bit(1)
+            for r in f.more[i.x].ins { m = m | bit(r) }
+            for r in f.more[i.x].outs { m = m | bit(r) }
+            (m, false)
+        }
+        .Call => {
+            let m: u64 = 0
+            let g = u.globals[f.more[i.x].to].func
+            if g == NO || !u.funcs[g].done { return (0xFFFFFFFF, false) }
+            m = u.funcs[g].dirty
+            let ints: u64 = 0
+            let decs: u64 = 0
+            for p in u.funcs[g].params {
+                if u.funcs[g].regs[p].flt { if decs < 8 { m = m | bit(16 + decs) }; decs += 1 }
+                else { if ints < 8 { m = m | bit(GOES_IN[ints]) }; ints += 1 }
+            }
+            ints = 0
+            decs = 0
+            for flt in u.funcs[g].gives { if flt { m = m | bit(16 + decs); decs += 1 } else { m = m | bit(COMES_OUT[ints]); ints += 1 } }
+            (m, false)
+        }
+        _ => (0, false),
+    }
+}
+
+/// How deep in loops every block is. Whoever jumps back closes one.
+pub fn depths(f: Func) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(f.blocks.len(), 0u64)
+    let to: Vec<u64> = []
+    let last: Vec<u64> = Vec.filled(f.blocks.len(), NO)
+    for b in 0..f.blocks.len() {
+        leads(f, b, mut to)
+        for h in to { if h <= b { last[h] = b } }
+    }
+    for h in 0..last.len() { if last[h] != NO { for b in h..=last[h] { if out[b] < 6 { out[b] += 1 } } } }
+    out
+}
+
+/// Whether these places in a row of bits are free, and taking them.
+fn free(bits: Vec<u64>, base: u64, from: u64, to: u64) -> bool {
+    let a = from / 64
+    let z = to / 64
+    let first = 0xFFFFFFFFFFFFFFFFu64 << (from % 64)
+    let last = 0xFFFFFFFFFFFFFFFFu64 >> (63 - to % 64)
+    if a == z { return bits[base + a] & first & last == 0 }
+    if bits[base + a] & first != 0 || bits[base + z] & last != 0 { return false }
+    for k in a + 1..z { if bits[base + k] != 0 { return false } }
+    true
+}
+fn take(mut bits: Vec<u64>, base: u64, from: u64, to: u64) {
+    let a = from / 64
+    let z = to / 64
+    let first = 0xFFFFFFFFFFFFFFFFu64 << (from % 64)
+    let last = 0xFFFFFFFFFFFFFFFFu64 >> (63 - to % 64)
+    if a == z { bits[base + a] = bits[base + a] | (first & last); return }
+    bits[base + a] = bits[base + a] | first
+    bits[base + z] = bits[base + z] | last
+    for k in a + 1..z { bits[base + k] = 0xFFFFFFFFFFFFFFFF }
+}
+
+pub fn place(u: Unit, f: Func) -> Placed {
+    let n = f.regs.len()
+    let blocks = f.blocks.len()
+    let depth = depths(f)
+    let use_: Vec<u64> = []
+    let def: Vec<u64> = []
+    let to: Vec<u64> = []
+    // Only values that are needed in several blocks take part in the search for who needs what where.
+    let home: Vec<u64> = Vec.filled(n, NO)
+    let wide: Vec<u64> = Vec.filled(n, NO)
+    let shared: Vec<u64> = []
+    for p in f.params { home[p] = 0 }
+    for b in 0..blocks {
+        for i in f.blocks[b].ins {
+            reads(f, i, mut use_)
+            writes(f, i, mut def)
+            for r in def { use_.push(r) }
+            for r in use_ {
+                if home[r] == NO { home[r] = b }
+                else if home[r] != b && wide[r] == NO { wide[r] = shared.len(); shared.push(r) }
+            }
+        }
+    }
+    let words = shared.len() / 64 + 1
+    let gen: Vec<u64> = Vec.filled(words * blocks, 0u64)
+    let kill: Vec<u64> = Vec.filled(words * blocks, 0u64)
+    let into: Vec<u64> = Vec.filled(words * blocks, 0u64)
+    for b in 0..blocks {
+        for i in f.blocks[b].ins {
+            reads(f, i, mut use_)
+            for r in use_ {
+                let s = wide[r]
+                if s != NO && kill[b * words + s / 64] >> (s % 64) & 1 == 0 { gen[b * words + s / 64] = gen[b * words + s / 64] | bit(s % 64) }
+            }
+            writes(f, i, mut def)
+            for r in def {
+                let s = wide[r]
+                if s != NO { kill[b * words + s / 64] = kill[b * words + s / 64] | bit(s % 64) }
+            }
+        }
+    }
+    let live: Vec<u64> = Vec.filled(words, 0u64)
+    let again = true
+    while again {
+        again = false
+        for back in 0..blocks {
+            let b = blocks - 1 - back
+            leads(f, b, mut to)
+            for k in 0..words { live[k] = 0 }
+            for t in to { for k in 0..words { live[k] = live[k] | into[t * words + k] } }
+            for k in 0..words {
+                let v = gen[b * words + k] | (live[k] & (0xFFFFFFFFFFFFFFFF ^ kill[b * words + k]))
+                if v != into[b * words + k] { into[b * words + k] = v; again = true }
+            }
+        }
+    }
+    // Every instruction has four places: reading, spoiling, reading late, writing. The first four are for what comes in.
+    let total: u64 = 1
+    for b in f.blocks { total += b.ins.len() }
+    let row = total * 4 / 64 + 1
+    let busy: Vec<u64> = Vec.filled(row * 32, 0u64)
+    let ranges: Vec<Vec<(u64, u64)>> = [[] for _ in f.regs]
+    let open: Vec<u64> = Vec.filled(n, NO)
+    let weight: Vec<u64> = Vec.filled(n, 0u64)
+    let wants: Vec<Vec<(u64, u64)>> = [[] for _ in f.regs]
+    let friends: Vec<Vec<(u64, u64)>> = [[] for _ in f.regs]
+    let end = total * 4
+    let powers: [u64; 7] = [1, 10, 100, 1000, 10000, 100000, 1000000]
+    let hot: Vec<u64> = []
+    for back in 0..blocks {
+        let b = blocks - 1 - back
+        let size = f.blocks[b].ins.len()
+        let first = end - size * 4
+        let heavy = powers[depth[b]]
+        leads(f, b, mut to)
+        for k in 0..words { live[k] = 0 }
+        for t in to { for k in 0..words { live[k] = live[k] | into[t * words + k] } }
+        hot.clear()
+        for k in 0..words {
+            let v = live[k]
+            while v != 0 {
+                let s = v.trailing_zeros()
+                v = v & (v - 1)
+                let r = shared[k * 64 + s]
+                open[r] = end - 1
+                hot.push(r)
+            }
+        }
+        for j in 0..size {
+            let at = end - 4 - j * 4
+            let i = f.blocks[b].ins[size - 1 - j]
+            writes(f, i, mut def)
+            for r in def {
+                weight[r] += heavy
+                ranges[r].push((at + 3, if open[r] == NO { at + 3 } else { open[r] }))
+                open[r] = NO
+            }
+            let bad = spoils(u, f, i)
+            for r in 0..32u64 { if bad.0 >> r & 1 == 1 { take(mut busy, r * row, at + 1, at + 1) } }
+            reads(f, i, mut use_)
+            for r in use_ {
+                weight[r] += heavy
+                if open[r] == NO { open[r] = if bad.1 { at + 2 } else { at }; hot.push(r) }
+            }
+            if i.op is .Mov | .FMov { if i.a is .R(s) { friends[s].push((i.d, heavy)); friends[i.d].push((s, heavy)) } }
+            else if i.d != NO { if i.a is .R(s) { friends[s].push((i.d, heavy / 2)); friends[i.d].push((s, heavy / 2)) } }
+            if i.op is .Call {
+                let m: view More = f.more[i.x]
+                let ints: u64 = 0
+                let decs: u64 = 0
+                for a in m.args {
+                    if a is .R(r) {
+                        if f.regs[r].flt { if decs < 8 { wants[r].push((16 + decs, heavy)) }; decs += 1; continue }
+                        if ints < 8 { wants[r].push((GOES_IN[ints], heavy)) }
+                    }
+                    ints += 1
+                }
+                ints = 0
+                decs = 0
+                for r in m.gets { if f.regs[r].flt { wants[r].push((16 + decs, heavy)); decs += 1 } else { wants[r].push((COMES_OUT[ints], heavy)); ints += 1 } }
+            }
+            if i.op is .Asm {
+                let m: view More = f.more[i.x]
+                for k in 0..m.args.len() { if m.args[k] is .R(r) { wants[r].push((m.ins[k], heavy)) } }
+                for k in 0..m.gets.len() { wants[m.gets[k]].push((m.outs[k], heavy)) }
+            }
+            if i.op is .Ret {
+                let ints: u64 = 0
+                let decs: u64 = 0
+                for k in 0..f.more[i.x].args.len() {
+                    let a = f.more[i.x].args[k]
+                    if f.gives[k] { if a is .R(r) { wants[r].push((16 + decs, heavy)) }; decs += 1 }
+                    else { if a is .R(r) { wants[r].push((COMES_OUT[ints], heavy)) }; ints += 1 }
+                }
+            }
+        }
+        for r in hot { if open[r] != NO { ranges[r].push((first, open[r])); open[r] = NO } }
+        end = first
+    }
+    let ints: u64 = 0
+    let decs: u64 = 0
+    for p in f.params {
+        // What came in is there from the first moment.
+        ranges[p].push((3, 3))
+        if home[p] == 0 && ranges[p].len() > 1 { let l = ranges[p].len() - 2; if ranges[p][l].0 == 4 { ranges[p][l] = (3, ranges[p][l].1) } }
+        if f.regs[p].flt { if decs < 8 { wants[p].push((16 + decs, 1)) }; decs += 1 } else { if ints < 8 { wants[p].push((GOES_IN[ints], 1)) }; ints += 1 }
+    }
+    let order: Vec<(u64, u64)> = []
+    for r in 0..n {
+        if ranges[r].len() == 0 { continue }
+        let long: u64 = 0
+        for x in ranges[r] { long += x.1 - x.0 + 1 }
+        order.push((weight[r] * 4096 / (long + 8), r))
+    }
+    order.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let out = Placed { at: Vec.filled(n, NO) }
+    let rows: Vec<Vec<u64>> = []
+    let score: Vec<u64> = Vec.filled(32, 0u64)
+    for o in order {
+        let r = o.1
+        for k in 0..32u64 { score[k] = 0 }
+        for w in wants[r] { score[w.0] += w.1 * 2 }
+        for w in friends[r] { if out.at[w.0] < 32 { score[out.at[w.0]] += w.1 * 2 } }
+        let best: u64 = NO
+        let count: u64 = if f.regs[r].flt { 14 } else { 13 }
+        for k in 0..count {
+            let c = if f.regs[r].flt { 16 + k } else { CHOICE[k] }
+            // Registers that are in use anyway cost whoever calls this nothing new.
+            let points = score[c] * 2 + (if out.used >> c & 1 == 1 { 1 } else { 0 })
+            if best != NO && points <= score[best] * 2 + (if out.used >> best & 1 == 1 { 1 } else { 0 }) { continue }
+            let fits = true
+            for x in ranges[r] { if fits && !free(busy, c * row, x.0, x.1) { fits = false } }
+            if fits { best = c }
+        }
+        if best != NO {
+            for x in ranges[r] { take(mut busy, best * row, x.0, x.1) }
+            out.at[r] = best
+            out.used = out.used | bit(best)
+            continue
+        }
+        // Places on the stack can be shared by values that are never needed at the same time.
+        let size: u64 = if f.regs[r].big { 2 } else { 1 }
+        let k: u64 = 0
+        loop {
+            while rows.len() < k + size { rows.push(Vec.filled(row, 0u64)) }
+            let fits = true
+            for j in 0..size { for x in ranges[r] { if fits && !free(rows[k + j], 0, x.0, x.1) { fits = false } } }
+            if fits { break }
+            k += 1
+        }
+        for j in 0..size { for x in ranges[r] { take(mut rows[k + j], 0, x.0, x.1) } }
+        out.at[r] = SPILL + k * 8
+    }
+    out.spill = rows.len() * 8
+    out
+}

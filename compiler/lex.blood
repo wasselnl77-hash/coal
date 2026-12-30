@@ -35,7 +35,7 @@ priv const SINGLES: str = "#+-?!=:@$$*/%<>&|^(){}[],."
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || is_digit(c) }
 
-priv fn digit_value(c: u8) -> u64 {
+fn digit_value(c: u8) -> u64 {
     if is_digit(c) { return (c - '0').to_u64() }
     if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
     if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }

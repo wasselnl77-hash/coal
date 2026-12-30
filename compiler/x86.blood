@@ -1,0 +1,949 @@
+/// The bytes of the processor, and the finished program around them.
+namespace coal.native
+
+/// A place in the code that needs an address once everything has one.
+struct Fix { at: u64, to: u64, by: u64, near: bool }
+
+struct Code {
+    bytes: Vec<u8> = []
+    fixes: Vec<Fix> = []
+    /// Where the blocks of this function start, and who jumps there.
+    marks: Vec<u64> = []
+    jumps: Vec<(u64, u64)> = []
+    at: Vec<u64> = []
+    /// Stack room: for what others are given, for registers that found no place, then the pieces of the function.
+    given: u64 = 0
+    spill: u64 = 0
+    slots: Vec<u64> = []
+    frame: u64 = 0
+    /// Kernels leave the registers for decimal numbers alone.
+    plain: bool = false
+}
+
+/// An address as the processor takes it.
+@derive(Copy)
+struct Mem { base: u64 = 0xFFFFFFFF, idx: u64 = 0xFFFFFFFF, scale: u64 = 1, disp: u64 = 0, sym: u64 = 0xFFFFFFFF }
+
+const RSP: u64 = 4
+const T0: u64 = 10
+const T1: u64 = 11
+const X0: u64 = 30
+const X1: u64 = 31
+
+fn Code.b(mut c: Code, n: u64) { c.bytes.push((n & 255).to_u8()) }
+fn Code.b4(mut c: Code, n: u64) { for i in 0..4u64 { c.b(n >> (i * 8)) } }
+fn Code.b8(mut c: Code, n: u64) { for i in 0..8u64 { c.b(n >> (i * 8)) } }
+
+pub fn fits32(n: u64) -> bool { n < 0x80000000 || n >= 0xFFFFFFFF80000000 }
+fn fits8(n: u64) -> bool { n < 0x80 || n >= 0xFFFFFFFFFFFFFF80 }
+
+/// Prefix, REX, code: `r` goes with `m` or with register `rm`. `w` is the size; 8 bit registers need REX from 4 on.
+fn Code.head(mut c: Code, pre: u64, op: u64, w: u64, r: u64, x: u64, b: u64, low: bool) {
+    if w == 16 && pre == 0 { c.b(0x66) }
+    if pre != 0 { c.b(pre) }
+    let rex: u64 = (if w == 64 { 8 } else { 0 }) | (r >> 3 & 1) << 2 | (x >> 3 & 1) << 1 | (b >> 3 & 1)
+    if rex != 0 || low { c.b(0x40 | rex) }
+    if op > 0xFFFF { c.b(op >> 16) }
+    if op > 0xFF { c.b(op >> 8) }
+    c.b(op)
+}
+/// Both are registers.
+fn Code.rr(mut c: Code, pre: u64, op: u64, w: u64, r: u64, rm: u64) {
+    c.head(pre, op, w, r, 0, rm, w == 8 && ((r & 15) >= 4 || (rm & 15) >= 4))
+    c.b(0xC0 | (r & 7) << 3 | (rm & 7))
+}
+/// `tail` bytes of a constant follow.
+fn Code.rm(mut c: Code, pre: u64, op: u64, w: u64, r: u64, m: Mem) {
+    c.head(pre, op, w, r, if m.idx == NO { 0 } else { m.idx }, if m.base == NO { 0 } else { m.base }, w == 8 && (r & 15) >= 4)
+    let reg = (r & 7) << 3
+    if m.base == NO {
+        c.b(reg | 4)
+        let s: u64 = match m.scale { 2 => 1, 4 => 2, 8 => 3, _ => 0 }
+        c.b(s << 6 | (if m.idx == NO { 4 } else { m.idx & 7 }) << 3 | 5)
+        if m.sym != NO { c.fixes.push(Fix { at: c.bytes.len(), to: m.sym, by: m.disp, near: false }) }
+        c.b4(m.disp)
+        return
+    }
+    let mode: u64 = if m.sym != NO || !fits8(m.disp) { 2 } else if m.disp == 0 && (m.base & 7) != 5 { 0 } else { 1 }
+    if m.idx != NO || (m.base & 7) == 4 {
+        c.b(mode << 6 | reg | 4)
+        let s: u64 = match m.scale { 2 => 1, 4 => 2, 8 => 3, _ => 0 }
+        c.b(s << 6 | (if m.idx == NO { 4 } else { m.idx & 7 }) << 3 | (m.base & 7))
+    } else { c.b(mode << 6 | reg | (m.base & 7)) }
+    if mode == 1 { c.b(m.disp) }
+    if mode == 2 {
+        if m.sym != NO { c.fixes.push(Fix { at: c.bytes.len(), to: m.sym, by: m.disp, near: false }) }
+        c.b4(m.disp)
+    }
+}
+
+fn Code.stack(c: Code, loc: u64) -> Mem {
+    let off = loc & 0xFFFFFFFF
+    Mem { base: 4, disp: if loc >= INCOMING { c.frame + 8 + off } else if loc >= OUTGOING { off } else { c.given + off } }
+}
+
+fn Code.mov(mut c: Code, d: u64, s: u64) { if d != s { c.rr(0, 0x89, 64, s, d) } }
+fn Code.fmov(mut c: Code, d: u64, s: u64) { if d != s { c.rr(0, 0x0F28, 32, d, s) } }
+
+/// Puts a number into a register and leaves the flags alone.
+fn Code.set(mut c: Code, d: u64, n: u64) {
+    if n < 0x100000000 { c.head(0, 0xB8 | (d & 7), 32, 0, 0, d, false); c.b4(n) }
+    else if fits32(n) { c.rr(0, 0xC7, 64, 0, d); c.b4(n) }
+    else { c.head(0, 0xB8 | (d & 7), 64, 0, 0, d, false); c.b8(n) }
+}
+
+/// Any value into register `d`.
+fn Code.get(mut c: Code, d: u64, a: Arg) {
+    match a {
+        .R(r) => {
+            let l = c.at[r]
+            if l < 16 { c.mov(d, l) } else if l < 32 { c.rr(0x66, 0x0F7E, 64, l, d) } else { let m = c.stack(l); c.rm(0, 0x8B, 64, d, m) }
+        }
+        .K(n) => c.set(d, n),
+        .G(g, by) => {
+            c.head(0, 0xB8 | (d & 7), 32, 0, 0, d, false)
+            c.fixes.push(Fix { at: c.bytes.len(), to: g, by, near: false })
+            c.b4(0)
+        }
+        .S(s, by) => c.rm(0, 0x8D, 64, d, Mem { base: 4, disp: plus(c.slots[s], by) }),
+        .None => {}
+    }
+}
+/// The register a value is in, or `t` after putting it there.
+fn Code.reg(mut c: Code, a: Arg, t: u64) -> u64 {
+    if a is .R(r) { if c.at[r] < 16 { return c.at[r] } }
+    c.get(t, a)
+    t
+}
+/// The same for decimal numbers.
+fn Code.dec(mut c: Code, a: Arg, t: u64) -> u64 {
+    match a {
+        .R(r) => {
+            let l = c.at[r]
+            if l < 32 { return l }
+            let m = c.stack(l)
+            c.rm(0xF2, 0x0F10, 32, t, m)
+        }
+        .K(n) => {
+            if n == 0 { c.rr(0, 0x0F57, 32, t, t) }
+            else { c.set(T1, n); c.rr(0x66, 0x0F6E, 64, t, T1) }
+        }
+        _ => {}
+    }
+    t
+}
+fn Code.save(mut c: Code, d: u64, from: u64) {
+    if d == NO { return }
+    let l = c.at[d]
+    if l == NO { return }
+    if l < 16 { c.mov(l, from) } else if l < 32 { c.fmov(l, from) }
+    else if from < 16 { let m = c.stack(l); c.rm(0, 0x89, 64, from, m) }
+    else { let m = c.stack(l); c.rm(0xF2, 0x0F11, 32, from, m) }
+}
+/// Where a result can be worked on directly.
+fn Code.target(c: Code, d: u64, t: u64) -> u64 { if d != NO && c.at[d] < 32 { c.at[d] } else { t } }
+fn Code.lies(c: Code, a: Arg) -> u64 { if a is .R(r) { c.at[r] } else { NO } }
+
+/// The address of an instruction, with help of T0 and T1.
+fn Code.mem(mut c: Code, i: Ins) -> Mem {
+    let m = Mem { scale: i.scale, disp: i.disp }
+    match i.b {
+        .None => {}
+        .K(n) => { m.disp = plus(m.disp, times(n, i.scale)) }
+        _ => { m.idx = c.reg(i.b, T1) }
+    }
+    match i.a {
+        .S(s, by) => { m.base = 4; m.disp = plus(m.disp, plus(c.slots[s], by)) }
+        .G(g, by) => { m.sym = g; m.disp = plus(m.disp, by) }
+        .K(n) => { m.disp = plus(m.disp, n) }
+        _ => { m.base = c.reg(i.a, T0) }
+    }
+    if m.idx == NO { m.scale = 1 }
+    if !fits32(m.disp) || (m.base == NO && m.sym == NO && m.disp >= 0x80000000) {
+        // Too far away for the short way to write it.
+        if m.base == NO { c.set(T0, m.disp); m.base = T0; m.disp = 0 }
+        else {
+            if m.base != T0 { c.mov(T0, m.base); m.base = T0 }
+            if m.idx != NO { c.rm(0, 0x8D, 64, T0, Mem { base: T0, idx: m.idx, scale: m.scale }); m.idx = NO }
+            c.set(T1, m.disp)
+            c.rr(0, 0x01, 64, T1, T0)
+            m.disp = 0
+        }
+    }
+    m
+}
+/// Frees T1, when an address used it.
+fn Code.short(mut c: Code, m: Mem) -> Mem {
+    if m.idx != T1 { return m }
+    c.rm(0, 0x8D, 64, T0, m)
+    Mem { base: T0 }
+}
+
+/// op 0 to 7: add or adc sbb and sub xor cmp, between register `d` and `a`.
+fn Code.math(mut c: Code, op: u64, w: u64, d: u64, a: Arg) {
+    let size: u64 = if w < 32 { 32 } else { w }
+    match a {
+        .K(n) => {
+            let v = if size == 32 { coal.native.signed(n & 0xFFFFFFFF, 32) } else { n }
+            if !fits32(v) { c.set(T0, n); c.rr(0, op << 3 | 1, size, T0, d) }
+            else if fits8(v) { c.rr(0, 0x83, size, op, d); c.b(v) }
+            else if d == 0 { c.head(0, op << 3 | 5, size, 0, 0, 0, false); c.b4(v) }
+            else { c.rr(0, 0x81, size, op, d); c.b4(v) }
+        }
+        .R(r) => {
+            let l = c.at[r]
+            if l < 16 { c.rr(0, op << 3 | 1, size, l, d) } else { let m = c.stack(l); c.rm(0, op << 3 | 3, size, d, m) }
+        }
+        _ => { c.get(T0, a); c.rr(0, op << 3 | 1, size, T0, d) }
+    }
+}
+/// Fills up what is above `w` bits with zeros.
+fn Code.tidy(mut c: Code, w: u64, r: u64) {
+    if w <= 8 { c.rr(0, 0x0FB6, 8, r, r); if w < 8 { c.rr(0, 0x83, 32, 4, r); c.b(mask(w)) } }
+    else if w == 16 { c.rr(0, 0x0FB7, 32, r, r) }
+}
+/// The same with copies of the sign, up to 64 bits.
+fn Code.stretch(mut c: Code, w: u64, d: u64, s: u64) {
+    if w == 8 { c.rr(0, 0x0FBE, 64, d, s) } else if w == 16 { c.rr(0, 0x0FBF, 64, d, s) }
+    else if w == 32 { c.rr(0, 0x63, 64, d, s) } else { c.mov(d, s) }
+}
+
+fn cc_code(cc: Cc) -> u64 {
+    match cc { .Eq => 4, .Ne => 5, .Lt => 12, .Ge => 13, .Le => 14, .Gt => 15, .B => 2, .Ae => 3, .Be => 6, .A => 7 }
+}
+pub fn opposite(cc: Cc) -> Cc {
+    match cc { .Eq => .Ne, .Ne => .Eq, .Lt => .Ge, .Ge => .Lt, .Le => .Gt, .Gt => .Le, .B => .Ae, .Ae => .B, .Be => .A, .A => .Be }
+}
+pub fn swapped(cc: Cc) -> Cc {
+    match cc { .Lt => .Gt, .Gt => .Lt, .Ge => .Le, .Le => .Ge, .B => .A, .A => .B, .Ae => .Be, .Be => .Ae, _ => cc }
+}
+
+fn full(w: u64) -> u64 { if w < 32 { 32 } else { w } }
+
+fn Code.compare(mut c: Code, i: Ins) {
+    let sign = i.cc is .Lt | .Ge | .Le | .Gt
+    if sign && i.w < 32 {
+        let a = c.reg(i.a, T1)
+        c.stretch(i.w, T1, a)
+        if i.b is .K(n) { c.math(7, 64, T1, .K(coal.native.signed(n, i.w))) }
+        else { let b = c.reg(i.b, T0); c.stretch(i.w, T0, b); c.rr(0, 0x39, 64, T0, T1) }
+        return
+    }
+    if i.b == Arg.K(0) {
+        if i.a is .R(r) { if c.at[r] >= SPILL { let m = c.stack(c.at[r]); c.rm(0, 0x83, full(i.w), 7, m); c.b(0); return } }
+        let a = c.reg(i.a, T1)
+        c.rr(0, 0x85, full(i.w), a, a)
+        return
+    }
+    let a = c.reg(i.a, T1)
+    c.math(7, i.w, a, i.b)
+}
+
+fn Code.jump(mut c: Code, op: u64, to: u64) {
+    // Backwards the distance is known, and often short.
+    if c.marks[to] != NO {
+        let back = c.bytes.len() + 2 - c.marks[to]
+        if back <= 128 { c.b(if op == 0xE9 { 0xEB } else { op & 15 | 0x70 }); c.b(minus(0, back)); return }
+    }
+    if op > 0xFF { c.b(op >> 8) }
+    c.b(op)
+    c.jumps.push((c.bytes.len(), to))
+    c.b4(0)
+}
+
+@derive(Copy)
+struct Step { to: u64, from: Arg, loc: u64, flt: bool, big: bool = false }
+
+/// Everything moves at the same time: nobody reads a register that was already written.
+fn Code.moves(mut c: Code, steps: Vec<Step>) {
+    let left: Vec<Step> = []
+    let last: Vec<Step> = []
+    for s in steps {
+        if s.to < 32 {
+            if s.loc < 32 { if s.loc != s.to { left.push(s) } } else { last.push(s) }
+            continue
+        }
+        if s.to == NO { continue }
+        let m = c.stack(s.to)
+        if s.flt {
+            let r = s.loc
+            if r >= 32 { r = X1; if s.loc != NO { let n = c.stack(s.loc); c.rm(0xF2, 0x0F10, 32, r, n) } else { r = c.dec(s.from, X1) } }
+            c.rm(0xF2, 0x0F11, 32, r, m)
+        } else {
+            let r = s.loc
+            if r >= 16 { r = T1; if s.loc != NO { let n = c.stack(s.loc); c.rm(0, 0x8B, 64, r, n) } else { c.get(T1, s.from) } }
+            c.rm(0, 0x89, 64, r, m)
+        }
+    }
+    while left.len() > 0 {
+        let pick: u64 = NO
+        for k in 0..left.len() {
+            let needed = false
+            for j in 0..left.len() { if j != k && left[j].loc == left[k].to { needed = true } }
+            if !needed { pick = k; break }
+        }
+        if pick == NO {
+            // They go round in a circle, so one of them steps aside.
+            let s = left[0].loc
+            let t = if left[0].flt { X1 } else { T1 }
+            if left[0].flt { c.fmov(t, s) } else { c.mov(t, s) }
+            for j in 0..left.len() { if left[j].loc == s { left[j].loc = t } }
+            continue
+        }
+        let s = left[pick]
+        if s.flt { c.fmov(s.to, s.loc) } else { c.mov(s.to, s.loc) }
+        left[pick] = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+    }
+    for s in last {
+        if s.loc != NO {
+            let m = c.stack(s.loc)
+            if s.flt { c.rm(0xF2, 0x0F10, 32, s.to, m) } else { c.rm(0, 0x8B, 64, s.to, m) }
+        }
+        else if s.flt { let r = c.dec(s.from, s.to); c.fmov(s.to, r) }
+        else { c.get(s.to, s.from) }
+    }
+}
+
+fn Code.shift(mut c: Code, i: Ins) {
+    let ext: u64 = match i.op { .Shl => 4, .Shr => 5, _ => 7 }
+    let size: u64 = if i.op == .Sar { 64 } else if i.w < 32 { 32 } else { i.w }
+    if i.b is .K(n) {
+        let t = c.target(i.d, T1)
+        if i.op == .Sar { let a = c.reg(i.a, T1); c.stretch(i.w, t, a) } else { c.get(t, i.a) }
+        c.rr(0, 0xC1, size, ext, t)
+        c.b(n)
+        if i.op == .Sar && i.w == 32 { c.rr(0, 0x89, 32, t, t) } else if i.op != .Shr { c.tidy(i.w, t) }
+        c.save(i.d, t)
+        return
+    }
+    // The amount has to be in register 1.
+    if i.op == .Sar { let a = c.reg(i.a, T1); c.stretch(i.w, T1, a) } else { c.get(T1, i.a) }
+    c.get(1, i.b)
+    c.rr(0, 0xD3, size, ext, T1)
+    if i.op == .Sar && i.w == 32 { c.rr(0, 0x89, 32, T1, T1) } else if i.op != .Shr { c.tidy(i.w, T1) }
+    c.save(i.d, T1)
+}
+
+fn Code.divide(mut c: Code, i: Ins) {
+    let sign = i.op is .SDiv | .SRem
+    let size: u64 = if i.w < 32 { 32 } else { i.w }
+    let by = c.reg(i.b, T1)
+    if by == 0 || by == 2 { c.mov(T1, by); by = T1 }
+    if sign && i.w < 32 { c.stretch(i.w, T1, by); by = T1 }
+    if sign && i.w < 32 { let a = c.reg(i.a, 0); c.stretch(i.w, 0, a) } else { c.get(0, i.a) }
+    if i.op == .High { c.rr(0, 0xF7, 64, 4, by); c.save(i.d, 2); return }
+    if sign { if size == 64 { c.b(0x48) }; c.b(0x99) } else { c.rr(0, 0x31, 32, 2, 2) }
+    c.rr(0, 0xF7, size, if sign { 7 } else { 6 }, by)
+    let r: u64 = if i.op is .URem | .SRem { 2 } else { 0 }
+    if sign { c.tidy(i.w, r) }
+    c.save(i.d, r)
+}
+
+fn Code.arith(mut c: Code, i: Ins) {
+    let a = i.a
+    let b = i.b
+    let same = i.op != .Sub
+    if same && !(a is .R(_)) { a = i.b; b = i.a }
+    let t = c.target(i.d, T1)
+    if t < 16 && c.lies(b) == t && c.lies(a) != t {
+        if same { let x = a; a = b; b = x } else { t = T1 }
+    }
+    let size: u64 = if i.w < 32 { 32 } else { i.w }
+    // Three different ones: an address calculation does it in one go.
+    if i.op == .Add && c.lies(a) < 16 && c.lies(a) != t && i.w >= 32 {
+        if b is .K(n) { if fits32(n) || i.w == 32 {
+            c.rm(0, 0x8D, size, t, Mem { base: c.lies(a), disp: if i.w == 32 { coal.native.signed(n & 0xFFFFFFFF, 32) } else { n } })
+            c.save(i.d, t)
+            return
+        } }
+        if c.lies(b) < 16 { c.rm(0, 0x8D, size, t, Mem { base: c.lies(a), idx: c.lies(b) }); c.save(i.d, t); return }
+    }
+    // Counting something that lives on the stack.
+    if i.d != NO { if c.at[i.d] >= SPILL && c.at[i.d] != NO && c.lies(a) == c.at[i.d] && i.w == 64 && i.op != .Mul {
+        let op: u64 = match i.op { .Add => 0, .Or => 1, .And => 4, .Sub => 5, _ => 6 }
+        let m = c.stack(c.at[i.d])
+        if b is .K(n) { if fits8(n) { c.rm(0, 0x83, 64, op, m); c.b(n); return } }
+        if c.lies(b) < 16 { c.rm(0, op << 3 | 1, 64, c.lies(b), m); return }
+    } }
+    if i.op == .Mul {
+        if b is .K(n) {
+            let v = if size == 32 { coal.native.signed(n & 0xFFFFFFFF, 32) } else { n }
+            if fits32(v) {
+                let s = c.reg(a, T1)
+                if fits8(v) { c.rr(0, 0x6B, size, t, s); c.b(v) } else { c.rr(0, 0x69, size, t, s); c.b4(v) }
+                c.tidy(i.w, t)
+                c.save(i.d, t)
+                return
+            }
+        }
+        c.get(t, a)
+        let l = c.lies(b)
+        if l < 16 { c.rr(0, 0x0FAF, size, t, l) }
+        else if l < NO { let m = c.stack(l); c.rm(0, 0x0FAF, size, t, m) }
+        else if l == NO { c.get(T0, b); c.rr(0, 0x0FAF, size, t, T0) }
+        else { let m = c.stack(l); c.rm(0, 0x0FAF, size, t, m) }
+        c.tidy(i.w, t)
+        c.save(i.d, t)
+        return
+    }
+    if i.op == .And { if b is .K(n) {
+        // Only the lowest bits stay.
+        if n == 0xFF || n == 0xFFFF || n == 0xFFFFFFFF {
+            let s = c.reg(a, T1)
+            if n == 0xFF { c.rr(0, 0x0FB6, 8, t, s) } else if n == 0xFFFF { c.rr(0, 0x0FB7, 32, t, s) } else { c.rr(0, 0x89, 32, s, t) }
+            c.save(i.d, t)
+            return
+        }
+        if n < 0x80000000 { size = 32 }
+    } }
+    c.get(t, a)
+    c.math(match i.op { .Add => 0, .Or => 1, .And => 4, .Sub => 5, _ => 6 }, size, t, b)
+    if i.op is .Add | .Sub { c.tidy(i.w, t) }
+    c.save(i.d, t)
+}
+
+fn Code.float(mut c: Code, i: Ins) {
+    let t = c.target(i.d, X1)
+    let a = i.a
+    let b = i.b
+    if c.lies(b) == t && c.lies(a) != t {
+        if i.op is .FAdd | .FMul { let x = a; a = b; b = x } else { t = X1 }
+    }
+    let s = c.dec(a, t)
+    c.fmov(t, s)
+    let op: u64 = match i.op { .FAdd => 0x0F58, .FMul => 0x0F59, .FSub => 0x0F5C, _ => 0x0F5E }
+    let l = c.lies(b)
+    if l != NO && l >= 32 { let m = c.stack(l); c.rm(0xF2, op, 32, t, m) }
+    else { let r = c.dec(b, X0); c.rr(0xF2, op, 32, t, r) }
+    c.save(i.d, t)
+}
+
+/// A jump over a few bytes; `land` says how many they were.
+fn Code.hop(mut c: Code, cc: u64) -> u64 { c.b(cc); c.b(0); c.bytes.len() }
+fn Code.land(mut c: Code, from: u64) { c.bytes[from - 1] = (c.bytes.len() - from).to_u8() }
+
+/// A decimal number as a whole one. What does not fit becomes the nearest that does, and what is no number 0.
+fn Code.whole(mut c: Code, i: Ins) {
+    let x = c.dec(i.a, X1)
+    c.rr(0, 0x0F57, 32, X0, X0)
+    if i.op == .FToS {
+        c.rr(0xF2, 0x0F2C, 64, T1, x)
+        c.set(T0, 0x8000000000000000)
+        c.rr(0, 0x39, 64, T0, T1)
+        let fine = c.hop(0x75)
+        c.rr(0x66, 0x0F2E, 32, x, X0)
+        let number = c.hop(0x7B)
+        c.set(T1, 0)
+        c.land(number)
+        let below = c.hop(0x76)
+        c.set(T1, 0x7FFFFFFFFFFFFFFF)
+        c.land(below)
+        c.land(fine)
+        if i.w < 64 {
+            let most = mask(i.w - 1)
+            c.set(T0, most)
+            c.rr(0, 0x39, 64, T0, T1)
+            c.rr(0, 0x0F4F, 64, T1, T0)
+            c.set(T0, minus(minus(0, most), 1))
+            c.rr(0, 0x39, 64, T0, T1)
+            c.rr(0, 0x0F4C, 64, T1, T0)
+            if i.w == 32 { c.rr(0, 0x89, 32, T1, T1) } else { c.tidy(i.w, T1) }
+        }
+        c.save(i.d, T1)
+        return
+    }
+    c.rr(0x66, 0x0F2E, 32, x, X0)
+    c.set(T1, 0)
+    // Not above 0, or no number at all.
+    let zero = c.hop(0x76)
+    c.set(T0, 0x43E0000000000000)
+    c.rr(0x66, 0x0F6E, 64, X0, T0)
+    c.rr(0x66, 0x0F2E, 32, x, X0)
+    let much = c.hop(0x73)
+    c.rr(0xF2, 0x0F2C, 64, T1, x)
+    let done = c.hop(0xEB)
+    c.land(much)
+    c.fmov(X1, x)
+    c.rr(0xF2, 0x0F5C, 32, X1, X0)
+    c.rr(0xF2, 0x0F2C, 64, T1, X1)
+    c.rr(0, 0x85, 64, T1, T1)
+    let fits = c.hop(0x79)
+    c.set(T1, 0x7FFFFFFFFFFFFFFF)
+    c.land(fits)
+    c.rr(0, 0x0FBA, 64, 5, T1)
+    c.b(63)
+    // Too much even for that: every bit is set.
+    c.land(done)
+    if i.w < 64 {
+        c.set(T0, mask(i.w))
+        c.rr(0, 0x39, 64, T0, T1)
+        c.rr(0, 0x0F47, 64, T1, T0)
+    }
+    c.land(zero)
+    c.save(i.d, T1)
+}
+
+fn further(m: Mem, by: u64) -> Mem { Mem { base: m.base, idx: m.idx, scale: m.scale, disp: plus(m.disp, by), sym: m.sym } }
+
+fn Code.block(mut c: Code, i: Ins, clear: bool) {
+    let n = i.disp
+    let to = c.mem(Ins { op: .Lea, a: i.a })
+    let from = Mem {}
+    if !clear {
+        if c.lies(i.b) >= 32 && c.lies(i.b) != NO { c.get(T1, i.b); from = Mem { base: T1 } }
+        else if i.b is .K(_) { c.get(T1, i.b); from = Mem { base: T1 } }
+        else { from = c.mem(Ins { op: .Lea, a: i.b }) }
+    }
+    let at: u64 = 0
+    if clear {
+        while at < n {
+            let size: u64 = if n - at >= 8 { 8 } else if n - at >= 4 { 4 } else if n - at >= 2 { 2 } else { 1 }
+            c.rm(0, if size == 1 { 0xC6 } else { 0xC7 }, size * 8, 0, further(to, at))
+            if size == 1 { c.b(0) } else if size == 2 { c.b(0); c.b(0) } else { c.b4(0) }
+            at += size
+        }
+        return
+    }
+    while at < n {
+        let left = n - at
+        if left >= 16 && !c.plain {
+            c.rm(0, 0x0F10, 32, X1, further(from, at))
+            c.rm(0, 0x0F11, 32, X1, further(to, at))
+            at += 16
+            continue
+        }
+        let size: u64 = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        c.rm(0, if size == 1 { 0x8A } else { 0x8B }, size * 8, 0, further(from, at))
+        c.rm(0, if size == 1 { 0x88 } else { 0x89 }, size * 8, 0, further(to, at))
+        at += size
+    }
+}
+
+/// The few pieces of assembly the generator knows.
+fn Code.asm(mut c: Code, text: str) fails { coal.Bad } {
+    for raw in text.split(";") {
+        let t = raw.trim().clone()
+        let bytes: Vec<u64> = match t {
+            "syscall" => [0x0F, 0x05], "rep movsb" => [0xF3, 0xA4], "rep stosb" => [0xF3, 0xAA], "std" => [0xFD], "cld" => [0xFC],
+            "pause" => [0xF3, 0x90], "rdtsc" => [0x0F, 0x31], "cli" => [0xFA], "sti" => [0xFB], "hlt" => [0xF4],
+            "inb $1, $0" => [0xEC], "inw $1, $0" => [0x66, 0xED], "inl $1, $0" => [0xED],
+            "outb $1, $0" => [0xEE], "outw $1, $0" => [0x66, 0xEF], "outl $1, $0" => [0xEF],
+            "movq (%rsp), %rax" => [0x48, 0x8B, 0x04, 0x24], "leaq 16(%rsp), %rax" => [0x48, 0x8D, 0x44, 0x24, 0x10],
+            "decq %rax" => [0x48, 0xFF, 0xC8], "xorl %ebp, %ebp" => [0x31, 0xED], "andq $-16, %rsp" => [0x48, 0x83, 0xE4, 0xF0],
+            "movl %eax, %edi" => [0x89, 0xC7], "movl $231, %eax" => [0xB8, 0xE7, 0, 0, 0],
+            _ => { return lost<()>("the assembly $t")? }
+        }
+        for b in bytes { c.b(b) }
+    }
+}
+
+fn Unit.ins(mut u: Unit, mut c: Code, f: Func, i: Ins, next: u64) fails { coal.Bad } {
+    match i.op {
+        .Mov => { if i.d != NO { if c.at[i.d] < 16 { c.get(c.at[i.d], i.a) } else {
+            if i.a is .K(n) { if fits32(n) { let m = c.stack(c.at[i.d]); c.rm(0, 0xC7, 64, 0, m); c.b4(n); return } }
+            let r = c.reg(i.a, T1)
+            c.save(i.d, r)
+        } } }
+        .Add | .Sub | .Mul | .And | .Or | .Xor => c.arith(i),
+        .Shl | .Shr | .Sar => c.shift(i),
+        .UDiv | .URem | .SDiv | .SRem | .High => c.divide(i),
+        .Set => {
+            c.compare(i)
+            let t = c.target(i.d, T1)
+            c.rr(0, 0x0F90 | cc_code(i.cc), 8, 0, t)
+            c.rr(0, 0x0FB6, 8, t, t)
+            c.save(i.d, t)
+        }
+        .Pick => {
+            let a = f.more[i.x].args[0]
+            let b = f.more[i.x].args[1]
+            c.compare(i)
+            let t = c.target(i.d, T1)
+            if c.lies(a) == t { t = T1 }
+            c.get(t, b)
+            let r = c.reg(a, T0)
+            c.rr(0, 0x0F40 | cc_code(i.cc), 64, t, r)
+            c.save(i.d, t)
+        }
+        .Wide => {
+            let a = c.reg(i.a, T1)
+            let t = c.target(i.d, T1)
+            c.stretch(i.w, t, a)
+            if i.x == 32 { c.rr(0, 0x89, 32, t, t) } else { c.tidy(i.x, t) }
+            c.save(i.d, t)
+        }
+        .Ld => {
+            let m = c.mem(i)
+            let t = c.target(i.d, T1)
+            if i.w == 8 { c.rm(0, 0x0FB6, 32, t, m) } else if i.w == 16 { c.rm(0, 0x0FB7, 32, t, m) } else { c.rm(0, 0x8B, i.w, t, m) }
+            c.save(i.d, t)
+        }
+        .St => {
+            let m = c.mem(i)
+            if i.c is .K(n) {
+                if i.w < 64 || fits32(n) {
+                    c.rm(0, if i.w == 8 { 0xC6 } else { 0xC7 }, i.w, 0, m)
+                    if i.w == 8 { c.b(n) } else if i.w == 16 { c.b(n); c.b(n >> 8) } else { c.b4(n) }
+                    return
+                }
+            }
+            if i.c is .G(g, by) {
+                if i.w == 64 {
+                    c.rm(0, 0xC7, 64, 0, m)
+                    c.fixes.push(Fix { at: c.bytes.len(), to: g, by, near: false })
+                    c.b4(0)
+                    return
+                }
+            }
+            let r = c.lies(i.c)
+            if r >= 16 { m = c.short(m); r = c.reg(i.c, T1) }
+            c.rm(0, if i.w == 8 { 0x88 } else { 0x89 }, i.w, r, m)
+        }
+        .Lea => {
+            let m = c.mem(i)
+            let t = c.target(i.d, T1)
+            if m.base != NO && m.idx == NO && m.sym == NO && m.base == t { if m.disp != 0 { c.math(0, 64, t, .K(m.disp)) } }
+            else { c.rm(0, 0x8D, 64, t, m) }
+            c.save(i.d, t)
+        }
+        .FMov => { if f.regs[i.d].big {
+            let s = c.lies(i.a)
+            if s >= 32 { let m = c.stack(s); c.rm(0, 0x0F10, 32, X1, m); s = X1 }
+            if c.at[i.d] < 32 { c.fmov(c.at[i.d], s) } else { let m = c.stack(c.at[i.d]); c.rm(0, 0x0F11, 32, s, m) }
+        } else { let t = c.target(i.d, X1); let r = c.dec(i.a, t); c.save(i.d, r) } }
+        .FAdd | .FSub | .FMul | .FDiv => c.float(i),
+        .FRoot => { let a = c.dec(i.a, X1); let t = c.target(i.d, X1); c.rr(0xF2, 0x0F51, 32, t, a); c.save(i.d, t) }
+        .FNeg => {
+            let a = c.dec(i.a, X1)
+            c.set(T1, 0x8000000000000000)
+            c.rr(0x66, 0x0F6E, 64, X0, T1)
+            c.rr(0, 0x0F57, 32, X0, a)
+            c.save(i.d, X0)
+        }
+        .FSet => {
+            // The other way round for "less", so that something that is no number is never less.
+            let turn = i.cc is .B | .Be
+            let a = c.dec(if turn { i.b } else { i.a }, X1)
+            let b = c.dec(if turn { i.a } else { i.b }, X0)
+            c.rr(0x66, 0x0F2E, 32, a, b)
+            let t = c.target(i.d, T1)
+            if i.cc is .Eq | .Ne {
+                c.rr(0, 0x0F90 | (if i.cc == .Eq { 11 } else { 10 }), 8, 0, T0)
+                c.rr(0, 0x0F90 | cc_code(i.cc), 8, 0, t)
+                c.rr(0, if i.cc == .Eq { 0x20 } else { 0x08 }, 8, T0, t)
+            } else { c.rr(0, 0x0F90 | (if i.cc is .B | .A { 7 } else { 3 }), 8, 0, t) }
+            c.rr(0, 0x0FB6, 8, t, t)
+            c.save(i.d, t)
+        }
+        .FLd => {
+            let m = c.mem(i)
+            let t = c.target(i.d, X1)
+            if i.w == 128 {
+                c.rm(0, 0x0F10, 32, t, m)
+                if c.at[i.d] >= 32 { let n = c.stack(c.at[i.d]); c.rm(0, 0x0F11, 32, t, n) }
+            } else { c.rm(0xF2, 0x0F10, 32, t, m); c.save(i.d, t) }
+        }
+        .FSt => {
+            let m = c.mem(i)
+            if i.w == 128 {
+                let s = c.lies(i.c)
+                if s >= 32 { let n = c.stack(s); c.rm(0, 0x0F10, 32, X1, n); s = X1 }
+                c.rm(0, 0x0F11, 32, s, m)
+            } else {
+                if i.c is .K(_) { m = c.short(m) }
+                let r = c.dec(i.c, X1)
+                c.rm(0xF2, 0x0F11, 32, r, m)
+            }
+        }
+        .SToF => { let a = c.reg(i.a, T1); if i.w < 64 { c.stretch(i.w, T1, a); a = T1 }; let t = c.target(i.d, X1); c.rr(0, 0x0F57, 32, t, t); c.rr(0xF2, 0x0F2A, 64, t, a); c.save(i.d, t) }
+        .UToF => {
+            let a = c.reg(i.a, T1)
+            let t = c.target(i.d, X1)
+            c.rr(0, 0x0F57, 32, t, t)
+            if i.w < 64 { c.rr(0xF2, 0x0F2A, 64, t, a) }
+            else {
+                c.rr(0, 0x85, 64, a, a)
+                let big = c.hop(0x78)
+                c.rr(0xF2, 0x0F2A, 64, t, a)
+                let done = c.hop(0xEB)
+                c.land(big)
+                // Half of it, without losing the last bit, and then twice that.
+                c.mov(T0, a)
+                c.mov(T1, a)
+                c.rr(0, 0xD1, 64, 5, T0)
+                c.rr(0, 0x83, 32, 4, T1)
+                c.b(1)
+                c.rr(0, 0x09, 64, T1, T0)
+                c.rr(0xF2, 0x0F2A, 64, t, T0)
+                c.rr(0xF2, 0x0F58, 32, t, t)
+                c.land(done)
+            }
+            c.save(i.d, t)
+        }
+        .FToS | .FToU => c.whole(i),
+        .Bits => { let a = c.reg(i.a, T1); let t = c.target(i.d, X1); c.rr(0x66, 0x0F6E, 64, t, a); c.save(i.d, t) }
+        .Unbits => { let a = c.dec(i.a, X1); let t = c.target(i.d, T1); c.rr(0x66, 0x0F7E, 64, a, t); c.save(i.d, t) }
+        .Copy => c.block(i, false),
+        .Clear => c.block(i, true),
+        .Call => u.call_out(mut c, f, i),
+        .Asm => {
+            let m: view More = f.more[i.x]
+            let steps: Vec<Step> = []
+            for k in 0..m.args.len() { steps.push(Step { to: m.ins[k], from: m.args[k], loc: c.lies(m.args[k]), flt: false }) }
+            c.moves(steps)
+            c.asm(m.text)?
+            steps.clear()
+            for k in 0..m.gets.len() { steps.push(Step { to: c.at[m.gets[k]], from: .None, loc: m.outs[k], flt: false }) }
+            c.moves(steps)
+        }
+        .Jmp => if i.x != next { c.jump(0xE9, i.x) },
+        .Br => {
+            c.compare(i)
+            if i.x == next { c.jump(0x0F80 | cc_code(opposite(i.cc)), i.y) }
+            else { c.jump(0x0F80 | cc_code(i.cc), i.x); if i.y != next { c.jump(0xE9, i.y) } }
+        }
+        .Switch => {
+            let a = c.reg(i.a, T1)
+            for k in 0..f.more[i.x].keys.len() { c.math(7, i.w, a, .K(f.more[i.x].keys[k])); c.jump(0x0F84, f.more[i.x].ways[k]) }
+            if i.y != next { c.jump(0xE9, i.y) }
+        }
+        .Ret => {
+            let steps: Vec<Step> = []
+            let ints: u64 = 0
+            let decs: u64 = 0
+            for k in 0..f.gives.len() {
+                let a = f.more[i.x].args[k]
+                if f.gives[k] { steps.push(Step { to: 16 + decs, from: a, loc: c.lies(a), flt: true }); decs += 1 }
+                else { steps.push(Step { to: COMES_OUT[ints], from: a, loc: c.lies(a), flt: false }); ints += 1 }
+            }
+            c.moves(steps)
+            if c.frame > 0 { c.math(0, 64, RSP, .K(c.frame)) }
+            c.b(0xC3)
+        }
+        .Never => { c.b(0x0F); c.b(0x0B) }
+    }
+}
+
+fn Unit.call_out(mut u: Unit, mut c: Code, f: Func, i: Ins) {
+    let m: view More = f.more[i.x]
+    let g = u.globals[m.to].func
+    let steps: Vec<Step> = []
+    let ints: u64 = 0
+    let decs: u64 = 0
+    let more: u64 = 0
+    for k in 0..m.args.len() {
+        let a = m.args[k]
+        let flt = if g != NO { u.funcs[g].regs[u.funcs[g].params[k]].flt } else { false }
+        let to = OUTGOING + more * 8
+        if flt { if decs < 8 { to = 16 + decs } else { more += 1 }; decs += 1 }
+        else { if ints < 8 { to = GOES_IN[ints] } else { more += 1 }; ints += 1 }
+        steps.push(Step { to, from: a, loc: c.lies(a), flt })
+    }
+    c.moves(steps)
+    c.b(0xE8)
+    c.fixes.push(Fix { at: c.bytes.len(), to: m.to, by: 0, near: true })
+    c.b4(0)
+    steps.clear()
+    ints = 0
+    decs = 0
+    for r in m.gets {
+        if f.regs[r].flt { steps.push(Step { to: c.at[r], from: .None, loc: 16 + decs, flt: true }); decs += 1 }
+        else { steps.push(Step { to: c.at[r], from: .None, loc: COMES_OUT[ints], flt: false }); ints += 1 }
+    }
+    c.moves(steps)
+}
+
+/// Writes one function behind the others.
+fn Unit.write(mut u: Unit, mut c: Code, at: u64) fails { coal.Bad } {
+    let f = u.funcs[at].clone()
+    let placed = place(u, f)
+    let decs_ok = !c.plain
+    c.at = placed.at.clone()
+    c.given = 0
+    let dirty = placed.used | 1 << T0 | 1 << T1 | 1 << X0 | 1 << X1
+    for b in f.blocks { for i in b.ins {
+        if i.op is .Call {
+            let ints: u64 = 0
+            let decs: u64 = 0
+            let g = u.globals[f.more[i.x].to].func
+            for k in 0..f.more[i.x].args.len() { if g != NO && u.funcs[g].regs[u.funcs[g].params[k]].flt { decs += 1 } else { ints += 1 } }
+            let more = (if ints > 8 { ints - 8 } else { 0 }) + (if decs > 8 { decs - 8 } else { 0 })
+            if more * 8 > c.given { c.given = more * 8 }
+        }
+        dirty = dirty | spoils(u, f, i).0
+    } }
+    let _ = decs_ok
+    c.spill = placed.spill
+    c.slots = []
+    let size = c.given + c.spill
+    for s in f.slots { c.slots.push(size); size += s }
+    // Together with the way back it stays a multiple of 16.
+    c.frame = if size == 0 { 0 } else { (size + 8 + 15) / 16 * 16 - 8 }
+    c.marks = Vec.filled(f.blocks.len(), NO)
+    c.jumps = []
+    if c.frame > 0 { c.math(5, 64, RSP, .K(c.frame)) }
+    let steps: Vec<Step> = []
+    let ints: u64 = 0
+    let decs: u64 = 0
+    let more: u64 = 0
+    for p in f.params {
+        let from = INCOMING + more * 8
+        if f.regs[p].flt { if decs < 8 { from = 16 + decs } else { more += 1 }; decs += 1 }
+        else { if ints < 8 { from = GOES_IN[ints] } else { more += 1 }; ints += 1 }
+        steps.push(Step { to: c.at[p], from: .None, loc: from, flt: f.regs[p].flt })
+    }
+    c.moves(steps)
+    for b in 0..f.blocks.len() {
+        c.marks[b] = c.bytes.len()
+        for i in f.blocks[b].ins { u.ins(mut c, f, i, b + 1)? }
+    }
+    for j in c.jumps {
+        let by = minus(c.marks[j.1], j.0 + 4)
+        put_number(mut c.bytes, j.0, by, 4)
+    }
+    u.funcs[at].frame = c.frame
+    u.funcs[at].dirty = dirty
+    u.funcs[at].done = true
+}
+
+/// Everything `root` needs, the ones it sends to first.
+fn Unit.needed(u: Unit, roots: Vec<u64>) -> (Vec<u64>, Vec<bool>) {
+    let order: Vec<u64> = []
+    let seen: Vec<bool> = [false for _ in u.globals]
+    let stack: Vec<(u64, bool)> = []
+    for r in roots { stack.push((r, false)) }
+    while stack.len() > 0 {
+        let (g, back) = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if back { order.push(g); continue }
+        if seen[g] { continue }
+        seen[g] = true
+        stack.push((g, true))
+        for l in u.globals[g].links { if !seen[l.1] { stack.push((l.1, false)) } }
+        if u.globals[g].func == NO { continue }
+        let f: view Func = u.funcs[u.globals[g].func]
+        for b in f.blocks { for i in b.ins {
+            if i.a is .G(x, _) { if !seen[x] { stack.push((x, false)) } }
+            if i.b is .G(x, _) { if !seen[x] { stack.push((x, false)) } }
+            if i.c is .G(x, _) { if !seen[x] { stack.push((x, false)) } }
+        } }
+        for b in f.blocks { for i in b.ins {
+            if !(i.op is .Call | .Asm | .Ret | .Pick) { continue }
+            let to = f.more[i.x].to
+            if i.op == .Call { if !seen[to] { stack.push((to, false)) } }
+            for a in f.more[i.x].args { if a is .G(x, _) { if !seen[x] { stack.push((x, false)) } } }
+        } }
+    }
+    (order, seen)
+}
+
+fn put32(mut to: Vec<u8>, n: u64) { for i in 0..4u64 { to.push((n >> (i * 8) & 255).to_u8()) } }
+fn put64(mut to: Vec<u8>, n: u64) { for i in 0..8u64 { to.push((n >> (i * 8) & 255).to_u8()) } }
+
+const BASE: u64 = 0x400000
+
+/// The finished Linux program.
+pub fn Unit.program(mut u: Unit) -> Vec<u8> fails { coal.Bad } {
+    let main = u.symbol("main")
+    let roots: Vec<u64> = [main]
+    for l in u.start { if l.starts_with("movq %rax, ") { roots.push(u.symbol(l[11..l.len() - 6].clone())) } }
+    let need = u.needed(roots)
+    // How often everybody is sent to.
+    let calls: Vec<u64> = Vec.filled(u.globals.len(), 0u64)
+    for g in need.0 {
+        if u.globals[g].func == NO { continue }
+        let f: view Func = u.funcs[u.globals[g].func]
+        for b in f.blocks { for i in b.ins { if i.op == .Call { calls[f.more[i.x].to] += 1 } } }
+    }
+    for g in need.0 { if u.globals[g].func != NO { u.shape(u.globals[g].func, calls) } }
+    // Small ones moved into others, and nobody needs them any more.
+    need = u.needed(roots)
+    let c = Code {}
+    let head: u64 = 64 + 56 * 3
+    let places: Vec<u64> = Vec.filled(u.globals.len(), NO)
+    // The first thing that runs.
+    for l in u.start {
+        if l == "hlt" || l == "" || l.starts_with(".") || l == "_start:" { continue }
+        if l == "call main" { c.b(0xE8); c.fixes.push(Fix { at: c.bytes.len(), to: main, by: 0, near: true }); c.b4(0) }
+        else if l.starts_with("movq %rax, ") {
+            c.rm(0, 0x89, 64, 0, Mem { sym: u.symbol(l[11..l.len() - 6].clone()) })
+        }
+        else { c.asm(l)? }
+    }
+    for g in need.0 {
+        let f = u.globals[g].func
+        if f == NO { continue }
+        while c.bytes.len() % 16 != 0 { c.b(0xCC) }
+        places[g] = BASE + head + c.bytes.len()
+        u.write(mut c, f)?
+    }
+    let out: Vec<u8> = []
+    let code = c.bytes.len()
+    let data = c.bytes.clone()
+    // What never changes stands behind the code, what does in pages of its own.
+    for g in 0..places.len() {
+        if !need.1[g] || !u.globals[g].fixed || u.globals[g].func != NO { continue }
+        while (head + data.len()) % u.globals[g].align != 0 { data.push(0) }
+        places[g] = BASE + head + data.len()
+        for b in u.globals[g].bytes { data.push(b) }
+        for _ in u.globals[g].bytes.len()..u.globals[g].size { data.push(0) }
+    }
+    let first_end = head + data.len()
+    let shift: u64 = BASE + 0x1000
+    let second = data.len()
+    let at = first_end
+    for g in 0..places.len() {
+        if !need.1[g] || u.globals[g].fixed || u.globals[g].func != NO || u.globals[g].bytes.len() == 0 { continue }
+        while at % 16 != 0 { data.push(0); at += 1 }
+        places[g] = shift + at
+        for b in u.globals[g].bytes { data.push(b) }
+        at += u.globals[g].bytes.len()
+    }
+    let file_end = head + data.len()
+    for g in 0..places.len() {
+        if !need.1[g] || u.globals[g].fixed || u.globals[g].func != NO || u.globals[g].bytes.len() != 0 { continue }
+        if !u.globals[g].known { return lost<Vec<u8>>("${u.globals[g].name} is missing")? }
+        let a: u64 = if u.globals[g].align > 16 { u.globals[g].align } else { 16 }
+        at = (at + a - 1) / a * a
+        places[g] = shift + at
+        at += u.globals[g].size
+    }
+    if at > 0x7F000000 { fail coal.Bad { pos: 0, msg: "this program wants more than 2 GB for itself" } }
+    for f in c.fixes {
+        if places[f.to] == NO { return lost<Vec<u8>>("${u.globals[f.to].name} is missing")? }
+        let to = plus(places[f.to], f.by)
+        put_number(mut data, f.at, if f.near { minus(to, BASE + head + f.at + 4) } else { to }, 4)
+    }
+    for g in 0..places.len() {
+        if !need.1[g] || u.globals[g].links.len() == 0 { continue }
+        let where_ = if places[g] >= shift + first_end { places[g] - shift - head } else { places[g] - BASE - head }
+        for l in u.globals[g].links { put_number(mut data, where_ + l.0, plus(places[l.1], l.2), 8) }
+    }
+    let _ = (code, second)
+    for b in [0x7Fu8, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 62, 0, 1, 0, 0, 0] { out.push(b) }
+    put64(mut out, BASE + head)
+    put64(mut out, 64)
+    put64(mut out, 0)
+    put32(mut out, 0)
+    for b in [64u8, 0, 56, 0, 3, 0, 64, 0, 0, 0, 0, 0] { out.push(b) }
+    // Code and everything fixed, then what changes, then a stack that is no code.
+    put32(mut out, 1); put32(mut out, 5)
+    put64(mut out, 0); put64(mut out, BASE); put64(mut out, BASE)
+    put64(mut out, first_end); put64(mut out, first_end); put64(mut out, 4096)
+    put32(mut out, 1); put32(mut out, 6)
+    put64(mut out, first_end); put64(mut out, shift + first_end); put64(mut out, shift + first_end)
+    put64(mut out, file_end - first_end); put64(mut out, at - first_end); put64(mut out, 4096)
+    put32(mut out, 0x6474E551); put32(mut out, 6)
+    for _ in 0..5u64 { put64(mut out, 0) }
+    put64(mut out, 16)
+    for b in data { out.push(b) }
+    out
+}
+
+/// Stack every function uses, for the proof.
+pub fn Unit.frames(u: Unit) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for f in u.funcs { if f.done { out.insert(f.name.clone(), f.frame) } }
+    out
+}

@@ -1,0 +1,714 @@
+/// Makes functions smaller and faster before they get real registers: small ones move into whoever sends
+/// to them, variables leave the stack, what is known is calculated here, and what nobody needs goes away.
+namespace coal.native
+
+fn Func.reg(mut f: Func, flt: bool) -> u64 { f.regs.push(Reg { flt }); f.regs.len() - 1 }
+
+fn size_of(f: Func) -> u64 { let n: u64 = 0; for b in f.blocks { n += b.ins.len() }; n }
+fn room_of(f: Func) -> u64 { let n: u64 = 0; for s in f.slots { n += s }; n }
+
+/// `a` of a function that moved to another one, where its registers and stack pieces start later.
+fn moved(a: Arg, regs: u64, slots: u64) -> Arg {
+    match a { .R(r) => .R(r + regs), .S(s, d) => .S(s + slots, d), _ => a }
+}
+
+/// Puts small functions where they are sent to. `calls` says how often everyone is.
+fn Unit.inline(u: Unit, mut f: Func, calls: Vec<u64>) {
+    let total = size_of(f)
+    let b: u64 = 0
+    // Blocks that came from another function were looked at there.
+    let own: Vec<bool> = [true for _ in f.blocks]
+    while b < f.blocks.len() {
+        let here = b
+        b += 1
+        if !own[here] { continue }
+        for at in 0..f.blocks[here].ins.len() {
+            let i = f.blocks[here].ins[at]
+            if i.op != .Call { continue }
+            let to = f.more[i.x].to
+            let which = u.globals[to].func
+            if which == NO { continue }
+            let g: view Func = u.funcs[which]
+            if g.never || g.open || g.name == f.name { continue }
+            let size = size_of(g)
+            let once = to < calls.len() && calls[to] == 1
+            if !g.always && !(once && size < 400) && (size > 32 || room_of(g) > 256) { continue }
+            if total + size > 12000 { continue }
+            total += size
+            let regs = f.regs.len()
+            let slots = f.slots.len()
+            let more = f.more.len()
+            let first = f.blocks.len()
+            let past = first + g.blocks.len()
+            for r in g.regs { f.regs.push(r) }
+            for s in g.slots { f.slots.push(s) }
+            for m in g.more {
+                let n = m.clone()
+                for k in 0..n.args.len() { n.args[k] = moved(n.args[k], regs, slots) }
+                for k in 0..n.gets.len() { n.gets[k] += regs }
+                for k in 0..n.ways.len() { n.ways[k] += first }
+                f.more.push(n)
+            }
+            let call = f.more[i.x].clone()
+            for k in 0..g.blocks.len() {
+                let ins: Vec<Ins> = []
+                for j in g.blocks[k].ins {
+                    let n = j
+                    if n.op == .Ret {
+                        for a in 0..call.gets.len() {
+                            let d = call.gets[a]
+                            ins.push(Ins { op: if f.regs[d].flt { .FMov } else { .Mov }, d, a: moved(g.more[n.x].args[a], regs, slots) })
+                        }
+                        ins.push(Ins { op: .Jmp, x: past })
+                        continue
+                    }
+                    n.a = moved(n.a, regs, slots)
+                    n.b = moved(n.b, regs, slots)
+                    n.c = moved(n.c, regs, slots)
+                    if n.d != NO { n.d += regs }
+                    if n.op is .Jmp | .Br { n.x += first; if n.op == .Br { n.y += first } }
+                    if n.op is .Call | .Asm | .Pick { n.x += more }
+                    if n.op == .Switch { n.x += more; n.y += first }
+                    ins.push(n)
+                }
+                f.blocks.push(Block { name: "", ins: move ins })
+                own.push(false)
+            }
+            // What stood behind the call goes on in a block of its own.
+            let rest: Vec<Ins> = []
+            for k in at + 1..f.blocks[here].ins.len() { rest.push(f.blocks[here].ins[k]) }
+            f.blocks.push(Block { name: "", ins: move rest })
+            own.push(true)
+            f.blocks[here].ins.truncate(at)
+            for k in 0..g.params.len() {
+                let d = g.params[k]
+                f.blocks[here].ins.push(Ins { op: if g.regs[d].flt { .FMov } else { .Mov }, d: d + regs, a: call.args[k] })
+            }
+            f.blocks[here].ins.push(Ins { op: .Jmp, x: first })
+            break
+        }
+    }
+}
+
+/// Stack pieces whose address nobody hands on become registers, one for every part.
+fn promote(mut f: Func) {
+    let n = f.slots.len()
+    if n == 0 { return }
+    let good: Vec<bool> = [s <= 1024 for s in f.slots]
+    let part: Vec<Vec<u64>> = [[] for _ in f.slots]
+    let kinds: Vec<(u64, bool, u64)> = []
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].ins.len() {
+            let i = f.blocks[b].ins[k]
+            if i.b is .S(s, _) { good[s] = false }
+            if i.c is .S(s, _) { good[s] = false }
+            if i.op is .Call | .Asm | .Ret | .Pick { for a in f.more[i.x].args { if a is .S(s, _) { good[s] = false } } }
+            let .S(s, d) = i.a else { continue }
+            if !(i.op is .Ld | .St | .FLd | .FSt) || i.b != Arg.None { good[s] = false; continue }
+            if !good[s] { continue }
+            let at = plus(d, i.disp)
+            let bytes = i.w / 8
+            if at + bytes > f.slots[s] || at >= f.slots[s] || i.w > 64 { good[s] = false; continue }
+            if part[s].len() == 0 { part[s] = Vec.filled(f.slots[s], NO) }
+            let flt = i.op is .FLd | .FSt
+            let id = part[s][at]
+            if id == NO {
+                id = kinds.len()
+                kinds.push((i.w, flt, at))
+                for j in 0..bytes { if part[s][at + j] != NO { good[s] = false }; part[s][at + j] = id }
+            } else if kinds[id].0 != i.w || kinds[id].1 != flt || kinds[id].2 != at { good[s] = false }
+        }
+    }
+    let regs: Vec<u64> = []
+    for k in kinds { regs.push(f.reg(k.1)) }
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].ins.len() {
+            let i = f.blocks[b].ins[k]
+            let .S(s, d) = i.a else { continue }
+            if !good[s] || !(i.op is .Ld | .St | .FLd | .FSt) { continue }
+            let r = regs[part[s][plus(d, i.disp)]]
+            f.blocks[b].ins[k] = match i.op {
+                .Ld => Ins { op: .Mov, d: i.d, a: .R(r) },
+                .FLd => Ins { op: .FMov, d: i.d, a: .R(r) },
+                .St => Ins { op: .Mov, d: r, a: i.c },
+                _ => Ins { op: .FMov, d: r, a: i.c },
+            }
+        }
+    }
+    for s in 0..n { if good[s] { f.slots[s] = 0 } }
+}
+
+/// What is known about the registers while walking through the blocks.
+struct Sight {
+    defs: Vec<u64>
+    /// How often a register was written so far, to notice that something is out of date.
+    age: Vec<u64>
+    /// The value it is a copy of, how old that was, and in which block it was noted.
+    same: Vec<Arg>
+    same_age: Vec<u64>
+    same_in: Vec<u64>
+    /// The calculation it comes from.
+    from: Vec<Ins>
+    from_a: Vec<u64>
+    from_b: Vec<u64>
+    from_in: Vec<u64>
+    /// Only so many bits of it can be set.
+    bits: Vec<u64>
+    bits_in: Vec<u64>
+    now: u64 = 0
+    /// Calculations and memory of this block that need no second time.
+    seen: Vec<Seen> = []
+}
+
+@derive(Copy)
+struct Seen { ins: Ins, age_a: u64, age_b: u64, value: Arg, age: u64 }
+
+fn Sight.age_of(s: Sight, a: Arg) -> u64 { if a is .R(r) { s.age[r] } else { 0 } }
+fn Sight.once(s: Sight, a: Arg) -> bool { if a is .R(r) { s.defs[r] <= 1 } else { true } }
+
+/// The value itself instead of a copy of it.
+fn Sight.look(s: Sight, a: Arg) -> Arg {
+    let .R(r) = a else { return a }
+    let v = s.same[r]
+    if v == Arg.None { return a }
+    if s.defs[r] <= 1 && s.once(v) { return v }
+    if s.same_in[r] == s.now && s.same_age[r] == s.age_of(v) { return v }
+    a
+}
+/// The calculation behind a register, as long as what went into it is still the same.
+fn Sight.origin(s: Sight, a: Arg) -> Option<Ins> {
+    let .R(r) = a else { return .None }
+    let i = s.from[r]
+    if i.op == .Never { return .None }
+    if s.defs[r] <= 1 && s.once(i.a) && s.once(i.b) { return .Some(i) }
+    if s.from_in[r] == s.now && s.from_a[r] == s.age_of(i.a) && s.from_b[r] == s.age_of(i.b) { return .Some(i) }
+    .None
+}
+fn Sight.width(s: Sight, a: Arg) -> u64 {
+    match a {
+        .K(n) => 64 - n.leading_zeros(),
+        .R(r) => if s.defs[r] <= 1 || s.bits_in[r] == s.now { s.bits[r] } else { 64 },
+        .G(_, _) => 32,
+        _ => 64,
+    }
+}
+fn Sight.wrote(mut s: Sight, d: u64) {
+    s.age[d] += 1
+    s.same[d] = .None
+    s.from[d] = Ins { op: .Never }
+    s.bits[d] = 64
+    s.bits_in[d] = s.now
+}
+
+@overflow(wrap)
+fn calculate(op: Op, w: u64, a: u64, b: u64) -> Option<u64> {
+    let m = mask(w)
+    .Some(match op {
+        .Add => (a + b) & m,
+        .Sub => (a - b) & m,
+        .Mul => (a * b) & m,
+        .And => a & b,
+        .Or => a | b,
+        .Xor => a ^ b,
+        .Shl => if b >= w { return .None } else { (a << b) & m },
+        .Shr => if b >= w { return .None } else { a >> b },
+        .UDiv => if b == 0 { return .None } else { a / b },
+        .URem => if b == 0 { return .None } else { a % b },
+        _ => { return .None }
+    })
+}
+fn compared(cc: Cc, w: u64, x: u64, y: u64) -> bool {
+    // With the highest bit turned around, numbers below zero come first.
+    let turn: u64 = 0x8000000000000000
+    let a = signed(x, w) ^ turn
+    let b = signed(y, w) ^ turn
+    match cc { .Eq => x == y, .Ne => x != y, .B => x < y, .Ae => x >= y, .Be => x <= y, .A => x > y,
+        .Lt => a < b, .Ge => a >= b, .Le => a <= b, .Gt => a > b }
+}
+
+/// Dividing by a fixed number is multiplying with its other half: factor, shift, and whether one more step is needed.
+@overflow(wrap)
+fn magic(d: u64) -> (u64, u64, bool) {
+    let add = false
+    let half: u64 = 0x8000000000000000
+    let nc = 0xFFFFFFFFFFFFFFFFu64 - (0u64 - d) % d
+    let p: u64 = 63
+    let q1 = half / nc
+    let r1 = half - q1 * nc
+    let q2 = (half - 1) / d
+    let r2 = (half - 1) - q2 * d
+    loop {
+        p += 1
+        if r1 >= nc - r1 { q1 = q1 * 2 + 1; r1 = r1 * 2 - nc } else { q1 = q1 * 2; r1 = r1 * 2 }
+        if r2 + 1 >= d - r2 {
+            if q2 >= half - 1 { add = true }
+            q2 = q2 * 2 + 1
+            r2 = r2 * 2 + 1 - d
+        } else {
+            if q2 >= half { add = true }
+            q2 = q2 * 2
+            r2 = r2 * 2 + 1
+        }
+        let delta = d - 1 - r2
+        if !(p < 128 && (q1 < delta || (q1 == delta && r1 == 0))) { break }
+    }
+    (q2 + 1, p - 64, add)
+}
+
+/// Whether two pieces of memory can never be the same.
+fn apart(x: Ins, y: Ins) -> bool {
+    if x.a is .S(s, d) { if y.a is .S(t, e) { return s != t || (x.b == Arg.None && y.b == Arg.None && beside(plus(d, x.disp), x.w, plus(e, y.disp), y.w)) }; if y.a is .G(_, _) { return true } }
+    if x.a is .G(s, d) { if y.a is .G(t, e) { return s != t || (x.b == Arg.None && y.b == Arg.None && beside(plus(d, x.disp), x.w, plus(e, y.disp), y.w)) }; if y.a is .S(_, _) { return true } }
+    x.a == y.a && x.b == y.b && x.scale == y.scale && beside(x.disp, x.w, y.disp, y.w)
+}
+fn beside(a: u64, aw: u64, b: u64, bw: u64) -> bool { let up = minus(b, a); let down = minus(a, b); (up >= aw / 8 && up < 0x80000000) || (down >= bw / 8 && down < 0x80000000) }
+
+fn pure(i: Ins) -> bool { !(i.loud || i.op is .St | .FSt | .Copy | .Clear | .Call | .Asm | .Jmp | .Br | .Switch | .Ret | .Never) }
+
+/// Walks once through everything and writes it down more simply.
+fn simplify(mut f: Func, order: Vec<u64>) {
+    let n = f.regs.len()
+    let s = Sight { defs: Vec.filled(n, 0u64), age: Vec.filled(n, 0u64), same: Vec.filled(n, Arg.None), same_age: Vec.filled(n, 0u64), same_in: Vec.filled(n, NO),
+        from: Vec.filled(n, Ins { op: .Never }), from_a: Vec.filled(n, 0u64), from_b: Vec.filled(n, 0u64), from_in: Vec.filled(n, NO), bits: Vec.filled(n, 64u64), bits_in: Vec.filled(n, NO) }
+    let regs: Vec<u64> = []
+    for p in f.params { s.defs[p] += 1 }
+    for b in f.blocks { for i in b.ins { writes(f, i, mut regs); for r in regs { s.defs[r] += 1 } } }
+    for b in order {
+        s.now = b
+        s.seen.clear()
+        let old = f.blocks[b].ins.clone()
+        let out: Vec<Ins> = []
+        for first in old {
+            let i = first
+            i.a = s.look(i.a)
+            i.b = s.look(i.b)
+            i.c = s.look(i.c)
+            if i.op is .Call | .Asm | .Ret | .Pick { for k in 0..f.more[i.x].args.len() { f.more[i.x].args[k] = s.look(f.more[i.x].args[k]) } }
+            i = better(mut f, mut s, mut out, i)
+            // The same calculation or the same memory as before?
+            let known = false
+            if pure(i) && i.d != NO && !(i.op is .Mov | .FMov | .Pick) {
+                for e in s.seen {
+                    let j = e.ins
+                    if j.op == i.op && j.w == i.w && j.a == i.a && j.b == i.b && j.cc == i.cc && j.scale == i.scale && j.disp == i.disp && j.x == i.x
+                        && e.age_a == s.age_of(i.a) && e.age_b == s.age_of(i.b) && e.age == s.age_of(e.value) {
+                        let was = i
+                        i = Ins { op: if f.regs[i.d].flt { .FMov } else { .Mov }, d: i.d, a: e.value }
+                        known = was.d != NO
+                        break
+                    }
+                }
+            }
+            let _ = known
+            if i.op is .St | .FSt {
+                let left: Vec<Seen> = []
+                for e in s.seen { if !(e.ins.op is .Ld | .FLd) || apart(e.ins, i) { left.push(e) } }
+                s.seen = move left
+                if !i.loud {
+                    let like = i
+                    like.op = if i.op == .St { .Ld } else { .FLd }
+                    like.c = .None
+                    s.seen.push(Seen { ins: like, age_a: s.age_of(i.a), age_b: s.age_of(i.b), value: i.c, age: s.age_of(i.c) })
+                }
+            } else if i.op is .Call | .Asm | .Copy | .Clear || i.loud {
+                let left: Vec<Seen> = []
+                for e in s.seen { if !(e.ins.op is .Ld | .FLd) { left.push(e) } }
+                s.seen = move left
+            }
+            let age_a = s.age_of(i.a)
+            let age_b = s.age_of(i.b)
+            let wide: u64 = match i.op {
+                .Ld => i.w, .Set | .FSet => 1, .Mov => s.width(i.a),
+                .And => { let x = s.width(i.a); let y = s.width(i.b); if x < y { x } else { y } }
+                .Or | .Xor => { let x = s.width(i.a); let y = s.width(i.b); if x > y { x } else { y } }
+                .Shr => { let x = s.width(i.a); if i.b is .K(k) { if x > k { x - k } else { 1 } } else { x } }
+                .UDiv | .URem => s.width(i.a),
+                .Add | .Sub | .Mul | .Shl | .Sar | .SDiv | .SRem | .FToS | .FToU => i.w,
+                .Wide => i.x,
+                _ => 64,
+            }
+            writes(f, i, mut regs)
+            for r in regs { s.wrote(r) }
+            if i.d != NO {
+                let d = i.d
+                s.bits[d] = wide
+                let itself = i.a == Arg.R(d) || i.b == Arg.R(d)
+                if i.op is .Mov | .FMov {
+                    if !itself { s.same[d] = i.a; s.same_age[d] = age_a; s.same_in[d] = b }
+                } else if !itself && pure(i) {
+                    if !(i.op is .Ld | .FLd | .Pick) { s.from[d] = i; s.from_a[d] = age_a; s.from_b[d] = age_b; s.from_in[d] = b }
+                    if i.op != .Pick {
+                        if s.seen.len() >= 40 { s.seen.truncate(0) }
+                        s.seen.push(Seen { ins: i, age_a, age_b, value: .R(d), age: s.age[d] })
+                    }
+                }
+            }
+            out.push(i)
+        }
+        f.blocks[b].ins = move out
+    }
+}
+
+fn fresh(mut f: Func, mut s: Sight) -> u64 {
+    let r = f.reg(false)
+    s.defs.push(1)
+    s.age.push(0)
+    s.same.push(.None)
+    s.same_age.push(0)
+    s.same_in.push(NO)
+    s.from.push(Ins { op: .Never })
+    s.from_a.push(0)
+    s.from_b.push(0)
+    s.from_in.push(NO)
+    s.bits.push(64)
+    s.bits_in.push(NO)
+    r
+}
+
+/// One instruction, as simple as it gets. Whatever has to happen before it goes to `out`.
+fn better(mut f: Func, mut s: Sight, mut out: Vec<Ins>, given: Ins) -> Ins {
+    let i = given
+    match i.op {
+        .Ld | .St | .FLd | .FSt | .Lea => {
+            // Addresses that are calculated from others are put together again.
+            for _ in 0..4u64 {
+                if i.b is .K(k) { i.disp = plus(i.disp, times(k, i.scale)); i.b = .None; i.scale = 1 }
+                if i.b == Arg.None {
+                    if s.origin(i.a) is .Some(o) {
+                        if o.op == .Lea { i.a = o.a; i.b = o.b; i.scale = o.scale; i.disp = plus(i.disp, o.disp); continue }
+                        if o.op == .Add && o.w == 64 {
+                            if o.b is .K(k) { i.a = o.a; i.disp = plus(i.disp, k); continue }
+                            if o.b is .R(_) { i.a = o.a; i.b = o.b; i.scale = 1; continue }
+                        }
+                    }
+                } else {
+                    if s.origin(i.a) is .Some(o) {
+                        if o.op is .Lea && o.b == Arg.None { i.a = o.a; i.disp = plus(i.disp, o.disp); continue }
+                        if o.op == .Add && o.w == 64 { if o.b is .K(k) { i.a = o.a; i.disp = plus(i.disp, k); continue } }
+                    }
+                    if s.origin(i.b) is .Some(o) {
+                        if o.op == .Add && o.w == 64 { if o.b is .K(k) { if o.a is .R(_) { i.b = o.a; i.disp = plus(i.disp, times(k, i.scale)); continue } } }
+                        if o.op == .Shl && o.w == 64 { if o.b is .K(k) { if i.scale << k <= 8 && k < 4 && o.a is .R(_) { i.b = o.a; i.scale = i.scale << k; continue } } }
+                    }
+                }
+                break
+            }
+            if !fits32(i.disp) { return given }
+            if i.b == Arg.None { if ahead(i.a, i.disp) is .Some(a) { i.a = a; i.disp = 0 } }
+            if i.op == .Lea && i.b == Arg.None && i.disp == 0 { return Ins { op: .Mov, d: i.d, a: i.a } }
+            return i
+        }
+        .Set | .Br | .Pick => {
+            if i.a is .K(x) {
+                if i.b is .K(y) {
+                    let yes = compared(i.cc, i.w, x, y)
+                    if i.op == .Set { return Ins { op: .Mov, d: i.d, a: .K(if yes { 1 } else { 0 }) } }
+                    if i.op == .Br { return Ins { op: .Jmp, x: if yes { i.x } else { i.y } } }
+                    return Ins { op: .Mov, d: i.d, a: f.more[i.x].args[if yes { 0 } else { 1 }] }
+                }
+                let t = i.a
+                i.a = i.b
+                i.b = t
+                i.cc = swapped(i.cc)
+            }
+            // Asking whether the answer to a question was yes.
+            for _ in 0..4u64 {
+                if i.b != Arg.K(0) || !(i.cc is .Ne | .Eq) { break }
+                let .Some(o) = s.origin(i.a) else { break }
+                if o.op == .Set {
+                    i.a = o.a
+                    i.b = o.b
+                    i.w = o.w
+                    i.cc = if i.cc == .Ne { o.cc } else { opposite(o.cc) }
+                    continue
+                }
+                if o.op == .Xor && o.b == Arg.K(1) && s.width(o.a) <= 1 { i.a = o.a; i.cc = opposite(i.cc); continue }
+                break
+            }
+            if i.op == .Set && i.cc == .Ne && i.b == Arg.K(0) && s.width(i.a) <= 1 { return Ins { op: .Mov, d: i.d, a: i.a } }
+            if i.op == .Br && i.x == i.y { return Ins { op: .Jmp, x: i.x } }
+            return i
+        }
+        .Add | .Sub | .Mul | .And | .Or | .Xor | .Shl | .Shr | .UDiv | .URem => {}
+        _ => { return i }
+    }
+    if i.a is .K(x) { if i.b is .K(y) { if calculate(i.op, i.w, x, y) is .Some(v) { return Ins { op: .Mov, d: i.d, a: .K(v) } } } }
+    if i.op is .Add | .Mul | .And | .Or | .Xor { if i.a is .K(_) { let t = i.a; i.a = i.b; i.b = t } }
+    if i.op == .Sub && i.a == i.b { return Ins { op: .Mov, d: i.d, a: .K(0) } }
+    let .K(k) = i.b else { return i }
+    if k == 0 {
+        if i.op is .Add | .Sub | .Or | .Xor | .Shl | .Shr { return Ins { op: .Mov, d: i.d, a: i.a } }
+        if i.op is .Mul | .And { return Ins { op: .Mov, d: i.d, a: .K(0) } }
+        return i
+    }
+    if k == 1 && i.op is .Mul | .UDiv { return Ins { op: .Mov, d: i.d, a: i.a } }
+    if i.op == .Sub && i.w == 64 { i.op = .Add; k = minus(0, k); i.b = .K(k) }
+    if i.op == .Add && i.w == 64 {
+        if ahead(i.a, k) is .Some(a) { return Ins { op: .Mov, d: i.d, a } }
+        if s.origin(i.a) is .Some(o) { if o.op == .Add && o.w == 64 { if o.b is .K(j) { i.a = o.a; i.b = .K(plus(j, k)); if plus(j, k) == 0 { return Ins { op: .Mov, d: i.d, a: i.a } } } } }
+        return i
+    }
+    if i.op == .And {
+        let bits = s.width(i.a)
+        if k & mask(bits) == mask(bits) { return Ins { op: .Mov, d: i.d, a: i.a } }
+        return i
+    }
+    if i.op == .Xor && k == 1 {
+        if s.origin(i.a) is .Some(o) { if o.op == .Set { return Ins { op: .Set, w: o.w, d: i.d, a: o.a, b: o.b, cc: opposite(o.cc) } } }
+        return i
+    }
+    let two = k & (k - 1) == 0
+    let log: u64 = if two { k.trailing_zeros() } else { 0 }
+    if two && i.op == .Mul { return Ins { op: .Shl, w: i.w, d: i.d, a: i.a, b: .K(log) } }
+    if two && i.op == .UDiv { return Ins { op: .Shr, w: i.w, d: i.d, a: i.a, b: .K(log) } }
+    if two && i.op == .URem { return better(mut f, mut s, mut out, Ins { op: .And, w: i.w, d: i.d, a: i.a, b: .K(k - 1) }) }
+    if i.op is .UDiv | .URem {
+        let (factor, by, add) = magic(k)
+        let q = fresh(mut f, mut s)
+        out.push(Ins { op: .High, d: q, a: i.a, b: .K(factor) })
+        let r = fresh(mut f, mut s)
+        if add {
+            let t = fresh(mut f, mut s)
+            out.push(Ins { op: .Sub, d: t, a: i.a, b: .R(q) })
+            let h = fresh(mut f, mut s)
+            out.push(Ins { op: .Shr, d: h, a: .R(t), b: .K(1) })
+            let e = fresh(mut f, mut s)
+            out.push(Ins { op: .Add, d: e, a: .R(h), b: .R(q) })
+            out.push(Ins { op: .Shr, d: r, a: .R(e), b: .K(by - 1) })
+        } else { out.push(Ins { op: .Shr, d: r, a: .R(q), b: .K(by) }) }
+        if i.op == .UDiv { return Ins { op: .Mov, d: i.d, a: .R(r) } }
+        let p = fresh(mut f, mut s)
+        out.push(Ins { op: .Mul, d: p, a: .R(r), b: .K(k) })
+        return Ins { op: .Sub, d: i.d, a: i.a, b: .R(p) }
+    }
+    i
+}
+
+/// Takes away what nobody reads, and lets results go straight to where they are kept.
+fn sweep(mut f: Func) {
+    let uses: Vec<u64> = Vec.filled(f.regs.len(), 0u64)
+    let defs: Vec<u64> = Vec.filled(f.regs.len(), 0u64)
+    let regs: Vec<u64> = []
+    for b in f.blocks { for i in b.ins {
+        reads(f, i, mut regs)
+        for r in regs { uses[r] += 1 }
+        writes(f, i, mut regs)
+        for r in regs { defs[r] += 1 }
+    } }
+    let again = true
+    while again {
+        again = false
+        for back in 0..f.blocks.len() {
+            let b = f.blocks.len() - 1 - back
+            let k = f.blocks[b].ins.len()
+            let gone = false
+            while k > 0 {
+                k -= 1
+                let i = f.blocks[b].ins[k]
+                if i.d == NO || !pure(i) || i.op == .Jmp { continue }
+                let nothing = uses[i.d] == 0 || (i.op is .Mov | .FMov && i.a == Arg.R(i.d))
+                if !nothing { continue }
+                reads(f, i, mut regs)
+                for r in regs { uses[r] -= 1 }
+                f.blocks[b].ins[k] = Ins { op: .Jmp, d: 0 }
+                gone = true
+                again = true
+            }
+            if gone {
+                let left: Vec<Ins> = []
+                for i in f.blocks[b].ins { if !(i.op == .Jmp && i.d == 0) { left.push(i) } }
+                f.blocks[b].ins = move left
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let k: u64 = 0
+        let gone = false
+        while k < f.blocks[b].ins.len() {
+            let i = f.blocks[b].ins[k]
+            k += 1
+            if !(i.op is .Mov | .FMov) { continue }
+            let .R(t) = i.a else { continue }
+            if uses[t] != 1 || defs[t] != 1 || t == i.d { continue }
+            // Back to where it was made, as long as nobody in between touches the place it goes to.
+            let j = k - 1
+            let steps: u64 = 0
+            while j > 0 && steps < 24 {
+                j -= 1
+                steps += 1
+                let o = f.blocks[b].ins[j]
+                if o.op == .Jmp && o.d == 0 { continue }
+                let made = o.d == t
+                let slot: u64 = NO
+                if o.op is .Call | .Asm { for g in 0..f.more[o.x].gets.len() { if f.more[o.x].gets[g] == t { slot = g } } }
+                if made || slot != NO {
+                    let twice = false
+                    if slot != NO { for g in f.more[o.x].gets { if g == i.d { twice = true } } }
+                    if twice { break }
+                    if made { f.blocks[b].ins[j].d = i.d } else { f.more[o.x].gets[slot] = i.d }
+                    f.blocks[b].ins[k - 1] = Ins { op: .Jmp, d: 0 }
+                    gone = true
+                    break
+                }
+                let touched = false
+                reads(f, o, mut regs)
+                for r in regs { if r == i.d { touched = true } }
+                writes(f, o, mut regs)
+                for r in regs { if r == i.d { touched = true } }
+                if touched { break }
+            }
+        }
+        if gone {
+            let left: Vec<Ins> = []
+            for i in f.blocks[b].ins { if !(i.op == .Jmp && i.d == 0) { left.push(i) } }
+            f.blocks[b].ins = move left
+        }
+    }
+}
+
+fn aim(mut f: Func, b: u64, from: u64, to: u64) {
+    let n = f.blocks[b].ins.len() - 1
+    let i = f.blocks[b].ins[n]
+    if i.op is .Jmp | .Br && i.x == from { i.x = to }
+    if i.op is .Br | .Switch && i.y == from { i.y = to }
+    if i.op == .Switch { for k in 0..f.more[i.x].ways.len() { if f.more[i.x].ways[k] == from { f.more[i.x].ways[k] = to } } }
+    f.blocks[b].ins[n] = i
+}
+
+/// Joins blocks that always follow each other and skips empty ones.
+fn join(mut f: Func) {
+    let to: Vec<u64> = []
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].ins.len() == 0 { continue }
+        leads(f, b, mut to)
+        let ways = to.clone()
+        for t in ways {
+            let end = t
+            let steps: u64 = 0
+            while steps < 20 && f.blocks[end].ins.len() == 1 && f.blocks[end].ins[0].op == .Jmp { end = f.blocks[end].ins[0].x; steps += 1 }
+            if end != t { aim(mut f, b, t, end) }
+        }
+    }
+    let live = walk(f, false)
+    let comes: Vec<u64> = Vec.filled(f.blocks.len(), 0u64)
+    for b in live { leads(f, b, mut to); for t in to { comes[t] += 1 } }
+    for b in live {
+        loop {
+            let n = f.blocks[b].ins.len()
+            if n == 0 { break }
+            let last = f.blocks[b].ins[n - 1]
+            if last.op != .Jmp || last.x == b || last.x == 0 || comes[last.x] != 1 { break }
+            f.blocks[b].ins.truncate(n - 1)
+            let rest = f.blocks[last.x].ins.clone()
+            for i in rest { f.blocks[b].ins.push(i) }
+            f.blocks[last.x].ins.clear()
+        }
+    }
+}
+
+/// Blocks in the order they are reached. With `loops`, everything of a loop stays together.
+fn walk(f: Func, loops: bool) -> Vec<u64> {
+    let depth: Vec<u64> = []
+    if loops { depth = depths(f) }
+    let seen: Vec<bool> = [false for _ in f.blocks]
+    let out: Vec<u64> = []
+    let to: Vec<u64> = []
+    let stack: Vec<(u64, Vec<u64>, u64)> = []
+    let next: u64 = 0
+    seen[0] = true
+    loop {
+        if next != NO {
+            leads(f, next, mut to)
+            let ways: Vec<u64> = []
+            // Who is looked at last comes first in the end.
+            for k in 0..to.len() { ways.push(to[to.len() - 1 - k]) }
+            if loops && ways.len() == 2 { if depth[ways[0]] > depth[ways[1]] { ways = [ways[1], ways[0]] } }
+            stack.push((next, move ways, 0))
+            next = NO
+        }
+        if stack.len() == 0 { break }
+        let top = stack.len() - 1
+        if stack[top].2 >= stack[top].1.len() {
+            out.push(stack[top].0)
+            stack.truncate(top)
+            continue
+        }
+        let w = stack[top].1[stack[top].2]
+        stack[top].2 += 1
+        if !seen[w] { seen[w] = true; next = w }
+    }
+    let back: Vec<u64> = []
+    for k in 0..out.len() { back.push(out[out.len() - 1 - k]) }
+    back
+}
+
+/// Writes the blocks down in this order, and leaves out the others.
+fn arrange(mut f: Func, order: Vec<u64>) {
+    let where_: Vec<u64> = Vec.filled(f.blocks.len(), NO)
+    for k in 0..order.len() { where_[order[k]] = k }
+    let blocks: Vec<Block> = []
+    for b in order {
+        let ins = f.blocks[b].ins.clone()
+        let n = ins.len()
+        if n > 0 {
+            let i = ins[n - 1]
+            if i.op is .Jmp | .Br { i.x = where_[i.x] }
+            if i.op is .Br | .Switch { i.y = where_[i.y] }
+            if i.op == .Switch { for k in 0..f.more[i.x].ways.len() { f.more[i.x].ways[k] = where_[f.more[i.x].ways[k]] } }
+            ins[n - 1] = i
+        }
+        blocks.push(Block { name: f.blocks[b].name.clone(), ins: move ins })
+    }
+    f.blocks = move blocks
+}
+
+/// Loops ask at the end whether they go on, which saves a jump every time.
+fn turn(mut f: Func) {
+    for b in 0..f.blocks.len() {
+        let n = f.blocks[b].ins.len()
+        if n == 0 { continue }
+        let last = f.blocks[b].ins[n - 1]
+        if last.op != .Jmp || last.x > b { continue }
+        let head = f.blocks[last.x].ins.clone()
+        if head.len() > 8 || head[head.len() - 1].op != .Br { continue }
+        let calls = false
+        for i in head { if i.op is .Call | .Asm | .Pick { calls = true } }
+        if calls { continue }
+        f.blocks[b].ins.truncate(n - 1)
+        for i in head { f.blocks[b].ins.push(i) }
+    }
+}
+
+/// Everything at once, for function `at`.
+fn Unit.shape(mut u: Unit, at: u64, calls: Vec<u64>) {
+    let f = u.funcs[at].clone()
+    u.inline(mut f, calls)
+    join(mut f)
+    let order = walk(f, false)
+    arrange(mut f, order)
+    promote(mut f)
+    for round in 0..3u64 {
+        let all: Vec<u64> = []
+        for b in 0..f.blocks.len() { all.push(b) }
+        simplify(mut f, all)
+        sweep(mut f)
+        join(mut f)
+        let o = walk(f, false)
+        arrange(mut f, o)
+        if round == 0 { promote(mut f) }
+    }
+    let o = walk(f, true)
+    arrange(mut f, o)
+    turn(mut f)
+    sweep(mut f)
+    // What ends the program is rare, and only in the way between the rest.
+    let hot: Vec<u64> = []
+    let cold: Vec<u64> = []
+    for b in 0..f.blocks.len() {
+        let n = f.blocks[b].ins.len()
+        if b > 0 && n > 0 && f.blocks[b].ins[n - 1].op == .Never { cold.push(b) } else { hot.push(b) }
+    }
+    for b in cold { hot.push(b) }
+    arrange(mut f, hot)
+    u.funcs[at] = move f
+}

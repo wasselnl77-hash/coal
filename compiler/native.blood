@@ -1,0 +1,1147 @@
+/// Coal's own way to machine code. It reads the text the generator writes (a small part of LLVM's
+/// language) into simple instructions on as many registers as it likes. `shape` makes them fewer,
+/// `regs` picks real registers, and `x86` writes the bytes and the finished program.
+namespace coal.native
+
+pub const NO: u64 = 0xFFFFFFFF
+
+/// What an instruction works with. Offsets and constants are 64 bits, below zero counts from the top.
+@derive(Copy, Eq, Show)
+pub enum Arg {
+    None
+    /// A register, still without a place in the processor.
+    R(u64)
+    K(u64)
+    /// Address of a global thing, and how far behind it.
+    G(u64, u64)
+    /// Address in the stack room of this function.
+    S(u64, u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Mov
+    Add, Sub, Mul, And, Or, Xor, Shl, Shr, Sar
+    UDiv, URem, SDiv, SRem
+    /// High half of a 64 bit product.
+    High
+    /// d = a cc b, and d = (a cc b) ? the two values in `calls[x]`
+    Set, Pick
+    /// Numbers that can be below zero, made wider.
+    Wide
+    /// Memory is always [a + b * scale + disp]; what is stored is in c.
+    Ld, St, Lea
+    FMov, FAdd, FSub, FMul, FDiv, FRoot, FNeg, FSet, FLd, FSt
+    /// Between whole and decimal numbers, and only the bits.
+    SToF, UToF, FToS, FToU, Bits, Unbits
+    /// Copies or clears `disp` bytes: to a, from b.
+    Copy, Clear
+    Call, Asm
+    /// The last one of a block. Targets are x and y.
+    Jmp, Br, Switch, Ret, Never
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cc { Eq, Ne, Lt, Ge, Le, Gt, B, Ae, Be, A }
+
+/// One instruction. `w` is how many bits it works on; registers always hold numbers filled up with zeros.
+@derive(Copy)
+pub struct Ins {
+    pub op: Op
+    pub w: u64 = 64
+    pub d: u64 = 0xFFFFFFFF
+    pub a: Arg = .None
+    pub b: Arg = .None
+    pub c: Arg = .None
+    pub cc: Cc = .Eq
+    pub scale: u64 = 1
+    pub disp: u64 = 0
+    pub x: u64 = 0xFFFFFFFF
+    pub y: u64 = 0xFFFFFFFF
+    /// Memory that is a device: every single access counts.
+    pub loud: bool = false
+}
+
+/// What does not fit into an instruction: calls, assembly, switches and answers.
+pub struct More {
+    pub to: u64 = 0xFFFFFFFF
+    pub args: Vec<Arg> = []
+    pub gets: Vec<u64> = []
+    pub text: str = ""
+    /// Real registers of `args` and `gets`, only for assembly.
+    pub ins: Vec<u64> = []
+    pub outs: Vec<u64> = []
+    /// The numbers a switch looks for, and where they lead.
+    pub keys: Vec<u64> = []
+    pub ways: Vec<u64> = []
+}
+
+pub struct Block {
+    pub name: str
+    pub ins: Vec<Ins> = []
+}
+
+@derive(Copy)
+pub struct Reg {
+    /// For decimal numbers.
+    pub flt: bool = false
+    /// 16 bytes at once.
+    pub big: bool = false
+}
+
+pub struct Func {
+    pub name: str
+    pub params: Vec<u64> = []
+    /// Which answers are decimal numbers.
+    pub gives: Vec<bool> = []
+    pub regs: Vec<Reg> = []
+    /// Sizes of the pieces of stack.
+    pub slots: Vec<u64> = []
+    pub blocks: Vec<Block> = []
+    pub more: Vec<More> = []
+    pub always: bool = false
+    pub never: bool = false
+    /// Somebody outside starts it.
+    pub open: bool = false
+    pub frame: u64 = 0
+    /// Real registers it changes, with everything it calls.
+    pub dirty: u64 = 0
+    pub done: bool = false
+}
+
+/// A piece of memory with a name.
+pub struct Global {
+    pub name: str
+    pub bytes: Vec<u8> = []
+    pub size: u64 = 0
+    pub align: u64 = 8
+    /// Where in it the address of another one goes: place, which, how far behind.
+    pub links: Vec<(u64, u64, u64)> = []
+    pub fixed: bool = false
+    pub known: bool = false
+    pub func: u64 = 0xFFFFFFFF
+}
+
+pub enum Kind { Whole(u64), Ptr, Dec, Big(u64), List(u64, u64), Set(Vec<u64>), Void }
+
+pub struct Type {
+    pub kind: Kind
+    pub size: u64
+    pub align: u64
+    pub at: Vec<u64> = []
+    /// The single values in it: whether decimal, bits, and place.
+    pub leaves: Vec<(bool, u64, u64)> = []
+    /// Too much for registers.
+    pub far: bool = false
+}
+
+pub struct Unit {
+    pub types: Vec<Type> = []
+    pub type_names: Map<str, u64> = Map.new()
+    pub globals: Vec<Global> = []
+    pub names: Map<str, u64> = Map.new()
+    pub funcs: Vec<Func> = []
+    /// Lines of `module asm`.
+    pub start: Vec<str> = []
+}
+
+/// What a name inside a function stands for.
+struct Known {
+    ty: u64
+    leaves: Vec<Arg> = []
+    /// An address that is put together where it is used: base in leaves[0].
+    idx: Arg = .None
+    scale: u64 = 1
+    disp: u64 = 0
+    /// Where a value lies that is too much for registers.
+    slot: u64 = 0xFFFFFFFF
+}
+
+struct Later { block: u64, into: u64, regs: Vec<u64>, ty: u64, text: str }
+
+@overflow(wrap)
+pub fn plus(a: u64, b: u64) -> u64 { a + b }
+@overflow(wrap)
+pub fn minus(a: u64, b: u64) -> u64 { a - b }
+@overflow(wrap)
+pub fn times(a: u64, b: u64) -> u64 { a * b }
+
+pub fn mask(w: u64) -> u64 { if w >= 64 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << w) - 1 } }
+/// `n` of `w` bits as 64 bits with the same sign.
+pub fn signed(n: u64, w: u64) -> u64 { if w < 64 && n >> (w - 1) & 1 == 1 { n | (0xFFFFFFFFFFFFFFFF ^ mask(w)) } else { n } }
+
+fn lost<T>(msg: str) -> T fails { coal.Bad } { fail coal.Bad { pos: 0, msg: "the machine code generator does not know this: $msg" } }
+
+/// Where `what` stands in `s`.
+fn find(s: str, what: str) -> Option<u64> {
+    let i: u64 = 0
+    while i + what.len() <= s.len() {
+        if s[i..i + what.len()] == what { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Reads one line, piece by piece.
+struct Scan { s: str, i: u64 = 0 }
+
+fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$' || c == '-' || c == '+' }
+
+fn Scan.gap(mut p: Scan) { while p.i < p.s.len() && p.s.byte(p.i) == ' ' { p.i += 1 } }
+fn Scan.peek(mut p: Scan) -> u8 { p.gap(); if p.i < p.s.len() { p.s.byte(p.i) } else { 0 } }
+fn Scan.has(mut p: Scan, c: u8) -> bool { if p.peek() == c { p.i += 1; true } else { false } }
+fn Scan.need(mut p: Scan, c: u8) fails { coal.Bad } { if !p.has(c) { lost<()>(p.s)? } }
+/// A word, also with % or @ in front, or in quotes.
+fn Scan.word(mut p: Scan) -> str {
+    p.gap()
+    let from = p.i
+    let n = p.s.len()
+    if p.i < n && (p.s.byte(p.i) == '%' || p.s.byte(p.i) == '@') { p.i += 1 }
+    if p.i < n && p.s.byte(p.i) == '"' {
+        p.i += 1
+        let q = p.i
+        while p.i < n && p.s.byte(p.i) != '"' { p.i += 1 }
+        p.i += 1
+        return "${p.s[from..q - 1]}${p.s[q..p.i - 1]}"
+    }
+    while p.i < n && is_word(p.s.byte(p.i)) { p.i += 1 }
+    p.s[from..p.i].clone()
+}
+/// Takes the word if it is the next one.
+fn Scan.takes(mut p: Scan, w: str) -> bool {
+    p.gap()
+    let end = p.i + w.len()
+    if end > p.s.len() || p.s[p.i..end] != w { return false }
+    if end < p.s.len() && is_word(p.s.byte(end)) { return false }
+    p.i = end
+    true
+}
+/// Skips words that only help LLVM.
+fn Scan.hints(mut p: Scan) { while p.takes("nuw") || p.takes("nsw") || p.takes("exact") || p.takes("inbounds") || p.takes("volatile") || p.takes("noalias") || p.takes("nocapture") || p.takes("writeonly") || p.takes("readonly") || p.takes("immarg") || p.takes("noundef") { } }
+
+fn number(w: str) -> u64 fails { coal.Bad } {
+    if w.starts_with("0x") {
+        let n: u64 = 0
+        for i in 2..w.len() { n = n << 4 | coal.digit_value(w.byte(i)) }
+        return n
+    }
+    let below = w.starts_with("-")
+    let n: u64 = 0
+    let from: u64 = if below { 1 } else { 0 }
+    if from == w.len() { return lost<u64>(w)? }
+    for i in from..w.len() {
+        let c = w.byte(i)
+        if c < '0' || c > '9' { return lost<u64>(w)? }
+        n = plus(times(n, 10), (c - '0').to_u64())
+    }
+    if below { minus(0, n) } else { n }
+}
+
+fn Unit.add_type(mut u: Unit, kind: Kind) -> u64 {
+    let t = Type { kind: .Void, size: 0, align: 1 }
+    match kind {
+        .Whole(w) => { t.size = if w <= 8 { 1 } else if w <= 16 { 2 } else if w <= 32 { 4 } else { 8 }; t.align = t.size; t.leaves = [(false, w, 0)] }
+        .Ptr => { t.size = 8; t.align = 8; t.leaves = [(false, 64, 0)] }
+        .Dec => { t.size = 8; t.align = 8; t.leaves = [(true, 64, 0)] }
+        .Big(n) => { t.size = n; t.align = 16; for i in 0..n / 16 { t.leaves.push((true, 128, i * 16)) } }
+        .List(n, of) => { t.size = n * u.types[of].size; t.align = u.types[of].align; t.far = true }
+        .Set(parts) => {
+            for k in parts {
+                let a = u.types[k].align
+                t.size = (t.size + a - 1) / a * a
+                if a > t.align { t.align = a }
+                t.at.push(t.size)
+                for l in u.types[k].leaves { t.leaves.push((l.0, l.1, l.2 + t.size)) }
+                if u.types[k].far { t.far = true }
+                t.size += u.types[k].size
+            }
+            t.size = (t.size + t.align - 1) / t.align * t.align
+            if t.leaves.len() > 4 { t.far = true }
+        }
+        .Void => {}
+    }
+    t.kind = kind.clone()
+    u.types.push(move t)
+    u.types.len() - 1
+}
+
+fn Unit.ty(mut u: Unit, mut p: Scan) -> u64 fails { coal.Bad } {
+    let c = p.peek()
+    let from = p.i
+    if c == '[' || c == '<' || c == '{' {
+        // The same text is always the same type.
+        let depth: u64 = 0
+        let end = p.i
+        while end < p.s.len() {
+            let b = p.s.byte(end)
+            if b == '[' || b == '<' || b == '{' { depth += 1 }
+            if b == ']' || b == '>' || b == '}' { depth -= 1 }
+            end += 1
+            if depth == 0 { break }
+        }
+        let text = p.s[from..end].clone()
+        if u.type_names.lookup(text) is .Some(t) { p.i = end; return t }
+        p.i += 1
+        let kind: Kind = .Void
+        if c == '{' {
+            let parts: Vec<u64> = []
+            while p.peek() != '}' {
+                parts.push(u.ty(mut p)?)
+                let _ = p.has(',')
+            }
+            kind = .Set(move parts)
+        } else {
+            let n = number(p.word())?
+            if !p.takes("x") { return lost<u64>(p.s)? }
+            let of = u.ty(mut p)?
+            kind = if c == '<' { .Big(n * u.types[of].size) } else { .List(n, of) }
+        }
+        p.i = end
+        let t = u.add_type(kind)
+        u.type_names.insert(text, t)
+        return t
+    }
+    let w = p.word()
+    if u.type_names.lookup(w) is .Some(t) { return t }
+    if w.starts_with("i") {
+        let t = u.add_type(.Whole(number(w[1..w.len()].clone())?))
+        u.type_names.insert(w, t)
+        return t
+    }
+    lost<u64>("${p.s} (type $w)")?
+}
+
+fn Unit.symbol(mut u: Unit, name: str) -> u64 {
+    if u.names.lookup(name) is .Some(i) { return i }
+    u.globals.push(Global { name: name.clone() })
+    let i = u.globals.len() - 1
+    u.names.insert(name.clone(), i)
+    i
+}
+
+/// A number or an address that is known before the program runs.
+fn Unit.fixed(mut u: Unit, mut p: Scan) -> Arg fails { coal.Bad } {
+    let w = p.word()
+    if w.starts_with("@") { return .G(u.symbol(w[1..w.len()].clone()), 0) }
+    if w == "null" || w == "undef" || w == "false" || w == "zeroinitializer" || w == "poison" { return .K(0) }
+    if w == "true" { return .K(1) }
+    if w == "ptrtoint" {
+        p.need('(')?
+        let _ = u.ty(mut p)?
+        let v = u.fixed(mut p)?
+        while p.peek() != ')' { let _ = p.word() }
+        p.need(')')?
+        return v
+    }
+    if w == "sub" || w == "add" {
+        p.hints()
+        p.need('(')?
+        let _ = u.ty(mut p)?
+        let a = u.fixed(mut p)?
+        p.need(',')?
+        let _ = u.ty(mut p)?
+        let b = u.fixed(mut p)?
+        p.need(')')?
+        let .K(n) = b else { return lost<Arg>(p.s)? }
+        let by = if w == "sub" { minus(0, n) } else { n }
+        return match a { .K(m) => .K(plus(m, by)), .G(g, d) => .G(g, plus(d, by)), _ => lost<Arg>(p.s)? }
+    }
+    if w == "getelementptr" {
+        p.hints()
+        p.need('(')?
+        let of = u.ty(mut p)?
+        p.need(',')?
+        let _ = u.ty(mut p)?
+        let .G(g, d) = u.fixed(mut p)? else { return lost<Arg>(p.s)? }
+        p.need(',')?
+        let _ = u.ty(mut p)?
+        let n = number(p.word())?
+        p.need(')')?
+        return .G(g, plus(d, times(n, u.types[of].size)))
+    }
+    .K(number(w)?)
+}
+
+fn put_number(mut to: Vec<u8>, at: u64, n: u64, size: u64) { for i in 0..size { to[at + i] = (n >> (i * 8) & 255).to_u8() } }
+
+/// Writes the value of type `t` that stands at `p` into `g` at `at`.
+fn Unit.initial(mut u: Unit, mut p: Scan, t: u64, mut g: Global, at: u64) fails { coal.Bad } {
+    let c = p.peek()
+    if c == 'c' && p.i + 1 < p.s.len() && p.s.byte(p.i + 1) == '"' {
+        p.i += 2
+        let k = at
+        while p.s.byte(p.i) != '"' {
+            let b = p.s.byte(p.i)
+            if b == '\\' {
+                b = (coal.digit_value(p.s.byte(p.i + 1)) * 16 + coal.digit_value(p.s.byte(p.i + 2))).to_u8()
+                p.i += 2
+            }
+            g.bytes[k] = b
+            k += 1
+            p.i += 1
+        }
+        p.i += 1
+        return
+    }
+    if c == '[' || c == '{' {
+        p.i += 1
+        let k: u64 = 0
+        while p.peek() != ']' && p.peek() != '}' {
+            let of = u.ty(mut p)?
+            let by = if c == '[' { k * u.types[of].size } else { u.types[t].at[k] }
+            u.initial(mut p, of, mut g, at + by)?
+            let _ = p.has(',')
+            k += 1
+        }
+        p.i += 1
+        return
+    }
+    match u.fixed(mut p)? {
+        .K(n) => if n != 0 { put_number(mut g.bytes, at, n, u.types[t].size) },
+        .G(which, d) => g.links.push((at, which, d)),
+        _ => {},
+    }
+}
+
+fn Unit.global(mut u: Unit, line: str) fails { coal.Bad } {
+    let p = Scan { s: line.clone() }
+    let name = p.word()
+    p.need('=')?
+    let i = u.symbol(name[1..name.len()].clone())
+    let outside = false
+    let fixed = false
+    loop {
+        let from = p.i
+        let w = p.word()
+        if w == "external" { outside = true }
+        else if w == "constant" { fixed = true; break }
+        else if w == "global" { break }
+        else if p.i == from { return lost<()>(line)? }
+    }
+    let t = u.ty(mut p)?
+    let g = Global { name: name[1..name.len()].clone(), size: u.types[t].size, align: u.types[t].align, fixed, known: !outside }
+    if !outside {
+        if !p.takes("zeroinitializer") {
+            g.bytes = Vec.filled(g.size, 0u8)
+            u.initial(mut p, t, mut g, 0)?
+            // What is empty anyway takes no room in the file.
+            if !fixed && g.links.len() == 0 {
+                let empty = true
+                for b in g.bytes { if b != 0 { empty = false } }
+                if empty { g.bytes.clear() }
+            }
+        }
+    }
+    u.globals[i] = move g
+}
+
+// ---- Functions
+
+struct Work {
+    f: Func
+    names: Map<str, Known> = Map.new()
+    labels: Map<str, u64> = Map.new()
+    now: u64 = 0
+    later: Vec<Later> = []
+    /// Where an answer goes that is too much for registers.
+    room: u64 = 0xFFFFFFFF
+    uses: Map<str, u64> = Map.new()
+}
+
+fn Work.reg(mut k: Work, flt: bool, w: u64) -> u64 {
+    k.f.regs.push(Reg { flt, big: w == 128 })
+    k.f.regs.len() - 1
+}
+fn Work.slot(mut k: Work, size: u64) -> u64 {
+    k.f.slots.push(size)
+    k.f.slots.len() - 1
+}
+fn Work.push(mut k: Work, i: Ins) { let b = k.now; k.f.blocks[b].ins.push(i) }
+fn Work.extra(mut k: Work, m: More) -> u64 { k.f.more.push(m.clone()); k.f.more.len() - 1 }
+
+/// A new register for every single value of type `t`, or a piece of stack.
+fn Work.fresh(mut k: Work, u: Unit, t: u64) -> Known {
+    let out = Known { ty: t }
+    if u.types[t].far { out.slot = k.slot(u.types[t].size); return out }
+    for l in u.types[t].leaves { out.leaves.push(.R(k.reg(l.0, l.1))) }
+    out
+}
+
+/// An address that is still in parts, as one value.
+fn Work.whole(mut k: Work, v: Known) -> Arg {
+    if v.leaves.len() == 0 { return .K(0) }
+    let base = v.leaves[0]
+    if v.idx == Arg.None { if ahead(base, v.disp) is .Some(a) { return a } }
+    let d = k.reg(false, 64)
+    k.push(Ins { op: .Lea, d, a: base, b: v.idx, scale: v.scale, disp: v.disp })
+    .R(d)
+}
+
+/// `a` and `by` bytes more, where that needs no calculation.
+pub fn ahead(a: Arg, by: u64) -> Option<Arg> {
+    if by == 0 { return .Some(a) }
+    match a {
+        .K(n) => .Some(.K(plus(n, by))),
+        .G(g, d) => .Some(.G(g, plus(d, by))),
+        .S(s, d) => .Some(.S(s, plus(d, by))),
+        _ => .None,
+    }
+}
+
+/// Copies `n` bytes. Many of them are work for `memcpy`.
+fn Unit.copy_bytes(mut u: Unit, mut k: Work, a: Arg, b: Arg, n: u64) {
+    if n <= 128 { if n > 0 { k.push(Ins { op: .Copy, a, b, disp: n }) }; return }
+    let r = k.reg(false, 64)
+    let x = k.extra(More { to: u.symbol("memcpy"), args: [a, b, .K(n)], gets: [r] })
+    k.push(Ins { op: .Call, x })
+}
+
+/// The value of type `t` that is written at `p`.
+fn Unit.value(mut u: Unit, mut k: Work, mut p: Scan, t: u64) -> Known fails { coal.Bad } {
+    let c = p.peek()
+    if c == '%' {
+        let w = p.word()
+        let .Some(v) = k.names.lookup(w) else { return lost<Known>("$w in ${k.f.name}: ${p.s}")? }
+        return v
+    }
+    let out = Known { ty: t }
+    if u.types[t].far && (c == '{' || c == '[') {
+        // A whole record written out: it lies ready in the program, and gets a copy on the stack.
+        let g = Global { name: ".whole${u.globals.len()}", size: u.types[t].size, align: u.types[t].align, fixed: true, known: true }
+        g.bytes = Vec.filled(g.size, 0u8)
+        u.initial(mut p, t, mut g, 0)?
+        let i = u.symbol(g.name)
+        u.globals[i] = move g
+        out.slot = k.slot(u.types[t].size)
+        u.copy_bytes(mut k, .S(out.slot, 0), .G(i, 0), u.types[t].size)
+        return out
+    }
+    if c == '{' {
+        p.i += 1
+        while p.peek() != '}' {
+            let of = u.ty(mut p)?
+            for a in u.value(mut k, mut p, of)?.leaves { out.leaves.push(a) }
+            let _ = p.has(',')
+        }
+        p.i += 1
+        return out
+    }
+    if u.types[t].far {
+        // Only empty ones are ever written out.
+        let _ = p.word()
+        out.slot = k.slot(u.types[t].size)
+        let n = u.types[t].size
+        if n <= 128 { k.push(Ins { op: .Clear, a: .S(out.slot, 0), disp: n }) }
+        else {
+            let r = k.reg(false, 64)
+            let x = k.extra(More { to: u.symbol("memset"), args: [.S(out.slot, 0), .K(0), .K(n)], gets: [r] })
+            k.push(Ins { op: .Call, x })
+        }
+        return out
+    }
+    let v = u.fixed(mut p)?
+    let n = u.types[t].leaves.len()
+    if v is .K(m) { v = .K(m & (if n > 0 { mask(u.types[t].leaves[0].1) } else { 0 })) }
+    for _ in 0..n { out.leaves.push(v) }
+    out
+}
+
+/// A single value of type `t`.
+fn Unit.one(mut u: Unit, mut k: Work, mut p: Scan, t: u64) -> Arg fails { coal.Bad } {
+    let v = u.value(mut k, mut p, t)?
+    k.whole(v)
+}
+
+/// "type value"
+fn Unit.typed(mut u: Unit, mut k: Work, mut p: Scan) -> Known fails { coal.Bad } {
+    let t = u.ty(mut p)?
+    p.hints()
+    u.value(mut k, mut p, t)?
+}
+
+fn cc_of(w: str) -> Cc {
+    match w { "eq" | "oeq" => .Eq, "ne" | "une" => .Ne, "slt" => .Lt, "sge" => .Ge, "sle" => .Le, "sgt" => .Gt,
+        "ult" | "olt" => .B, "uge" | "oge" => .Ae, "ule" | "ole" => .Be, _ => .A }
+}
+
+fn op_of(w: str) -> Option<Op> {
+    match w { "add" => .Some(.Add), "sub" => .Some(.Sub), "mul" => .Some(.Mul), "and" => .Some(.And), "or" => .Some(.Or), "xor" => .Some(.Xor),
+        "shl" => .Some(.Shl), "lshr" => .Some(.Shr), "ashr" => .Some(.Sar), "udiv" => .Some(.UDiv), "urem" => .Some(.URem),
+        "sdiv" => .Some(.SDiv), "srem" => .Some(.SRem), "fadd" => .Some(.FAdd), "fsub" => .Some(.FSub), "fmul" => .Some(.FMul),
+        "fdiv" => .Some(.FDiv), _ => .None }
+}
+
+/// Loads or stores all single values of type `t`.
+fn Unit.move_all(mut u: Unit, mut k: Work, v: Known, at: Known, store: bool, loud: bool) {
+    let t = v.ty
+    if u.types[t].far {
+        let there = k.whole(at)
+        let here: Arg = .S(v.slot, 0)
+        u.copy_bytes(mut k, if store { there } else { here }, if store { here } else { there }, u.types[t].size)
+        return
+    }
+    for i in 0..u.types[t].leaves.len() {
+        let l = u.types[t].leaves[i]
+        let ins = Ins { op: if l.0 { if store { .FSt } else { .FLd } } else if store { .St } else { .Ld }, w: if l.1 == 1 { 8 } else { l.1 },
+            a: at.leaves[0], b: at.idx, scale: at.scale, disp: plus(at.disp, l.2), loud }
+        if store { ins.c = v.leaves[i] } else if v.leaves[i] is .R(d) { ins.d = d }
+        k.push(ins)
+    }
+}
+
+/// Real registers by the names assembly uses.
+fn real(name: str) -> u64 {
+    match name { "{ax}" => 0, "{cx}" => 1, "{dx}" => 2, "{bx}" => 3, "{si}" => 6, "{di}" => 7, "{r8}" => 8, "{r9}" => 9, "{r10}" => 10, _ => NO }
+}
+
+fn Unit.assembly(mut u: Unit, mut k: Work, mut p: Scan, t: u64) -> Known fails { coal.Bad } {
+    let _ = p.takes("sideeffect")
+    let m = More {}
+    let q = find(p.s, "\"") ?? 0
+    let rest = p.s[q + 1..p.s.len()].clone()
+    let e = find(rest, "\"") ?? 0
+    m.text = rest[0..e].clone()
+    let q2 = q + 1 + e + 1
+    let from = p.s[q2..p.s.len()].clone()
+    let a = find(from, "\"") ?? 0
+    let tail = from[a + 1..from.len()].clone()
+    let b = find(tail, "\"") ?? 0
+    let rules = tail[0..b].clone()
+    p.i = q2 + a + 1 + b + 1
+    for r in rules.split(",") {
+        if r.starts_with("=") { m.outs.push(real(r[1..r.len()].clone())) }
+        else if r.starts_with("~") { }
+        else if r.starts_with("{") { m.ins.push(real(r)) }
+        else { m.ins.push(m.outs[number(r)?]) }
+    }
+    p.need('(')?
+    while p.peek() != ')' {
+        let v = u.typed(mut k, mut p)?
+        m.args.push(k.whole(v))
+        let _ = p.has(',')
+    }
+    let out = k.fresh(u, t)
+    for l in out.leaves { if l is .R(d) { m.gets.push(d) } }
+    let x = k.extra(m)
+    k.push(Ins { op: .Asm, x })
+    out
+}
+
+fn Unit.call(mut u: Unit, mut k: Work, mut p: Scan) -> Known fails { coal.Bad } {
+    let t = u.ty(mut p)?
+    if p.takes("asm") { return u.assembly(mut k, mut p, t)? }
+    let name = p.word()
+    name = name[1..name.len()].clone()
+    p.need('(')?
+    let args: Vec<Arg> = []
+    while p.peek() != ')' {
+        let v = u.typed(mut k, mut p)?
+        if v.slot != NO { args.push(.S(v.slot, 0)) }
+        else if v.leaves.len() == 1 { args.push(k.whole(v)) }
+        else { for l in v.leaves { args.push(l) } }
+        let _ = p.has(',')
+    }
+    let out = k.fresh(u, t)
+    if name.starts_with("llvm.") {
+        let d = if out.leaves.len() > 0 { if out.leaves[0] is .R(r) { r } else { NO } } else { NO }
+        let w = if u.types[t].leaves.len() > 0 { u.types[t].leaves[0].1 } else { 64 }
+        if name.starts_with("llvm.memcpy") {
+            if args[2] is .K(n) { u.copy_bytes(mut k, args[0], args[1], n); return out }
+            let to = u.symbol("memcpy")
+            let r = k.reg(false, 64)
+            let x = k.extra(More { to, args: [args[0], args[1], args[2]], gets: [r] })
+            k.push(Ins { op: .Call, x })
+        }
+        else if name.starts_with("llvm.sqrt") { k.push(Ins { op: .FRoot, d, a: args[0] }) }
+        else if name.starts_with("llvm.fptoui") { k.push(Ins { op: .FToU, w, d, a: args[0] }) }
+        else if name.starts_with("llvm.fptosi") { k.push(Ins { op: .FToS, w, d, a: args[0] }) }
+        else if name.starts_with("llvm.umin") {
+            let x = k.extra(More { args: [args[0], args[1]] })
+            k.push(Ins { op: .Pick, w, d, cc: .B, a: args[0], b: args[1], x })
+        }
+        else if name.starts_with("llvm.usub.sat") {
+            let less = k.reg(false, w)
+            k.push(Ins { op: .Sub, w, d: less, a: args[0], b: args[1] })
+            let x = k.extra(More { args: [.K(0), .R(less)] })
+            k.push(Ins { op: .Pick, w, d, cc: .B, a: args[0], b: args[1], x })
+        }
+        else { return lost<Known>(name)? }
+        return out
+    }
+    let m = More { to: u.symbol(name), args: move args }
+    if out.slot != NO {
+        // The answer is written into a piece of our stack.
+        let all: Vec<Arg> = [.S(out.slot, 0)]
+        for a in m.args { all.push(a) }
+        m.args = move all
+    }
+    for l in out.leaves { if l is .R(d) { m.gets.push(d) } }
+    let x = k.extra(m)
+    k.push(Ins { op: .Call, x })
+    out
+}
+
+fn label(mut k: Work, mut p: Scan) -> u64 fails { coal.Bad } {
+    if !p.takes("label") { return lost<u64>(p.s)? }
+    let w = p.word()
+    let .Some(b) = k.labels.lookup(w[1..w.len()].clone()) else { return lost<u64>("$w in ${k.f.name}")? }
+    b
+}
+
+fn Unit.element(mut u: Unit, mut k: Work, mut p: Scan) -> Known fails { coal.Bad } {
+    p.hints()
+    let of = u.ty(mut p)?
+    p.need(',')?
+    let v = u.typed(mut k, mut p)?
+    let first = true
+    while p.has(',') {
+        let it = u.ty(mut p)?
+        let bits = u.types[it].leaves[0].1
+        let n = u.one(mut k, mut p, it)?
+        let size = u.types[of].size
+        if !first {
+            match u.types[of].kind.clone() {
+                .List(_, inner) => { of = inner; size = u.types[inner].size }
+                .Set(parts) => {
+                    let .K(i) = n else { return lost<Known>(p.s)? }
+                    v.disp = plus(v.disp, u.types[of].at[i])
+                    of = parts[i]
+                    continue
+                }
+                _ => { return lost<Known>(p.s)? }
+            }
+        }
+        first = false
+        match n {
+            .K(i) => { v.disp = plus(v.disp, times(signed(i, bits), size)) }
+            _ => {
+                // One index fits into an address, more have to be added up before.
+                if v.idx != Arg.None { v = Known { ty: v.ty, leaves: [k.whole(v)] } }
+                if size == 1 || size == 2 || size == 4 || size == 8 { v.idx = n; v.scale = size }
+                else {
+                    let d = k.reg(false, 64)
+                    k.push(Ins { op: .Mul, d, a: n, b: .K(size) })
+                    v.idx = .R(d)
+                    v.scale = 1
+                }
+            }
+        }
+    }
+    v.ty = u.type_names.lookup("ptr") ?? 0
+    v
+}
+
+/// One line inside a function. Answers how many lines behind it belong to it.
+fn Unit.line(mut u: Unit, mut k: Work, lines: Vec<str>, at: u64) -> u64 fails { coal.Bad } {
+    let p = Scan { s: lines[at].clone() }
+    let name = ""
+    if p.peek() == '%' {
+        name = p.word()
+        p.need('=')?
+    }
+    let w = p.word()
+    if w == "tail" { w = p.word() }
+    let ptr = u.type_names.lookup("ptr") ?? 0
+    match w {
+        "br" => {
+            if p.takes("i1") {
+                let v = u.one(mut k, mut p, u.type_names.lookup("i1") ?? 0)?
+                p.need(',')?
+                let x = label(mut k, mut p)?
+                p.need(',')?
+                let y = label(mut k, mut p)?
+                k.push(Ins { op: .Br, w: 8, cc: .Ne, a: v, b: .K(0), x, y })
+            } else { let x = label(mut k, mut p)?; k.push(Ins { op: .Jmp, x }) }
+            return 0
+        }
+        "unreachable" => { k.push(Ins { op: .Never }); return 0 }
+        "ret" => {
+            let t = u.ty(mut p)?
+            let m = More {}
+            if !(u.types[t].kind is .Void) {
+                let v = u.value(mut k, mut p, t)?
+                if u.types[t].far { u.copy_bytes(mut k, .R(k.room), .S(v.slot, 0), u.types[t].size) }
+                else if v.leaves.len() == 1 { m.args.push(k.whole(v)) }
+                else { m.args = v.leaves.clone() }
+            }
+            let x = k.extra(m)
+            k.push(Ins { op: .Ret, x })
+            return 0
+        }
+        "switch" => {
+            let v = u.typed(mut k, mut p)?
+            let a = k.whole(v)
+            p.need(',')?
+            let y = label(mut k, mut p)?
+            let m = More {}
+            let n: u64 = 1
+            while lines[at + n].trim() != "]" {
+                let q = Scan { s: lines[at + n].clone() }
+                let t = u.ty(mut q)?
+                m.keys.push(number(q.word())? & mask(u.types[t].leaves[0].1))
+                q.need(',')?
+                m.ways.push(label(mut k, mut q)?)
+                n += 1
+            }
+            let x = k.extra(m)
+            k.push(Ins { op: .Switch, w: u.types[v.ty].leaves[0].1, a, x, y })
+            return n
+        }
+        "store" => {
+            let loud = p.takes("volatile")
+            p.hints()
+            let v = u.typed(mut k, mut p)?
+            if v.slot == NO && v.leaves.len() == 1 && (v.idx != Arg.None || v.disp != 0) { v = Known { ty: v.ty, leaves: [k.whole(v)] } }
+            p.need(',')?
+            let to = u.typed(mut k, mut p)?
+            u.move_all(mut k, v, to, true, loud)
+            return 0
+        }
+        "call" => {
+            let v = u.call(mut k, mut p)?
+            if name != "" { k.names.insert(name, v) }
+            return 0
+        }
+        _ => {}
+    }
+    let out = Known { ty: ptr }
+    if w == "alloca" {
+        let t = u.ty(mut p)?
+        out.leaves = [.S(k.slot((u.types[t].size + 7) / 8 * 8), 0)]
+    } else if w == "load" {
+        let loud = p.takes("volatile")
+        p.hints()
+        let t = u.ty(mut p)?
+        p.need(',')?
+        let from = u.typed(mut k, mut p)?
+        out = k.fresh(u, t)
+        u.move_all(mut k, out, from, false, loud)
+    } else if w == "getelementptr" {
+        out = u.element(mut k, mut p)?
+    } else if w == "extractvalue" {
+        let v = u.typed(mut k, mut p)?
+        p.need(',')?
+        let i = number(p.word())?
+        let .Set(parts) = u.types[v.ty].kind.clone() else { return lost<u64>(p.s)? }
+        let place = u.types[v.ty].at[i]
+        out.ty = parts[i]
+        if v.slot != NO {
+            out = k.fresh(u, parts[i])
+            u.move_all(mut k, out, Known { ty: ptr, leaves: [.S(v.slot, place)] }, false, false)
+        } else {
+            let skip: u64 = 0
+            for j in 0..i { skip += u.types[parts[j]].leaves.len() }
+            for j in 0..u.types[parts[i]].leaves.len() { out.leaves.push(v.leaves[skip + j]) }
+        }
+    } else if w == "insertvalue" {
+        p.gap()
+        let old = u.typed(mut k, mut p)?
+        p.need(',')?
+        let v = u.typed(mut k, mut p)?
+        if v.leaves.len() == 1 && v.slot == NO { v = Known { ty: v.ty, leaves: [k.whole(v)] } }
+        p.need(',')?
+        let i = number(p.word())?
+        let .Set(parts) = u.types[old.ty].kind.clone() else { return lost<u64>(p.s)? }
+        out.ty = old.ty
+        if old.slot != NO {
+            out.slot = k.slot(u.types[old.ty].size)
+            u.copy_bytes(mut k, .S(out.slot, 0), .S(old.slot, 0), u.types[old.ty].size)
+            u.move_all(mut k, v, Known { ty: ptr, leaves: [.S(out.slot, u.types[old.ty].at[i])] }, true, false)
+        } else {
+            let skip: u64 = 0
+            for j in 0..i { skip += u.types[parts[j]].leaves.len() }
+            out.leaves = old.leaves.clone()
+            for j in 0..v.leaves.len() { out.leaves[skip + j] = v.leaves[j] }
+        }
+    } else if w == "icmp" || w == "fcmp" {
+        let cc = cc_of(p.word())
+        let v = u.typed(mut k, mut p)?
+        p.need(',')?
+        let b = u.one(mut k, mut p, v.ty)?
+        let a = k.whole(v)
+        out.ty = u.type_names.lookup("i1") ?? 0
+        let d = k.reg(false, 1)
+        out.leaves = [.R(d)]
+        let bits = u.types[v.ty].leaves[0].1
+        k.push(Ins { op: if w == "fcmp" { .FSet } else { .Set }, w: if bits == 1 { 8 } else { bits }, cc, d, a, b })
+    } else if w == "phi" {
+        let t = u.ty(mut p)?
+        out = k.fresh(u, t)
+        // Everybody who comes here brings a value along. Two steps, because one of them may need another one's old value.
+        while true {
+            p.need('[')?
+            let from = p.i
+            while p.s.byte(p.i) != ',' { p.i += 1 }
+            let text = p.s[from..p.i].clone()
+            p.i += 1
+            let l = p.word()
+            p.need(']')?
+            let .Some(b) = k.labels.lookup(l[1..l.len()].clone()) else { return lost<u64>(p.s)? }
+            let regs: Vec<u64> = []
+            for v in out.leaves { if v is .R(r) { regs.push(r) } }
+            k.later.push(Later { block: b, into: k.now, regs, ty: t, text })
+            if !p.has(',') { break }
+        }
+    } else if w == "select" {
+        let c = u.typed(mut k, mut p)?
+        p.need(',')?
+        let a = u.typed(mut k, mut p)?
+        p.need(',')?
+        let b = u.typed(mut k, mut p)?
+        if a.leaves.len() != 1 || u.types[a.ty].leaves[0].0 { return lost<u64>(p.s)? }
+        out = k.fresh(u, a.ty)
+        let one = k.whole(a)
+        let two = k.whole(b)
+        let x = k.extra(More { args: [one, two] })
+        if out.leaves[0] is .R(d) { k.push(Ins { op: .Pick, w: 8, d, cc: .Ne, a: c.leaves[0], b: .K(0), x }) }
+    } else {
+        p.hints()
+        let v = u.typed(mut k, mut p)?
+        let a = k.whole(v)
+        let from = u.types[v.ty].leaves[0].1
+        if op_of(w) is .Some(op) {
+            p.need(',')?
+            let b = u.one(mut k, mut p, v.ty)?
+            out = k.fresh(u, v.ty)
+            if out.leaves[0] is .R(d) { k.push(Ins { op, w: from, d, a, b }) }
+        } else if w == "fneg" {
+            out = k.fresh(u, v.ty)
+            if out.leaves[0] is .R(d) { k.push(Ins { op: .FNeg, d, a }) }
+        } else {
+            if !p.takes("to") { return lost<u64>(p.s)? }
+            let t = u.ty(mut p)?
+            let to = u.types[t].leaves[0].1
+            if w == "ptrtoint" || w == "inttoptr" || w == "zext" { v.ty = t; k.names.insert(name, v); return 0 }
+            out = k.fresh(u, t)
+            let .R(d) = out.leaves[0] else { return 0 }
+            match w {
+                "trunc" => k.push(Ins { op: .And, w: 64, d, a, b: .K(mask(to)) }),
+                "sext" => k.push(Ins { op: .Wide, w: from, x: to, d, a }),
+                "sitofp" => k.push(Ins { op: .SToF, w: from, d, a }),
+                "uitofp" => k.push(Ins { op: .UToF, w: from, d, a }),
+                "bitcast" => k.push(Ins { op: if u.types[t].leaves[0].0 { .Bits } else { .Unbits }, d, a }),
+                _ => { return lost<u64>(p.s)? }
+            }
+        }
+    }
+    k.names.insert(name, move out)
+    0
+}
+
+/// Blocks in the order control reaches them, so everything is known before it is used.
+fn reach(names: Map<str, u64>, texts: Vec<Vec<str>>) -> Vec<u64> {
+    let seen: Vec<bool> = [false for _ in texts]
+    let out: Vec<u64> = []
+    // Depth first, and written down on the way back.
+    let stack: Vec<(u64, Vec<u64>, u64)> = [(0, ways(names, texts[0]), 0)]
+    seen[0] = true
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        if stack[top].2 >= stack[top].1.len() {
+            out.push(stack[top].0)
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        let next = stack[top].1[stack[top].2]
+        stack[top].2 += 1
+        if !seen[next] {
+            seen[next] = true
+            stack.push((next, ways(names, texts[next]), 0))
+        }
+    }
+    let back: Vec<u64> = []
+    for i in 0..out.len() { back.push(out[out.len() - 1 - i]) }
+    back
+}
+
+fn ways(names: Map<str, u64>, lines: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // Only the end of a block names others: br, or a switch over several lines.
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let l: str = lines[i].clone()
+        let p = Scan { s: l.clone() }
+        while p.i < p.s.len() {
+            if p.takes("label") {
+                let w = p.word()
+                if names.lookup(w[1..w.len()].clone()) is .Some(b) { out.push(b) }
+            } else {
+                let from = p.i
+                let _ = p.word()
+                if p.i == from { p.i += 1 }
+            }
+        }
+        if l.contains(" br ") || l.contains(" switch ") || l.contains(" ret ") || l.contains("unreachable") { break }
+    }
+    out
+}
+
+fn Unit.function(mut u: Unit, head: str, body: Vec<str>) fails { coal.Bad } {
+    let p = Scan { s: head.clone(), i: 6 }
+    let open = !p.takes("internal")
+    let gives = u.ty(mut p)?
+    let name = p.word()
+    name = name[1..name.len()].clone()
+    let k = Work { f: Func { name: name.clone(), open } }
+    if u.types[gives].far {
+        k.room = k.reg(false, 64)
+        k.f.params.push(k.room)
+    } else { for l in u.types[gives].leaves { k.f.gives.push(l.0) } }
+    p.need('(')?
+    let into: Vec<(u64, u64, u64)> = []
+    while p.peek() != ')' {
+        let t = u.ty(mut p)?
+        p.hints()
+        let n = p.word()
+        let v = k.fresh(u, t)
+        for l in v.leaves { if l is .R(r) { k.f.params.push(r) } }
+        if v.slot != NO {
+            // It comes as an address.
+            let r = k.reg(false, 64)
+            k.f.params.push(r)
+            into.push((v.slot, r, u.types[t].size))
+        }
+        k.names.insert(n, move v)
+        let _ = p.has(',')
+    }
+    let rest = p.s[p.i..p.s.len()].clone()
+    k.f.always = rest.contains("alwaysinline")
+    k.f.never = rest.contains("noinline")
+    // First the blocks, then what is in them.
+    let texts: Vec<Vec<str>> = [[]]
+    let titles: Vec<str> = [""]
+    for l in body {
+        if !l.starts_with(" ") {
+            let colon = find(l, ":") ?? l.len()
+            let t = l[0..colon].clone()
+            if titles.len() == 1 && titles[0] == "" && texts[0].len() == 0 { titles[0] = t.clone() }
+            else { titles.push(t.clone()); texts.push([]) }
+            k.labels.insert(t, titles.len() - 1)
+            continue
+        }
+        texts[texts.len() - 1].push(l.clone())
+    }
+    for t in titles { k.f.blocks.push(Block { name: t.clone() }) }
+    for i in into { u.copy_bytes(mut k, .S(i.0, 0), .R(i.1), i.2) }
+    for b in reach(k.labels, texts) {
+        k.now = b
+        let i: u64 = 0
+        while i < texts[b].len() {
+            i += 1 + (u.line(mut k, texts[b], i) catch { coal.Bad { .. } => lost<u64>("${texts[b][i].trim()} in $name")? })
+        }
+    }
+    // Values that others bring along for a phi: first all into new registers, then on to the real ones.
+    let later = k.later.clone()
+    let second: Vec<(u64, u64, u64)> = []
+    // From a block that can also lead somewhere else, the values travel in a small block of their own.
+    let between: Vec<(u64, u64, u64)> = []
+    for j in 0..later.len() {
+        let l = Later { block: later[j].block, into: later[j].into, regs: [], ty: 0, text: "" }
+        let n = k.f.blocks[l.block].ins.len()
+        if n == 0 { continue }
+        let last = k.f.blocks[l.block].ins[n - 1]
+        if last.op == .Jmp { continue }
+        let way: u64 = NO
+        for e in between { if e.0 == l.block && e.1 == l.into { way = e.2 } }
+        if way == NO {
+            way = k.f.blocks.len()
+            between.push((l.block, l.into, way))
+            k.f.blocks.push(Block { name: "", ins: [Ins { op: .Jmp, x: l.into }] })
+        }
+        later[j].block = way
+    }
+    for e in between {
+        let n = k.f.blocks[e.0].ins.len() - 1
+        let last = k.f.blocks[e.0].ins[n]
+        if last.op == .Br && last.x == e.1 { last.x = e.2 }
+        if last.y == e.1 { last.y = e.2 }
+        if last.op == .Switch { for w in 0..k.f.more[last.x].ways.len() { if k.f.more[last.x].ways[w] == e.1 { k.f.more[last.x].ways[w] = e.2 } } }
+        k.f.blocks[e.0].ins[n] = last
+    }
+    for l in later {
+        let n = k.f.blocks[l.block].ins.len()
+        if n == 0 { continue }
+        let last = k.f.blocks[l.block].ins[n - 1]
+        k.f.blocks[l.block].ins.truncate(k.f.blocks[l.block].ins.len() - 1)
+        k.now = l.block
+        let q = Scan { s: l.text.clone() }
+        let v = u.value(mut k, mut q, l.ty)?
+        let from: Vec<Arg> = v.leaves.clone()
+        if from.len() == 1 { from[0] = k.whole(v) }
+        for i in 0..l.regs.len() {
+            let r = k.f.regs[l.regs[i]]
+            let mid = k.reg(r.flt, if r.big { 128 } else { 64 })
+            k.push(Ins { op: if r.flt { .FMov } else { .Mov }, d: mid, a: from[i] })
+            second.push((l.block, l.regs[i], mid))
+        }
+        k.push(last)
+    }
+    // The second step stands behind all first ones.
+    for m in second {
+        let b = m.0
+        let last = k.f.blocks[b].ins[k.f.blocks[b].ins.len() - 1]
+        k.f.blocks[b].ins.truncate(k.f.blocks[b].ins.len() - 1)
+        k.f.blocks[b].ins.push(Ins { op: if k.f.regs[m.1].flt { .FMov } else { .Mov }, d: m.1, a: .R(m.2) })
+        k.f.blocks[b].ins.push(last)
+    }
+    let i = u.symbol(name)
+    u.globals[i].known = true
+    u.globals[i].func = u.funcs.len()
+    let f = k.f.clone()
+    u.funcs.push(move f)
+}
+
+/// Reads everything the generator wrote.
+pub fn read(ir: str) -> Unit fails { coal.Bad } {
+    let u = Unit {}
+    u.type_names.insert("void", u.add_type(.Void))
+    u.type_names.insert("ptr", u.add_type(.Ptr))
+    u.type_names.insert("double", u.add_type(.Dec))
+    for w in [1u64, 8, 16, 32, 64] {
+        let t = u.add_type(.Whole(w))
+        u.type_names.insert("i$w", t)
+    }
+    let lines: Vec<str> = []
+    for l in ir.lines() { lines.push(l.clone()) }
+    // Types can stand behind the ones that use them, but never the other way round for long.
+    let waiting: Vec<u64> = []
+    for i in 0..lines.len() { if lines[i].starts_with("%") { waiting.push(i) } }
+    while waiting.len() > 0 {
+        let left: Vec<u64> = []
+        for i in waiting {
+            let p = Scan { s: lines[i].clone() }
+            let name = p.word()
+            p.need('=')?
+            let _ = p.takes("type")
+            let t = try { u.ty(mut p)? } catch { coal.Bad { .. } => NO }
+            if t == NO { left.push(i) } else {
+                u.type_names.insert(name, t)
+            }
+        }
+        if left.len() == waiting.len() { return lost<Unit>(lines[left[0]])? }
+        waiting = move left
+    }
+    let i: u64 = 0
+    while i < lines.len() {
+        let l: str = lines[i].clone()
+        i += 1
+        if l.starts_with("@") { u.global(l)? }
+        else if l.starts_with("module asm") {
+            let q = find(l, "\"") ?? 0
+            u.start.push(l[q + 1..l.len() - 1].trim().clone())
+        }
+        else if l.starts_with("define") {
+            let body: Vec<str> = []
+            let head = l.clone()
+            while lines[i] != "}" {
+                let t = lines[i].trim()
+                if t != "" && !t.starts_with(";") { body.push(lines[i].clone()) }
+                i += 1
+            }
+            i += 1
+            u.function(head, body)?
+        }
+    }
+    u
+}

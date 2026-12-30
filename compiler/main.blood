@@ -96,14 +96,38 @@ fn tool(argv: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std
 /// Checks every `$stack` limit of the object file at `obj`.
 fn prove(p: Program, obj: str) -> Map<str, u64>
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
-    let frames = read_frames(tool(["llvm-readobj", "--stack-sizes", obj.clone()])?)
+    proven(p, read_frames(tool(["llvm-readobj", "--stack-sizes", obj.clone()])?))?
+}
+
+/// The same when the size of every frame is known.
+fn proven(p: Program, frames: Map<str, u64>) -> Map<str, u64> fails { Bad } {
     trust(frames, p)?
     let seen: Map<str, u64> = Map.new()
     for l in p.limits {
         let most = deepest(l.func, frames, p.calls, mut seen)?
         if most > l.max { fail Bad { pos: l.pos, msg: "${l.label} may use $most bytes of stack, but its limit is ${l.max}" } }
     }
-    frames
+    frames.clone()
+}
+
+/// Linux gives 8 MB, and going past it would just crash.
+fn fits(p: Program, frames: Map<str, u64>) fails { Bad } {
+    let seen: Map<str, u64> = Map.new()
+    let most = deepest("main", frames, p.calls, mut seen)?
+    if most > 7000000 { fail Bad { pos: 0, msg: "this program may use $most bytes of stack, and there are only 8 MB" } }
+}
+
+/// The same without anything from outside: Coal writes the machine code itself.
+fn build_own(p: Program, out: str) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let u = native.read(p.ir)?
+    let bytes = u.program()?
+    fits(p, proven(p, u.frames())?)?
+    // A new file, because a program that is running right now cannot be written over.
+    if std.sys.Fs.exists(out)? { std.sys.Fs.remove(out)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(out), .Truncate, 493)?
+    let done = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { _ => false }
+    std.sys.Fs.close(move fd)?
+    if !done { fail Bad { pos: 0, msg: "the disk is too full for $out" } }
 }
 
 /// Builds a normal Linux program for this very computer, or for any 64-bit one.
@@ -117,10 +141,7 @@ fn build_linux(p: Program, out: str, any: bool)
     let _ = tool(["clang", "-O3", if any { "-march=x86-64" } else { "-march=native" }, "-falign-loops=64", "-mllvm", "-unroll-allow-partial", "-mllvm", "-unroll-runtime",
         "-fstack-size-section", "-Wno-override-module", "-c", "$dir/main.ll", "-o", "$dir/main.o"])?
     let frames = prove(p, "$dir/main.o")?
-    let seen: Map<str, u64> = Map.new()
-    let most = deepest("main", frames, p.calls, mut seen)?
-    // Linux gives 8 MB, and going past it would just crash.
-    if most > 7000000 { fail Bad { pos: 0, msg: "this program may use $most bytes of stack, and there are only 8 MB" } }
+    fits(p, frames)?
     let _ = tool(["ld.lld", "-static", "--gc-sections", "-z", "noseparate-code", "--build-id=none",
         "$dir/main.o", "-o", out.clone()])?
     std.sys.Fs.remove_tree(dir)?
@@ -296,7 +317,7 @@ fn start_project(name: str, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     0
 }
 
-fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
+fn work(args: Vec<str>, wish: bool, mut sources: Vec<Source>) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ToolFailed, Bad } {
     let verb = args[0].clone()
     let file = args[1].clone()
@@ -322,13 +343,15 @@ fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
     if verb == "image" { out = "$base.img" }
     let with: Option<str> = .None
     let any = false
-    if verb == "build" || verb == "image" {
+    let own = wish
+    if verb == "build" || verb == "image" || verb == "test" {
         let i: u64 = 2
         while i < args.len() {
             let more = i + 1 < args.len()
             if args[i] == "-o" && more { out = args[i + 1].clone() }
             else if args[i] == "--with" && more && verb == "image" { with = .Some(args[i + 1].clone()) }
             else if args[i] == "--any" && verb == "build" { any = true; i -= 1 }
+            else if args[i] == "--own" && verb != "image" { own = true; i -= 1 }
             else { fail Bad { pos: 0, msg: "I don't know what ${args[i]} means here" } }
             i += 2
         }
@@ -338,7 +361,7 @@ fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
         if p.linux { fail Bad { pos: 0, msg: "this is a Linux program, only a #Kernel can start on its own" } }
     }
     if p.linux {
-        build_linux(p, out, any)?
+        if own { build_own(p, out)? } else { build_linux(p, out, any)? }
         if verb == "build" {
             std.sys.Stdio.eprintln("built $out")
             return 0
@@ -400,7 +423,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         return 2
     }
     let sources: Vec<Source> = []
-    work(args, mut sources) catch {
+    work(args, (std.sys.Env.var("COAL_OWN") ?? "") != "", mut sources) catch {
         Bad { pos, msg, more } => {
             std.sys.Stdio.eprintln(if sources.len() == 0 { msg } else { explain(sources, Bad { pos, msg, more }).trim_end() })
             1
