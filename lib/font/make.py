@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Turns Adwaita Sans into the letters of lib/letters.coal. Needs the font and FreeType, no Python packages:
+"""Turns Adwaita Sans into the letters of lib/letters.coal, and into the outlines of lib/shapes.coal for screens
+where everything is drawn bigger. Needs the font and FreeType, no Python packages:
 python3 lib/font/make.py [AdwaitaSans-Regular.ttf]"""
 import ctypes as c, ctypes.util, pathlib, sys
 
@@ -62,3 +63,34 @@ for i in range(0, len(glyphs), 6): out.append("    " + ", ".join(str(g) for g in
 out += ["]", "", f'// From 0 for nothing to [ for everything, {LEVELS - 1} steps', f'dots = "{dots}"']
 (pathlib.Path(__file__).parent.parent / "letters.coal").write_text("\n".join(out) + "\n")
 print(len(glyphs), "letters,", len(dots), "dots, heights", heights, file=sys.stderr)
+
+# The outlines, in 1024ths of the size. Letters share their parts: an accent is there once, and moved to where it belongs.
+class Outline(c.Structure):
+    _fields_ = [("n_contours", c.c_short), ("n_points", c.c_short), ("points", c.POINTER(Vector)), ("tags", c.POINTER(c.c_ubyte)), ("contours", c.POINTER(c.c_short)), ("flags", c.c_int)]
+def two(v):  # a number up to 8280 as two letters that need no \\ in a text
+    assert 0 <= v < 91 * 91
+    return "".join(chr(d + 35 + (d + 35 >= 92)) for d in divmod(v, 91))
+strokes, known, parts, shapes = "", {}, [], []
+for size, weight in (SIZES[1], SIZES[2]):
+    assert ft.FT_Set_Var_Design_Coordinates(face, 2, (c.c_long * 2)(max(14, min(32, size)) << 16, weight << 16)) == 0
+    for x in chars:
+        assert ft.FT_Load_Char(face, x, 1) == 0  # FT_LOAD_NO_SCALE
+        o = Outline.from_address(c.addressof(face.contents.glyph.contents) + Slot.top.offset + 4)
+        shapes.append((len(parts), o.n_contours)); first = 0
+        r = lambda v: round(v * 1024 / face.contents.units)
+        for k in range(o.n_contours):
+            here = [(r(o.points[i].x), r(o.points[i].y), o.tags[i] & 1) for i in range(first, o.contours[k] + 1)]; first = o.contours[k] + 1
+            at = next(i for i, q in enumerate(here) if q[2]); here = here[at:] + here[:at]  # begins with a point that is on the line
+            x0, y0, _ = here[0]; t = two(len(here)); px, py = x0, y0
+            for qx, qy, on in here[1:]: t += two((qx - px + 2048) * 2 + on) + two(qy - py + 2048); px, py = qx, qy
+            if t not in known: known[t] = len(strokes); strokes += t
+            parts.append((known[t], x0, y0))
+def rows(name, items, per):
+    return [f"{name} = ["] + ["    " + ", ".join(map(str, items[i:i + per])) + ("," if i + per < len(items) else "") for i in range(0, len(items), per)] + ["]", ""]
+out = ["// Made by lib/font/make.py from Adwaita Sans, which is under the SIL Open Font License 1.1, see lib/font/LICENSE.txt.",
+       "// The outlines of the letters in letters.coal: first all of them as they are in small and normal, then in big.",
+       "// Which parts a letter has, and how many", "Shape = (first:u16, parts:u8)", "// Where a part begins in `strokes`, and where its first point is, in 1024ths of the size",
+       "Part = (start:u32, x:i16, y:i16)", ""] + rows("shapes:Shape", shapes, 12) + rows("parts:Part", parts, 8) + [
+       "// How many points, then for each one behind the first: twice the way to the right and 1 when the line goes through it,", "// and the way up. All of them are two letters, and 2048 is nothing.", f'strokes = "{strokes}"']
+(pathlib.Path(__file__).parent.parent / "shapes.coal").write_text("\n".join(out) + "\n")
+print(len(parts), "parts,", len(strokes), "bytes of strokes", file=sys.stderr)

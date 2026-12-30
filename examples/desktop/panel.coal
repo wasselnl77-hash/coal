@@ -1,0 +1,61 @@
+// What belongs to a desktop: coal run examples/desktop/panel.coal shows a small panel in a corner of the screen, with a menu, a list
+// and a password. It goes away with Esc or a click anywhere else. "bar" behind it shows a bar at the top instead, until you
+// click on it.
+<- letters { small, normal, big }
+<- ui { Ui }
+<- window { Window, esc_key, enter_key, unfocused, pressed, top_edge, right_edge }
+
+#Bar(linux) {
+    +w = Window[7680, 28](linux)
+    <- {
+        (1280, 28) -> w.resizable
+        top_edge -> w.panel
+        "Coal" -> w.open
+        +ui = Ui(w)
+        // Once a second is enough for a clock
+        * 1000 -> ui.next_within {
+            0x141414 -> w.clear
+            (12, 4, normal, 0xFFFFFF, "Coal") -> w.write
+            +s = linux.clock.unix % 86400
+            (w.wide_now - 12, 4, normal, 0xFFFFFF, "\(s / 3600:02):\(s / 60 % 60:02):\(s % 60:02) UTC") -> w.right
+            +e = ui.event
+            ? e.what == pressed { leave }
+        }
+    }
+}
+
+#Panel(linux) {
+    +w = Window[320, 268](linux)
+    <- {
+        (top_edge | right_edge, 12) -> w.floats
+        "Coal" -> w.open
+        +ui = Ui(w)
+        +color = 0
+        +word:note[64] = ""
+        +says:note[60] = "Click with the right button"
+        * ui.next {
+            +e = ui.event
+            ? e.what == unfocused { leave }
+            0x141414 -> w.clear
+            (24, 20, big, color == 0 ? 0xFFFFFF ! color == 1 ? 0xE0605A ! color == 2 ? 0x7BC47F ! 0x6FA8DC, "Panel") -> w.write
+            (24, 66, 272, "White|Red|Green|Blue", color) -> ui.pick -> color
+            (24, 116, small, 0x8C8C8C, "Password") -> w.write
+            (24, 130, 272, word, 64) -> ui.secret -> word
+            (24, 178, normal, 0x8C8C8C, says) -> w.write
+            +taken = (0, 0, w.wide_now, w.high_now, "Say hello|Count the letters|-|Close") -> ui.menu
+            ? taken == 1 { "Hello" -> says }
+            ? taken == 2 { "The password has \(word.length) bytes" -> says }
+            ? taken == 4 or ((24, 212, 272, 36, "Close") -> ui.button) or (esc_key -> ui.key_is) { leave }
+        }
+    }
+}
+
+#Main(linux) {
+    ? linux.count > 0 {
+        +bar = Bar(linux)
+        -> bar
+        !!
+    }
+    +panel = Panel(linux)
+    -> panel
+}

@@ -1,0 +1,19 @@
+// Shows letters of lib/sharp.coal as rows of numbers, for tests/sharp.py: SIZE SCALE LETTER...
+<- io { Out }
+<- letters { codes, per_size }
+<- num { number }
+<- sharp { Sharp }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +sharp = Sharp()
+    linux.args[1] -> number -> sharp.set_scale
+    +size = linux.args[0] -> number
+    *n : per_size {
+        +d = (size, n) -> sharp.take
+        "\(codes[n]) \(d.wide) \(d.high) \(d.left) \(d.top)" ~> out
+        *r : d.high { *b : (d, r) -> sharp.row { " \(b)" ~> out } }
+        "\n" ~> out
+    }
+    <~ out
+}

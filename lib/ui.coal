@@ -1,4 +1,4 @@
-// Buttons, choices, sliders and text fields for a window. Nothing is kept: you say what is there in every round,
+// Buttons, choices, sliders, menus and text fields for a window. Nothing is kept: you say what is there in every round,
 // and get back what it is now.
 //
 // +w = Window[400, 200](linux)
@@ -10,7 +10,11 @@
 //     (20, 80, 200, loud, 100) -> ui.slider -> loud
 // }
 <- letters { small, normal, big }
-<- window { Window, Event, moved, pressed, released, key, key_up, closed, nothing, tab_key, enter_key, space_key, back_key, delete_key, left_key, right_key, home_key, end_key, up_key, down_key }
+<- window { Window, Event, moved, pressed, released, key, key_up, closed, nothing, tab_key, enter_key, space_key, back_key, delete_key, left_key, right_key, home_key, end_key, up_key, down_key, esc_key, focused, popup_closed }
+
+// How high one line of a menu is, and how many there can be
+line_high = 32
+most_lines = 40
 
 // Something the mouse can be over, and what the mouse looks like there
 Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
@@ -44,6 +48,17 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
     +last_press:u64 = 0
     +last_field:u64 = 0
     +whole_word = false
+    // The field that is drawn now shows only that there is something
+    +hides = false
+
+    // The menu that is open: whose it is, how many lines it has, which of them only separate, the one that would be taken,
+    // counted from 1, and the one that was
+    +list_is:u64 = 0
+    +list_many:u64 = 0
+    +list_breaks:u64 = 0
+    +list_hot:u64 = 0
+    +list_taken:u64 = 0
+    +list_down = false
 
     +back:u32 = 0x000000
     +front:u32 = 0xFFFFFF
@@ -84,17 +99,25 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
             done
         }
         * {
-            ms -> window.wait_up_to -> e
+            ms -> window.wait_for_all -> e
             ? e.what == closed {
                 false -> more
                 done
             }
-            ? e.what == key_up { next }
+            ? e.what == key_up or e.what == focused { next }
+            ? list_is != 0 {
+                +was_hot = list_hot
+                +only_moved = e.what == moved
+                -> lead_list
+                ? only_moved and list_hot == was_hot { next }
+                leave
+            }
             ? e.what != moved { leave }
             +was = hot
             -> find
             ? was != hot or held != 0 { leave }
         }
+        -> window.forget_others
         0 -> count
         0 -> last
         false -> typed
@@ -105,6 +128,122 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
             ? hot == 0 { 0 -> focus }
         }
         ? e.what == key and e.key == tab_key and not e.shift and focus == 0 { true -> pass }
+    }
+    // While a menu is open, the mouse and the keys belong to it
+    lead_list <- {
+        ? not window.has_popup or e.what == popup_closed {
+            0 -> list_is
+            true -> stale
+            done
+        }
+        ? e.what == key {
+            ? e.key == esc_key { -> close_list }
+            ? e.key == enter_key or e.key == space_key { list_hot -> list_taken }
+            ? e.key == down_key or e.key == up_key {
+                *i : list_many {
+                    e.key == down_key ? list_hot % list_many + 1 ! list_hot > 1 ? list_hot - 1 ! list_many -> list_hot
+                    ? list_breaks >> list_hot & 1 == 0 { leave }
+                }
+            }
+            nothing -> e.what
+            done
+        }
+        ? e.popup {
+            +at = e.y / line_high + 1
+            at <= list_many and list_breaks >> at & 1 == 0 ? at ! 0 -> list_hot
+            (list_hot > 0 ? 4 ! 1) -> window.look
+            ? e.what == pressed { true -> list_down }
+            ? e.what == released and list_down { list_hot -> list_taken }
+        } ! ? e.what == pressed { -> close_list }
+        ? e.what == moved or e.what == pressed or e.what == released { nothing -> e.what }
+        1000000 -> e.x
+        1000000 -> e.y
+    }
+    close_list <- {
+        -> window.close_popup
+        0 -> list_is
+        true -> stale
+    }
+    open_list <- (id:u64, x:u64, y:u64, w:u64, h:u64, at_least:u64, names:text, hot_is:u64) {
+        0 -> list_many
+        0 -> list_breaks
+        +wide_is = at_least
+        +from = 0
+        *i : names.length + 1 {
+            ? i < names.length and names[i] != '|' { next }
+            ? list_many == most_lines { leave }
+            list_many + 1 -> list_many
+            ? names[from..i] == "-" { list_breaks | 1 << list_many -> list_breaks }
+            +need = (normal, names[from..i]) -> window.width
+            ? need + 32 > wide_is { need + 32 -> wide_is }
+            i + 1 -> from
+        }
+        id -> list_is
+        hot_is -> list_hot
+        0 -> list_taken
+        false -> list_down
+        (x, y, w, h, wide_is, list_many * line_high) -> window.popup
+        true -> stale
+    }
+    // Draws it when it belongs to this one, and answers which line was taken, 0 for none so far
+    list <- (id:u64, names:text) -> taken:u64 {
+        0 -> taken
+        ? list_is != id { done }
+        ? list_taken > 0 {
+            list_taken -> taken
+            0 -> list_taken
+            -> close_list
+            done
+        }
+        ? not window.has_popup { done }
+        -> window.to_popup
+        +wide_is = 100000
+        lit -> window.clear
+        +from = 0
+        +n = 0
+        *i : names.length + 1 {
+            ? i < names.length and names[i] != '|' { next }
+            ? n == list_many { leave }
+            +y = n * line_high
+            n + 1 -> n
+            ? list_breaks >> n & 1 == 1 { (0, y + line_high / 2, wide_is, 1, edge) -> window.box }
+            ! {
+                ? n == list_hot { (0, y, wide_is, line_high, front) -> window.box }
+                (16, y + 6, normal, n == list_hot ? back ! front, names[from..i]) -> window.write
+            }
+            i + 1 -> from
+        }
+        -> window.to_window
+    }
+    // What a click with the right button into this part offers, like "Copy|Paste|-|Delete", where - is a line between them.
+    // Answers which one was taken, counted from 1 with the lines, and 0 all the other times.
+    menu <- (x:u64, y:u64, w:u64, h:u64, names:text) -> taken:u64 {
+        +id = 1 << 41 | y * 65536 + x + 1
+        ? e.what == pressed and e.button == 2 and e.x >= x and e.x < x + w and e.y >= y and e.y < y + h { (id, e.x, e.y, 1, 1, 140, names, 0) -> open_list }
+        (id, names) -> list -> taken
+    }
+    // One of many, like "Red|Green|Blue": shows the one that is taken, and all of them after a click. The first one is 0.
+    pick <- (x:u64, y:u64, w:u64, names:text, picked:u64) -> now:u64 {
+        picked -> now
+        +h = 34
+        +id = y * 65536 + x + 1
+        ? (x, y, w, h, 4) -> spot { (id, x, y, w, h, w, names, picked + 1) -> open_list }
+        +taken = (id, names) -> list
+        ? taken > 0 { taken - 1 -> now }
+        (x, y, w, h, ((x, y) -> is_hot) or list_is == id ? lit ! back) -> window.box
+        (x, y, w, h, edge) -> window.frame
+        +from = 0
+        +n = 0
+        *i : names.length + 1 {
+            ? i < names.length and names[i] != '|' { next }
+            ? n == now { (x + 12, y + 7, normal, front, names[from..i]) -> window.write }
+            n + 1 -> n
+            i + 1 -> from
+        }
+        +ax = (x + w - 20) -> f64
+        +ay = (y + 15) -> f64
+        (ax - 5, ay, ax, ay + 5, 1.5, quiet) -> window.line
+        (ax, ay + 5, ax + 5, ay, 1.5, quiet) -> window.line
     }
     // What the mouse is over
     find <- {
@@ -256,8 +395,40 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
         *i : at..used - n { edit[i + n] -> edit[i] }
         used - n -> used
     }
+    // For passwords: the same as field, but it shows dots, and what is in it cannot be copied
+    secret <- (x:u64, y:u64, w:u64, is:text, most:u64) -> now:text {
+        true -> hides
+        (x, y, w, is, most) -> field -> now
+        false -> hides
+    }
+    // How wide a text of a field gets, and how it is written
+    wide_in <- t:text -> w:u64 {
+        ? not hides {
+            (normal, t) -> window.width -> w
+            done
+        }
+        0 -> w
+        *b : t { ? b & 0xC0 != 0x80 { w + 10 -> w } }
+    }
+    write_in <- (x:u64, y:u64, color:u32, t:text) {
+        ? not hides {
+            (x, y, normal, color, t) -> window.write
+            done
+        }
+        +at = x + 5
+        *b : t {
+            ? b & 0xC0 == 0x80 { next }
+            (at -> f64, (y + 11) -> f64, 3.0, color) -> window.circle
+            at + 10 -> at
+        }
+    }
     // Whether this byte is inside a word
     in_word <- at:u64 -> yes:bool {
+        // Nobody has to know where the words of a password end
+        ? hides {
+            true -> yes
+            done
+        }
         +c = edit[at]
         c >= '0' and c <= '9' or c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_' or c >= 0x80 -> yes
     }
@@ -307,7 +478,10 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
             0 -> mark
             0 -> view
         }
-        ? not mine and edits == id { 0 -> edits }
+        ? not mine and edits == id {
+            0 -> edits
+            ? hides { *i : 1024 { 0 -> edit[i] } }
+        }
         ? mine and e.what == key {
             // What was drawn above may show this text, too
             true -> stale
@@ -336,7 +510,7 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
                     0 -> mark
                     used -> caret
                 }
-                ? (letter == 'c' or letter == 'x') and low != top {
+                ? (letter == 'c' or letter == 'x') and low != top and not hides {
                     edit[low..top] -> window.copy
                     ? letter == 'x' { +was = cut_mark }
                 }
@@ -354,8 +528,8 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
             ? e.x < x { view - (view -> before) -> to }
             * to < used {
                 +n = to -> behind
-                +left = (normal, edit[view..to]) -> window.width
-                +next_left = (normal, edit[view..to + n]) -> window.width
+                +left = edit[view..to] -> wide_in
+                +next_left = edit[view..to + n] -> wide_in
                 ? x + (left + next_left) / 2 >= e.x or next_left > w + 16 { leave }
                 to + n -> to
             }
@@ -382,28 +556,28 @@ Spot = (id:u64, x:u64, y:u64, w:u64, h:u64, look:u64)
         ? mine {
             // The part that is shown stays where it is, as long as the end of the marked part is in it
             ? caret < view { caret -> view }
-            * view < caret and ((normal, edit[view..caret]) -> window.width) + 4 > w { view + (view -> behind) -> view }
-            * view > 0 and ((normal, edit[view - (view -> before)..used]) -> window.width) + 4 <= w { view - (view -> before) -> view }
+            * view < caret and (edit[view..caret] -> wide_in) + 4 > w { view + (view -> behind) -> view }
+            * view > 0 and (edit[view - (view -> before)..used] -> wide_in) + 4 <= w { view - (view -> before) -> view }
             view -> from
         }
         +to = from
         * to < now.length {
             +more = to + 1
             * more < now.length and now[more] & 0xC0 == 0x80 { more + 1 -> more }
-            ? ((normal, now[from..more]) -> window.width) + 4 > w { leave }
+            ? (now[from..more] -> wide_in) + 4 > w { leave }
             more -> to
         }
-        (x, y + 5, normal, front, now[from..to]) -> window.write
+        (x, y + 5, front, now[from..to]) -> write_in
         (x, y + h - 1, w, 1, mine ? front ! ((x, y) -> is_hot) ? quiet ! edge) -> window.box
         ? mine {
             +low = caret < mark ? caret ! mark
             +top = caret < mark ? mark ! caret
             ? low < from { from -> low }
             ? top > to { to -> top }
-            +left = x + ((normal, now[from..low < to ? low ! to]) -> window.width)
+            +left = x + (now[from..low < to ? low ! to] -> wide_in)
             ? low < top {
-                (left, y + 3, (normal, now[low..top]) -> window.width, 24, front) -> window.box
-                (left, y + 5, normal, back, now[low..top]) -> window.write
+                (left, y + 3, now[low..top] -> wide_in, 24, front) -> window.box
+                (left, y + 5, back, now[low..top]) -> write_in
             } ! ? caret == mark { (left, y + 4, 1, 22, front) -> window.box }
         }
     }

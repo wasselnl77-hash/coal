@@ -1,0 +1,30 @@
+// A window that waits for another program, too, see tests/panel.py
+<- io { Out }
+<- letters { normal }
+<- run { Run }
+<- ui { Ui }
+<- window { Window, esc_key }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +w = Window[300, 100](linux)
+    "Beside" -> w.open
+    +ui = Ui(w)
+    +run = Run(linux)
+    "sh" -> run
+    "-c" -> run
+    "sleep 0.7; echo hello; sleep 100" -> run
+    -> run.bound
+    -> run.start
+    +from = w.ms
+    +rounds = 0
+    run.number -> w.also
+    * ui.next {
+        rounds + 1 -> rounds
+        ? run.ready { ? run.next { "\(run.piece[0..5]) after \((w.ms - from) / 100) in \(rounds) rounds\n" -> out } }
+        run.number -> w.also
+        -> ui.clear
+        (10, 10, normal, 0xFFFFFF, "waiting") -> w.write
+        ? esc_key -> ui.key_is { leave }
+    }
+}

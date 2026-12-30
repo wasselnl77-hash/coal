@@ -1,0 +1,239 @@
+// Draws the letters of lib/letters.coal in other sizes, for screens where everything is bigger. lib/window.coal uses it.
+// Every letter is drawn once and kept.
+<- letters { heights, per_size, small, normal, big }
+<- shapes { shapes, parts, strokes }
+
+// Where its dots are, how wide and high it is, and where it lies in the line
+Drawn = (start:u32, wide:u16, high:u16, left:i16, top:i16)
+
+room = 1500000
+// How many dots a letter can have in one direction
+most = 160
+unknown = 0xFFFFFFFF
+
+number_at <- i:u64 -> n:i64 {
+    +a:u64 = strokes[i]
+    +b:u64 = strokes[i + 1]
+    ((a > 92 ? a - 36 ! a - 35) * 91 + (b > 92 ? b - 36 ! b - 35)) -> i64 -> n
+}
+
+#Sharp {
+    // Dots per em, in 120ths of what letters.coal has
+    +scale:u64 = 0
+    +dots:u8[room] = 0
+    +used:u64 = 0
+    +list:Drawn[per_size * 3] = 0
+    +now:Drawn = 0
+
+    // How much every row changes from dot to dot
+    +change:f64[most * most] = 0.0
+    +wide:u64 = 0
+    +high:u64 = 0
+    // The outline of one letter, as points in dots
+    +px:f64[600] = 0.0
+    +py:f64[600] = 0.0
+    +on:bool[600] = false
+    +count:u64 = 0
+
+    forget <- {
+        0 -> used
+        *i : per_size * 3 { unknown -> list[i].start }
+    }
+    set_scale <- s:u64 {
+        ? s == scale { done }
+        s -> scale
+        -> forget
+    }
+    add <- (x:f64, y:f64, is_on:bool) {
+        ? count == 600 { done }
+        x -> px[count]
+        y -> py[count]
+        is_on -> on[count]
+        count + 1 -> count
+    }
+    // Puts a line into `change`: what is to the right of it counts, going down more and going up less
+    line <- (ax:f64, ay:f64, bx:f64, by:f64) {
+        ? ay == by { done }
+        +down = ay < by
+        +x0 = down ? ax ! bx
+        +y0 = down ? ay ! by
+        +x1 = down ? bx ! ax
+        +y1 = down ? by ! ay
+        +slope = (x1 - x0) / (y1 - y0)
+        +x = x0
+        +last = y1 -> u64
+        *r_is : (y0 -> u64)..last + 1 {
+            ? r_is >= high { leave }
+            +top = r_is -> f64
+            +from = y0 > top ? y0 ! top
+            +to = y1 < top + 1 ? y1 ! top + 1
+            ? to <= from { next }
+            +tall = to - from
+            +next_x = x + slope * tall
+            +d = down ? tall ! 0 - tall
+            +l = x < next_x ? x ! next_x
+            +r = x < next_x ? next_x ! x
+            next_x -> x
+            +li = l -> u64
+            +ri = r -> u64
+            +at = r_is * wide + li
+            +lf = l - (li -> f64)
+            ? ri == li or r == (ri -> f64) and ri == li + 1 {
+                // All of it in one dot
+                +mid = (lf + r - (li -> f64)) / 2
+                change[at] + d * (1 - mid) -> change[at]
+                change[at + 1] + d * mid -> change[at + 1]
+                next
+            }
+            // Over several dots: how much of each lies to the right of the line
+            +s = d / (r - l)
+            +before = 0.0
+            *k : li..ri + 1 {
+                +a = k == li ? l ! (k -> f64)
+                +b = k == ri ? r ! (k + 1 -> f64)
+                +part = (b - a) * s
+                +mid = (a + b) / 2 - (k -> f64)
+                +i = r_is * wide + k
+                change[i] + part * (1 - mid) -> change[i]
+                change[i + 1] + part * mid -> change[i + 1]
+                before + part -> before
+            }
+        }
+    }
+    // A bow from a to b, pulled towards c
+    bow <- (ax:f64, ay:f64, cx:f64, cy:f64, bx:f64, by:f64) {
+        +ex = ax - 2 * cx + bx
+        +ey = ay - 2 * cy + by
+        // So many pieces that nobody sees them
+        +n = (((ex * ex + ey * ey).root * 2).root -> u64) + 1
+        +x = ax
+        +y = ay
+        *i : 1..n + 1 {
+            +t = (i -> f64) / (n -> f64)
+            +u = 1 - t
+            +x1 = i == n ? bx ! u * u * ax + 2 * u * t * cx + t * t * bx
+            +y1 = i == n ? by ! u * u * ay + 2 * u * t * cy + t * t * by
+            (x, y, x1, y1) -> line
+            x1 -> x
+            y1 -> y
+        }
+    }
+    // Every part begins with a point that is on the line
+    ring <- (from:u64, to:u64) {
+        +x = px[from]
+        +y = py[from]
+        +cx = 0.0
+        +cy = 0.0
+        +bends = false
+        *k : from + 1..to + 1 {
+            +i = k == to ? from ! k
+            ? on[i] {
+                ? bends { (x, y, cx, cy, px[i], py[i]) -> bow } ! { (x, y, px[i], py[i]) -> line }
+                false -> bends
+                px[i] -> x
+                py[i] -> y
+                next
+            }
+            ? bends {
+                // Between two that pull, the line goes through the middle
+                +mx = (cx + px[i]) / 2
+                +my = (cy + py[i]) / 2
+                (x, y, cx, cy, mx, my) -> bow
+                mx -> x
+                my -> y
+            }
+            px[i] -> cx
+            py[i] -> cy
+            true -> bends
+        }
+    }
+    draw <- (size:u64, n:u64) {
+        +em = (size == small ? 13.0 ! size == normal ? 16.0 ! 26.0) * (scale -> f64) / 120
+        +shape = shapes[(size == big ? per_size ! 0) + n]
+        0 -> count
+        +ends:u64[40] = 0
+        +west = 1000000.0
+        +east = -1000000.0
+        +north = 1000000.0
+        +south = -1000000.0
+        *p : shape.parts {
+            ? p == 40 { leave }
+            +part = parts[shape.first + p]
+            +at:u64 = part.start
+            +points = at -> number_at
+            +x:i64 = part.x
+            +y:i64 = part.y
+            *k : points -> u64 {
+                +is_on = true
+                ? k > 0 {
+                    +a = at + k * 4 - 2 -> number_at
+                    x + (a >> 1) - 2048 -> x
+                    y + (at + k * 4 -> number_at) - 2048 -> y
+                    a & 1 == 1 -> is_on
+                }
+                +fx = (x -> f64) * em / 1024
+                +fy = 0 - (y -> f64) * em / 1024
+                ? fx < west { fx -> west }
+                ? fx > east { fx -> east }
+                ? fy < north { fy -> north }
+                ? fy > south { fy -> south }
+                (fx, fy, is_on) -> add
+            }
+            count -> ends[p]
+        }
+        (used -> u32, 0, 0, 0, 0) -> now
+        ? count == 0 { done }
+        // The first dot it touches; below zero, turning into a whole number goes the wrong way
+        +left = ((west + 1000) -> i64) - 1000
+        +top = ((north + 1000) -> i64) - 1000
+        (east - (left -> f64)) -> u64 -> wide
+        (south - (top -> f64)) -> u64 -> high
+        wide + 3 -> wide
+        high + 1 -> high
+        ? wide > most or high > most { done }
+        *i : count {
+            px[i] - (left -> f64) -> px[i]
+            py[i] - (top -> f64) -> py[i]
+        }
+        *i : wide * high { 0.0 -> change[i] }
+        +from = 0
+        *p : shape.parts {
+            ? p == 40 { leave }
+            (from, ends[p]) -> ring
+            ends[p] -> from
+        }
+        ? used + wide * high > room {
+            -> forget
+            0 -> now.start
+        }
+        *r_is : high {
+            +sum = 0.0
+            *k : wide {
+                sum + change[r_is * wide + k] -> sum
+                +v = sum < 0 ? 0 - sum ! sum
+                (v >= 1 ? 255.0 ! v * 255 + 0.5) -> u64 -> u8 -> dots[used + r_is * wide + k]
+            }
+        }
+        wide -> u16 -> now.wide
+        high -> u16 -> now.high
+        left -> i16 -> now.left
+        // From the top of the line, whose letters stand on a whole dot
+        +base = ((heights[size].base -> u64) * scale + 60) / 120
+        (base -> i64) + top -> i16 -> now.top
+        used + wide * high -> used
+    }
+    // A letter by its size and its place in the font
+    take <- (size:u64, n:u64) -> d:Drawn {
+        +i = size * per_size + n
+        ? list[i].start == unknown {
+            (size, n) -> draw
+            now -> list[i]
+        }
+        list[i] -> d
+    }
+    // How strong its dots are in one row, from 0 to 255
+    row <- (d:Drawn, r:u64) -> t:text {
+        +at = d.start + r * d.wide
+        dots[at..at + d.wide] -> t
+    }
+}
