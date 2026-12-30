@@ -19,13 +19,16 @@ place has to be created before anything can be sent to it. So you can see what e
 - Failures have to be noticed. A kernel that ignores one doesn't compile.
 - Values go right into text: `"\(name) is \(age)\n" -> out`.
 - Records, lists of anything, and text that is either looked at or kept: `Score = (points:u64, name:note[12])`.
-- Windows with buttons and text fields, drawn by a library in Coal: 226 KB as a program, 1 MB of memory.
+- Windows with buttons and text fields, drawn by a library in Coal: about 1 MB of memory.
+- https from the first bit to the last in Coal, without a library from anywhere else.
+- Coal makes its machine code itself, in a few hundredths of a second. Clang can do it too, slower and more thorough.
 - Linux programs contain no C library. Hello is a file of 3 KB and uses 16 KB of memory.
 
 ## Try it
 
 The [newest release](https://github.com/wasselnl77-hash/coal/releases/latest) has the compiler for 64-bit Linux and the
-operating system as a disk image. Coal needs Clang 19 with its LLVM tools (`clang-19 lld-19 llvm-19` on Ubuntu 24.04), and QEMU for kernels.
+operating system as a disk image. Nothing else is needed for programs, and QEMU for kernels. If Clang 19 with its LLVM
+tools is there (`clang-19 lld-19 llvm-19` on Ubuntu 24.04), `coal build` uses it, because its programs are faster.
 
 ```
 tar xf coal-0.4-linux-x86_64.tar.gz && cd coal-0.4
@@ -61,7 +64,8 @@ It was only ever started in QEMU. Try it on a real computer at your own risk, an
 
 ## How fast
 
-Milliseconds, median of 15 runs on a Ryzen 5 7520U, everything built for that processor. The code is in `bench/`.
+Milliseconds, median of 15 runs on a Ryzen 5 7520U, everything built for that processor, Coal with Clang. The code is in
+`bench/`.
 
 | | Coal | normal C | tuned C | Blood |
 |---|---|---|---|---|
@@ -73,10 +77,13 @@ Milliseconds, median of 15 runs on a Ryzen 5 7520U, everything built for that pr
 Output is faster than C's `stdio`. Against C that was tuned by hand, and for plain calculating, it is a tie.
 The Blood column was measured in a separate run.
 
+Without Clang, most programs take 1.1 to 1.6 times as long. Loops over long lists of numbers can take 4 to 9 times as
+long, because Clang calculates several of them at once.
+
 ## Working on it
 
 `./test.sh` builds the compiler and checks everything. The toolchain is not in git: it needs Blood 0.0.26 in
-`toolchain/v0.0.26` and Clang 19.
+`toolchain/v0.0.26`, and Clang 19 to compare with.
 
 ## License
 

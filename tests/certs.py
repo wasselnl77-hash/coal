@@ -9,7 +9,7 @@ CHECK = '''<- cert { Trust }
     +out = Out(linux @ 1)
     +list = Whole[100000](linux @ linux.args[0])
     +t = Trust(linux)
-    (list.all, linux.args[1], linux.args[2] -> number) -> t.check ! why {
+    (list.all, linux.args[1], linux.args[2] -> number, true) -> t.check ! why {
         why -> out
         !! 1
     }

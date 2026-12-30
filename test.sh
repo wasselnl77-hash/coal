@@ -19,13 +19,23 @@ case "$(compiler/coal run "$k/past.coal" 2>/dev/null)" in *"past.coal:3: this re
 printf '#One(memory) { b <- @0 }\n#Kernel(machine) {\n    +one = One(machine @ (machine.size + 0x100000 - 4096))\n    +x = one.b\n    !!\n}\n' > "$k/own.coal"
 case "$(compiler/coal run "$k/own.coal" 2>/dev/null)" in *"own.coal:3: this memory belongs to the kernel"*) echo "ok   a kernel cannot get at its own memory by calculating";; *) echo "FAIL own memory"; bad=1;; esac
 rm -r "$k"
-expect values "$(cat tests/values.txt)" "$(compiler/coal run tests/values.coal 2>/dev/null)"
 expect "big places start empty" "000000 1400000" "$(compiler/coal run tests/empty.coal 2>/dev/null)"
-for f in tests/language tests/records lib/settings lib/keymap lib/num lib/text lib/data lib/io lib/hash lib/os lib/float lib/json lib/math lib/time programs/calc examples/small-os/shell; do
-    if out=$(compiler/coal test $f.coal 2>&1); then echo "ok   $f: $(echo "$out" | grep -c '^ok') tests"; else echo "FAIL $f"; echo "$out" | grep -v '^ok'; bad=1; fi
+python3 compiler/blobs.py --check || bad=1
+# Everything twice: with Clang, and with the machine code Coal makes itself
+for COAL_OWN in 0 1; do
+    export COAL_OWN; with=$([ $COAL_OWN = 1 ] && echo "Coal's own machine code" || echo Clang)
+    for f in tests/language tests/records lib/settings lib/keymap lib/num lib/text lib/data lib/io lib/hash lib/seal lib/aes lib/mod lib/cert lib/web lib/os lib/float lib/json lib/math lib/time programs/calc examples/small-os/shell; do
+        if out=$(compiler/coal test $f.coal 2>&1); then echo "ok   $f: $(echo "$out" | grep -c '^ok') tests with $with"; else echo "FAIL $f with $with"; echo "$out" | grep -v '^ok'; bad=1; fi
+    done
+    expect "values with $with" "$(cat tests/values.txt)" "$(compiler/coal run tests/values.coal 2>/dev/null)"
+    compiler/coal build examples/small-os/main.coal 2>/dev/null && python3 examples/small-os/test.py || bad=1
+    compiler/coal image examples/small-os/main.coal 2>/dev/null && out=$(python3 examples/small-os/test.py "$PWD/examples/small-os/main.img") && echo "ok   the same from a bare disk" || { echo "FAIL disk image"; echo "$out"; bad=1; }
+    w=$(mktemp -d); compiler/coal build examples/window.coal -o "$w/window" 2>/dev/null && python3 tests/window.py "$w/window" || bad=1; rm -r "$w"
+    python3 tests/certs.py compiler/coal && echo "ok   certificates and signatures with $with" || bad=1
+    python3 tests/https.py compiler/coal && echo "ok   https with $with" || bad=1
 done
-compiler/coal build examples/small-os/main.coal 2>/dev/null && python3 examples/small-os/test.py || bad=1
-compiler/coal image examples/small-os/main.coal 2>/dev/null && out=$(python3 examples/small-os/test.py "$PWD/examples/small-os/main.img") && echo "ok   the same from a bare disk" || { echo "FAIL disk image"; echo "$out"; bad=1; }
+unset COAL_OWN
+python3 tests/twins.py 60 $RANDOM && echo "ok   both ways of making machine code agree" || bad=1
 python3 os/test.py || bad=1
 python3 tests/docs.py && echo "ok   documentation" || bad=1
 python3 tests/calculations.py 200 $RANDOM && echo "ok   random calculations" || bad=1
@@ -33,7 +43,7 @@ python3 tests/floats.py 20000 $RANDOM && echo "ok   showing and reading decimal 
 python3 tests/functions.py 2000 $RANDOM && echo "ok   functions of the math module" || bad=1
 python3 tests/documents.py 800 $RANDOM && echo "ok   JSON" || bad=1
 python3 tests/keyboard.py compiler/coal && echo "ok   keyboard layouts" || bad=1
-w=$(mktemp -d); compiler/coal build examples/window.coal -o "$w/window" 2>/dev/null && python3 tests/window.py "$w/window" || bad=1
+w=$(mktemp -d)
 mkdir -p "$w/app/parts" "$w/shared"; echo 'q = 10' > "$w/shared/s.coal"; printf '<- bar { x }\n<- ../../shared/s { q }\nz <- n:u64 = (n -> x) * q\n' > "$w/app/parts/foo.coal"; echo 'x <- n:u64 = n + 1' > "$w/app/parts/bar.coal"; echo 'trim = 5' > "$w/app/text.coal"
 printf '<- io { Out }\n<- parts/foo { z }\n<- parts/bar { x }\n<- text { trim }\n<- settings { Settings }\n#Main(linux) {\n    +out = Out(linux @ 1)\n    "\\(1 -> z) \\(1 -> x) \\(trim)\\n" -> out\n}\n' > "$w/app/main.coal"
 expect "files in folders" "20 2 5" "$(cd "$w" && "$OLDPWD/compiler/coal" run app/main.coal)"; rm -r "$w"

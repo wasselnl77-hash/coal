@@ -111,6 +111,7 @@ at least two of them, and never itself.
 
 - Several values come in together: `<- (a:u8, b:u8)`, sent as `(1, 2) -> x`.
 - Sending to the name behind `->` is the answer. Every path has to answer, the last answer counts.
+- While a place is created it can already use its doors, `-> clear`, with what it has so far.
 - Inside a place its doors are used by name alone. No door may lead back to itself: there is no recursion.
 - A lowercase name that matches a blueprint or a type needs no `:`, so `(serial)` means `(serial:Serial)`.
 - Needs can be places, numbers, `bool`, fixed text, and what comes from the machine: `port`, `memory`, `file`, `clock`,
@@ -225,9 +226,12 @@ All of them together can be 1 GB. A program that could need more than 7 MB of st
 
 - One processor core, x86-64 only, and no protection between places except the one the compiler checks.
 - No heap, no recursion, no arrays in records, no decimal numbers in kernels.
-- Windows need a Wayland desktop and keep their size. There is no clipboard, and the font has Latin letters only.
-- No https yet: `web` only speaks http.
+- Windows need a Wayland desktop, and the font has Latin letters only. The clipboard only takes text.
+- `web` speaks HTTP/1.1 over IPv4. Its https knows TLS 1.3 and 1.2 and nothing older, RSA keys up to 4096 bits, and doesn't
+  ask whether a certificate was called back. No expert has checked it.
+- Without Clang, long calculations take longer, see the README. Both ways follow the same rules, and random programs are
+  compared to make sure.
 - No imports from the internet. Drivers are not part of the language, `os/` has some to copy from.
 - UEFI only starts disk images of kernels that use `machine.info`, and only with Secure Boot switched off.
-- Linux programs are built for the processor they are built on, and may not start on an older one. `--any` avoids that.
+- With Clang, Linux programs are built for the processor they are built on, and may not start on an older one. `--any` avoids that.
 - Everything was tested in QEMU. Nobody has started it on a real computer yet.

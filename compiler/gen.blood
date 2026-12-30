@@ -2083,7 +2083,10 @@ fn Cg.written_door(mut g: Cg, b: u64, d: u64, soon: bool, pos: u64) -> Called fa
     let label = if which == "" { bp.clone() } else { "$bp.$which" }
     let how = if soon { "soon" } else { "in" }
     let func = "$label.$how"
-    if g.known("$bp.new", bp, pos)?.is_none() {
+    // While a place is being created, it can use its doors with everything it has so far
+    let half = if g.funcs.lookup("$bp.new") is .Some(c) { c.busy } else { false }
+    if half && g.has_queue(b)? { bad<()>(pos, "$bp has a queue, so it cannot use its own doors before it is finished")? }
+    if !half && g.known("$bp.new", bp, pos)?.is_none() {
         // Only asked, not started: take the note back before starting it for real.
         let _ = g.funcs.remove("$bp.new")
         let _ = g.creator(b, pos)?

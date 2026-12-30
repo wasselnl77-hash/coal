@@ -368,8 +368,8 @@ read_cert <- t:text -> all_of:Cert {
             }
         }
     }
-    // The certificates like they come in TLS 1.3: three bytes for the size, the certificate, and notes about it
-    check <- (list:text, host:text, now:u64) {
+    // The certificates like they come in TLS: three bytes for the size, the certificate, and in 1.3 also notes about it
+    check <- (list:text, host:text, now:u64, notes:bool) {
         -> ready
         +from:u64[10] = 0
         +to:u64[10] = 0
@@ -378,10 +378,14 @@ read_cert <- t:text -> all_of:Cert {
         * at < list.length and count < 10 {
             ? at + 3 > list.length { fail "this certificate is broken" }
             +n = (list[at] -> u64) << 16 | (list[at + 1] -> u64) << 8 | list[at + 2]
-            ? at + 5 + n > list.length { fail "this certificate is broken" }
+            ? at + 3 + n > list.length { fail "this certificate is broken" }
             at + 3 -> from[count]
             at + 3 + n -> to[count]
-            at + 3 + n + 2 + ((list[at + 3 + n] -> u64) << 8 | list[at + 4 + n]) -> at
+            at + 3 + n -> at
+            ? notes {
+                ? at + 2 > list.length { fail "this certificate is broken" }
+                at + 2 + ((list[at] -> u64) << 8 | list[at + 1]) -> at
+            }
             count + 1 -> count
         }
         ? count == 0 { fail "the server shows no certificate" }

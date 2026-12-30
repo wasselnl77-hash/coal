@@ -20,6 +20,9 @@ coal run hello/main.coal
 | `coal image FILE` | makes a bootable disk image with the kernel |
 | `coal fmt FILE` | tidies up the indentation |
 
+`run`, `test` and `open` make the machine code themselves and are done at once. `build` and `image` let Clang do it when it
+is installed, which takes longer and gives faster programs. `--own` and `--clang` choose.
+
 ## Sending
 
 In Coal you don't call functions. You create a place, and then you send things to it.
@@ -539,6 +542,37 @@ what it is now.
 For games, take `w.wait_up_to` instead of `ui`: it answers an `Event` with keys and mouse, or nothing after some
 milliseconds. `examples/window.coal` shows everything `ui` has. The window needs about 1 MB of memory.
 
+A window keeps its size until you allow others. `Window[1920, 1080](linux)` is the biggest it can get, `(600, 400) -> w.resizable`
+before `open` is how it starts, and `(300, 200) -> w.smallest` how small it may become. `w.wide_now` and `w.high_now` say what it is right now,
+so calculate places from them in every round. Without `ui`, an `Event` of the kind `resized` tells you to draw again. Where the desktop
+draws no title bar, like GNOME, the window brings its own.
+
+`text -> w.copy` puts something on the clipboard, and `w.paste` answers what is there, up to 64 KB. Text fields already
+do that with ctrl+C, X and V, and marking works with shift, ctrl+A, the mouse and a double click.
+
+## The web
+
+```coal
+<- io { Out }
+<- web { Web }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +web = Web(linux)
+    "https://example.com" -> web.open ! why {
+        "\(why)\n" -> out
+        !!
+    }
+    * web.next { web.piece -> out }
+}
+```
+
+`web.status` is the number of the answer, and `web.leads_to` where it went when the page has moved. `programs/get.coal` follows
+that. With `https://`, the server has to prove who it is with a certificate the system trusts, otherwise `open` fails and says why.
+
+The encryption is written in Coal: TLS 1.3 and 1.2. It was tested against OpenSSL and with changed, cut off and forged
+conversations, but no expert has looked at it. Take it for pages and downloads, and nothing that would hurt you in the wrong hands.
+
 ## Several files
 
 `<- shapes { area }` looks for `shapes.coal` next to the file, then in the library. `<- parts/shapes { area }` looks into a
@@ -610,13 +644,17 @@ hello from the serial port
 | `num` | `max min abs between gcd power root ones is_prime`, `number signed hex` from text, `Decimal Hex` to text |
 | `text` | `trim word after_word part find contains starts ends compare upper lower`, and `Line` to build a text |
 | `data` | `List Queue Map Book` for things of any type, `Texts Bits`, all with a fixed size |
-| `window` | `Window`: dots, lines, text, mouse and keys on a Linux desktop |
+| `window` | `Window`: dots, lines, text, mouse, keys and the clipboard on a Linux desktop |
 | `ui` | `Ui`: buttons, choices, sliders, checks and text fields for it |
 | `letters` | the font, in the sizes `small`, `normal` and `big` |
 | `settings` | `Settings`: what a program remembers until next time |
-| `hash` | `Quick`, `Crc32`, `Sha256` |
+| `hash` | `Quick`, `Crc32`, `Sha256`, `Sha512`, and `Signed` with a key (HMAC) |
 | `os` | `Console` for whole windows with keys and mouse, `Folder Paths Nap`, `Socket Names` for the network |
-| `web` | `Web`: asks a web server for something (http) |
+| `web` | `Web`: asks a web server for something, http or https, and `Address` to follow links |
+| `tls` | `Tls`: talks with a server so that nobody else can read it |
+| `cert` | `Trust`: whether a server is who it says it is, `Signatures`, `read_cert` |
+| `seal`, `aes` | `Seal` and `Aes`: hide text and notice changes (ChaCha20-Poly1305, AES-128-GCM) |
+| `curve`, `mod` | `Secret` for keys with somebody far away, `Curve` for signatures, `Mod`: big numbers modulo another one |
 | `dev` | `Serial Vga Cursor Window Keyboard Letters Calendar Pci` for kernels |
 
 The files in `lib/` are short and have their tests at the end, which are also examples.

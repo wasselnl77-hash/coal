@@ -310,3 +310,20 @@ test "the clock and luck" {
     must linux.clock.unix > 1700000000
     must linux.random.next != linux.random.next
 }
+
+#Early[n] {
+    +x:u64 = 5
+    begin <- { x + n -> x }
+    -> begin
+    +y = x
+    +z = twice
+    twice -> v:u64 { x * 2 -> v }
+    all -> v:u64 { y + z -> v }
+}
+
+test "doors while a place is created" {
+    +e = Early[4]()
+    must e.twice == 18
+    -> e.begin
+    must e.twice == 26 and e.all == 27
+}
