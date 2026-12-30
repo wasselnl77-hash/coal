@@ -1,0 +1,345 @@
+// Shows folders and moves files around: files [FOLDER]
+<- os { Console, Folder, Paths, up, down, home, end_key, page_up, page_down, clicked, left_key }
+
+most = 400
+
+compare <- (a:text, b:text) -> less:bool {
+    +n = 0
+    * n < a.length and n < b.length and (a[n] | 32) == (b[n] | 32) { n + 1 -> n }
+    n < b.length and (n == a.length or (a[n] | 32) < (b[n] | 32)) -> less
+}
+
+#Files(linux, console) {
+    +folder = Folder(linux)
+    +paths = Paths(linux)
+    +here:u8[512] = 0
+    +here_size:u64 = 0
+    // Names in a row, and where each begins. Folders first, sorted.
+    +names:u8[32768] = 0
+    +used:u64 = 0
+    +begins:u64[400] = 0
+    +sizes:u64[400] = 0
+    +folders:u8[400] = 0
+    +bytes:u64[400] = 0
+    +count:u64 = 0
+    +chosen:u64 = 0
+    +top:u64 = 0
+    +full:u8[1024] = 0
+    +line:u8[1100] = 0
+    +target:u8[1024] = 0
+    +target_size:u64 = 0
+    // A file that was picked up to be copied or moved: 0 none, 1 copy, 2 move
+    +held:u64 = 0
+    +held_path:u8[1024] = 0
+    +held_size:u64 = 0
+    +note:u8[80] = 0
+    +note_size:u64 = 0
+
+    say <- text {
+        text.length > 80 ? 80 ! text.length -> note_size
+        text[0..note_size] -> note[0..]
+    }
+    name_of <- i:u64 -> t:text { names[begins[i]..begins[i] + sizes[i]] -> t }
+    // The chosen one with its folder in front
+    path_of <- i:u64 -> t:text {
+        here[0..here_size] -> full[0..]
+        +n = here_size
+        ? here_size > 1 {
+            '/' -> full[n]
+            n + 1 -> n
+        }
+        names[begins[i]..begins[i] + sizes[i]] -> full[n..]
+        full[0..n + sizes[i]] -> t
+    }
+    in_front <- (a:u64, b:u64) -> yes:bool {
+        ? folders[a] != folders[b] {
+            folders[a] == 1 -> yes
+            done
+        }
+        (names[begins[a]..begins[a] + sizes[a]], names[begins[b]..begins[b] + sizes[b]]) -> compare -> yes
+    }
+    read <- {
+        0 -> count
+        0 -> used
+        here[0..here_size] -> folder.open
+        * folder.next {
+            ? count == most or used + folder.name.length > 32768 { leave }
+            folder.name -> names[used..]
+            used -> begins[count]
+            folder.name.length -> sizes[count]
+            folder.is_folder ? 1 ! 0 -> folders[count]
+            used + folder.name.length -> used
+            count + 1 -> count
+        }
+        *i : count { folders[i] == 1 ? 0 ! ((i -> path_of -> paths.size) ! 0) -> bytes[i] }
+        // Sorted by putting each one where it belongs
+        *i : 1..count {
+            +k = i
+            * k > 0 and ((k, k - 1) -> in_front) {
+                +a = begins[k]
+                begins[k - 1] -> begins[k]
+                a -> begins[k - 1]
+                sizes[k] -> a
+                sizes[k - 1] -> sizes[k]
+                a -> sizes[k - 1]
+                bytes[k] -> a
+                bytes[k - 1] -> bytes[k]
+                a -> bytes[k - 1]
+                folders[k] -> a
+                folders[k - 1] -> folders[k]
+                a -> u8 -> folders[k - 1]
+                k - 1 -> k
+            }
+        }
+        ? chosen >= count { count == 0 ? 0 ! count - 1 -> chosen }
+    }
+    go <- text {
+        ? text.length > 500 { fail "this path is too long" }
+        text -> here[0..]
+        text.length -> here_size
+        0 -> chosen
+        0 -> top
+        -> read
+    }
+    start <- text {
+        ? text.length > 0 and text[0] == '/' {
+            text -> go
+            done
+        }
+        paths.here -> go
+    }
+    go_up <- {
+        ? here_size <= 1 { done }
+        +n = here_size
+        * n > 0 and here[n - 1] != '/' { n - 1 -> n }
+        +old_from = n
+        +old:u8[512] = 0
+        +old_size = here_size - n
+        here[n..here_size] -> old[0..]
+        n > 1 ? n - 1 ! 1 -> here_size
+        0 -> chosen
+        0 -> top
+        -> read
+        // Stand on the folder we came from
+        *i : count { ? (i -> name_of) == old[0..old_size] { i -> chosen } }
+    }
+    enter <- {
+        ? count == 0 { done }
+        ? folders[chosen] == 1 {
+            chosen -> path_of -> target_set
+            target[0..target_size] -> go
+            done
+        }
+        // A program is started, everything else goes to the editor.
+        +p = chosen -> path_of
+        +length = p.length
+        +in_programs = p.length > 10 and p[0..10] == "/programs/"
+        +n = 0
+        ? not in_programs {
+            "edit " -> line[0..]
+            5 -> n
+        }
+        '"' -> line[n]
+        p -> line[n + 1..]
+        '"' -> line[n + 1 + length]
+        ? in_programs { line[1..1 + length] -> paths.window } ! { line[0..n + 2 + length] -> paths.window }
+    }
+    target_set <- text {
+        text -> target[0..]
+        text.length -> target_size
+    }
+    remove <- {
+        ? count == 0 { done }
+        chosen -> path_of -> paths.remove
+        -> read
+        "gone" -> say
+    }
+    hold <- how:u64 {
+        ? count == 0 { done }
+        ? how == 1 and folders[chosen] == 1 { fail "only files can be copied" }
+        +p = chosen -> path_of
+        p.length -> held_size
+        p -> held_path[0..]
+        how -> held
+        how == 1 ? "press v where the copy should go" ! "press v where it should go" -> say
+    }
+    // Copies a file through the kernel, 4 KB at a time
+    +buffer:u8[4096] = 0
+    copy <- {
+        0 -> held_path[held_size]
+        0 -> target[target_size]
+        +a = (2, held_path[0..], 0) -> linux.call
+        ? a < 0 { fail "it cannot be read" }
+        +b = (2, target[0..], 0x2C1, 0x1A4) -> linux.call
+        +problem = b < 0
+        * not problem {
+            +n = (0, a, buffer[0..], 4096) -> linux.call
+            ? n == 0 { leave }
+            ? n < 0 { true -> problem }
+            ! ? ((1, b, buffer[0..], n) -> linux.call) != n { true -> problem }
+        }
+        +r = (3, a) -> linux.call
+        ? b >= 0 { (3, b) -> linux.call -> r }
+        ? problem { fail "it could not be copied" }
+    }
+    put <- {
+        ? held == 0 { fail "nothing was picked up, press c or x first" }
+        +cut = 0
+        *i : held_size { ? held_path[i] == '/' { i + 1 -> cut } }
+        here[0..here_size] -> target_set
+        ? here_size > 1 {
+            '/' -> target[target_size]
+            target_size + 1 -> target_size
+        }
+        held_path[cut..held_size] -> target[target_size..]
+        target_size + held_size - cut -> target_size
+        ? target[0..target_size] == held_path[0..held_size] { fail "it is there already" }
+        ? held == 1 { -> copy } ! { (held_path[0..held_size], target[0..target_size]) -> paths.rename }
+        0 -> held
+        -> read
+        "done" -> say
+    }
+    named <- (name:text, folder_new:bool) {
+        ? name == "" { done }
+        here[0..here_size] -> target_set
+        ? here_size > 1 {
+            '/' -> target[target_size]
+            target_size + 1 -> target_size
+        }
+        name -> target[target_size..]
+        target_size + name.length -> target_size
+        ? folder_new { target[0..target_size] -> paths.make_folder }
+        ! {
+            ? count == 0 { done }
+            (chosen -> path_of, target[0..target_size]) -> paths.rename
+        }
+        -> read
+    }
+
+    move <- (n:u64, back:bool) {
+        ? back { chosen > n ? chosen - n ! 0 -> chosen }
+        ! { chosen + n < count ? chosen + n ! count > 0 ? count - 1 ! 0 -> chosen }
+    }
+    // Clicking the chosen one opens it.
+    click <- y:u64 {
+        ? y == 0 {
+            -> go_up
+            done
+        }
+        +i = top + y - 1
+        ? i >= count { done }
+        ? i == chosen { -> enter } ! { i -> chosen }
+    }
+    draw <- {
+        +wide = console.columns
+        +rows = console.rows - 2
+        ? chosen < top { chosen -> top }
+        ? chosen >= top + rows { chosen - rows + 1 -> top }
+        "\x1b[?25l\x1b[H\x1b[7m " -> console
+        here[0..here_size] -> console
+        *i : wide - (here_size + 1 > wide ? wide ! here_size + 1) { " " -> console }
+        "\x1b[0m" -> console
+        *y : rows {
+            (0, y + 1) -> console.go
+            "\x1b[K" -> console
+            +i = top + y
+            ? i >= count { next }
+            ? i == chosen { "\x1b[7m" -> console }
+            " " -> console
+            i -> name_of -> console
+            folders[i] == 1 ? "/" ! " " -> console
+            ? i == chosen { *k : wide - (sizes[i] + 2 > wide ? wide ! sizes[i] + 2) { " " -> console } }
+            ? folders[i] == 0 and wide > 12 {
+                +digits = 1
+                +b = bytes[i] / 10
+                * b > 0 {
+                    b / 10 -> b
+                    digits + 1 -> digits
+                }
+                (wide - 1 - digits, y + 1) -> console.go
+                bytes[i] -> console.number
+            }
+            "\x1b[0m" -> console
+        }
+        (0, rows + 1) -> console.go
+        "\x1b[2m " -> console
+        ? note_size > 0 { note[0..note_size] -> console } ! { "Enter open   Backspace up   c copy   x move   v here   r rename   n new folder   d delete   q quit" -> help }
+        "\x1b[K\x1b[0m" -> console
+        -> console.show
+        0 -> note_size
+    }
+    help <- text { text[0..(text.length < console.columns - 1 ? text.length ! console.columns - 2)] -> console }
+}
+
+#Question(console) {
+    +line:u8[100] = 0
+    +used:u64 = 0
+    <- what:text -> t:text {
+        0 -> used
+        * {
+            (0, console.rows - 1) -> console.go
+            "\x1b[7m" -> console
+            what -> console
+            line[0..used] -> console
+            " \x1b[0m\x1b[K" -> console
+            -> console.show
+            +k = console.key
+            ? k == '\n' { leave }
+            ? k == 0x1B {
+                0 -> used
+                leave
+            }
+            ? k == '\b' { ? used > 0 { used - 1 -> used } }
+            ! ? k >= 32 and k < 0x7F and used < 100 {
+                k -> u8 -> line[used]
+                used + 1 -> used
+            }
+        }
+        line[0..used] -> t
+    }
+}
+
+#Main(linux) {
+    +console = Console(linux)
+    +files = Files(linux, console)
+    +question = Question(console)
+    -> console.start
+    (linux.count > 0 ? linux.args[0] ! "") -> files.start ! why {
+        -> console.stop
+        why -> console
+        "\n" -> console
+        -> console.show
+        !! 1
+    }
+    * {
+        -> console.measure
+        -> files.draw
+        +k = console.key ! { leave }
+        ? k == 'q' { leave }
+        ? k == up { (1, true) -> files.move }
+        ! ? k == down { (1, false) -> files.move }
+        ! ? k == page_up { (console.rows - 3, true) -> files.move }
+        ! ? k == page_down { (console.rows - 3, false) -> files.move }
+        ! ? k == home { (100000, true) -> files.move }
+        ! ? k == end_key { (100000, false) -> files.move }
+        ! ? k == '\n' { -> files.enter ! why { why -> files.say } }
+        ! ? k == '\b' or k == left_key { -> files.go_up ! why { why -> files.say } }
+        ! ? k == clicked { console.click_y -> files.click ! why { why -> files.say } }
+        ! ? k == 'c' { 1 -> files.hold ! why { why -> files.say } }
+        ! ? k == 'x' { 2 -> files.hold ! why { why -> files.say } }
+        ! ? k == 'v' { -> files.put ! why { why -> files.say } }
+        ! ? k == 'd' {
+            +sure = "delete it? y or n: " -> question ! ""
+            ? sure == "y" { -> files.remove ! why { why -> files.say } }
+        }
+        ! ? k == 'n' {
+            +name = "new folder: " -> question ! ""
+            (name, true) -> files.named ! why { why -> files.say }
+        }
+        ! ? k == 'r' {
+            +name = "new name: " -> question ! ""
+            (name, false) -> files.named ! why { why -> files.say }
+        }
+    }
+    -> console.stop
+}

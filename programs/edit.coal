@@ -1,0 +1,373 @@
+// A text editor: edit FILE
+<- os { Console, Paths, up, down, left_key, right_key, home, end_key, page_up, page_down, delete_key, clicked }
+<- text { find }
+
+// The text in one piece. Only as much of it as is used takes memory.
+#Editor(linux, console) {
+    +all:u8[1048576] = 0
+    +size:u64 = 0
+    +at:u64 = 0
+    // First letter on the screen, and how far it is moved to the left
+    +top:u64 = 0
+    +side:u64 = 0
+    // The column the cursor would like to be in
+    +wish:u64 = 0
+    +name:u8[300] = 0
+    +name_size:u64 = 0
+    +changed = false
+    +kept:u8[4096] = 0
+    +kept_size:u64 = 0
+    +wanted:u8[100] = 0
+    +wanted_size:u64 = 0
+    +note:text = ""
+
+    open <- text {
+        ? text.length > 299 { fail "this name is too long" }
+        text -> name[0..]
+        text.length -> name_size
+        0 -> name[name_size]
+        +fd = (2, name[0..], 0) -> linux.call
+        ? fd == -21 { fail "this is a folder" }
+        ? fd < 0 {
+            "new file" -> note
+            done
+        }
+        * size < 1048576 {
+            +n = (0, fd, all[size..], 1048576 - size) -> linux.call
+            ? n < 0 { fail "this cannot be read" }
+            ? n == 0 { leave }
+            size + (n -> u64) -> size
+        }
+        +r = (3, fd) -> linux.call
+        ? size == 1048576 { fail "this file is too big, 1 MB is the most" }
+    }
+    save <- {
+        +fd = (2, name[0..], 0x241, 0x1A4) -> linux.call
+        ? fd < 0 {
+            "it cannot be written" -> note
+            done
+        }
+        +pos = 0
+        * pos < size {
+            +n = (1, fd, all[pos..size], size - pos) -> linux.call
+            ? n <= 0 {
+                "the disk is full" -> note
+                +r = (3, fd) -> linux.call
+                done
+            }
+            pos + (n -> u64) -> pos
+        }
+        +r = (3, fd) -> linux.call
+        false -> changed
+        "saved" -> note
+    }
+    is_changed -> yes:bool { changed -> yes }
+    say <- which:bool { which ? "not saved yet: Ctrl+S saves, Ctrl+Q again throws it away" ! "" -> note }
+
+    start_of <- pos:u64 -> s:u64 {
+        +p = pos
+        * p > 0 and all[p - 1] != '\n' { p - 1 -> p }
+        p -> s
+    }
+    end_of <- pos:u64 -> e:u64 {
+        +p = pos
+        * p < size and all[p] != '\n' { p + 1 -> p }
+        p -> e
+    }
+    // One letter on, or back: some have several bytes
+    after <- pos:u64 -> n:u64 {
+        +p = pos < size ? pos + 1 ! size
+        * p < size and all[p] & 0xC0 == 0x80 { p + 1 -> p }
+        p -> n
+    }
+    before <- pos:u64 -> n:u64 {
+        +p = pos > 0 ? pos - 1 ! 0
+        * p > 0 and all[p] & 0xC0 == 0x80 { p - 1 -> p }
+        p -> n
+    }
+    // Column of a place, tabs go to the next multiple of 4
+    column <- pos:u64 -> c:u64 {
+        +p = pos -> start_of
+        +n = 0
+        * p < pos {
+            all[p] == '\t' ? n / 4 * 4 + 4 ! n + 1 -> n
+            p -> after -> p
+        }
+        n -> c
+    }
+    at_column <- (from:u64, c:u64) -> pos:u64 {
+        +p = from
+        +n = 0
+        * p < size and all[p] != '\n' and n < c {
+            all[p] == '\t' ? n / 4 * 4 + 4 ! n + 1 -> n
+            p -> after -> p
+        }
+        p -> pos
+    }
+    go <- pos:u64 {
+        pos -> at
+        at -> column -> wish
+    }
+    line_down <- {
+        +e = at -> end_of
+        ? e < size { (e + 1, wish) -> at_column -> at }
+    }
+    line_up <- {
+        +s = at -> start_of
+        ? s > 0 { ((s - 1) -> start_of, wish) -> at_column -> at }
+    }
+
+    insert <- text {
+        ? size + text.length > 1048576 {
+            "the text is too big" -> note
+            done
+        }
+        all[at..size] -> all[at + text.length..]
+        text -> all[at..]
+        size + text.length -> size
+        at + text.length -> go
+        true -> changed
+    }
+    remove <- (from:u64, to:u64) {
+        ? to <= from { done }
+        all[to..size] -> all[from..]
+        size - (to - from) -> size
+        from -> go
+        true -> changed
+    }
+    // A new line starts below the last one, not at the edge.
+    new_line <- {
+        +s = at -> start_of
+        +n = 0
+        * s + n < at and n < 60 and (all[s + n] == ' ' or all[s + n] == '\t') { n + 1 -> n }
+        +spaces:u8[64] = '\n'
+        all[s..s + n] -> spaces[1..]
+        spaces[0..n + 1] -> insert
+    }
+    cut <- {
+        +s = at -> start_of
+        +e = at -> end_of
+        +to = e < size ? e + 1 ! e
+        ? to - s > 4096 { done }
+        all[s..to] -> kept[0..]
+        to - s -> kept_size
+        (s, to) -> remove
+    }
+    copy_line <- {
+        +s = at -> start_of
+        +e = at -> end_of
+        +to = e < size ? e + 1 ! e
+        ? to - s > 4096 { done }
+        all[s..to] -> kept[0..]
+        to - s -> kept_size
+        "line copied" -> note
+    }
+    paste <- { kept[0..kept_size] -> insert }
+    search <- {
+        ? wanted_size == 0 { done }
+        +hit = (all[at..size], wanted[0..wanted_size]) -> find_after ! 0xFFFFFFFF
+        ? hit == 0xFFFFFFFF { ((all[0..size], wanted[0..wanted_size]) -> find ! 0xFFFFFFFF) -> hit } ! { hit + at -> hit }
+        ? hit == 0xFFFFFFFF { "not found" -> note } ! { hit -> go }
+    }
+    set_wanted <- text {
+        ? text.length <= 100 {
+            text -> wanted[0..]
+            text.length -> wanted_size
+        }
+    }
+
+    draw <- {
+        +wide = console.columns
+        +rows = console.rows - 2
+        // Keep the cursor on the screen
+        ? at < top { at -> start_of -> top }
+        +lines = 0
+        +p = top
+        * p < at {
+            ? all[p] == '\n' { lines + 1 -> lines }
+            p + 1 -> p
+        }
+        * lines >= rows {
+            top -> end_of -> top
+            top + 1 -> top
+            lines - 1 -> lines
+        }
+        +c = at -> column
+        ? c < side { c -> side }
+        ? c >= side + wide { c - wide + 1 -> side }
+
+        "\x1b[?25l\x1b[H\x1b[7m " -> console
+        name[0..name_size] -> console
+        changed ? " *" ! "" -> console
+        "\x1b[K" -> console
+        +row = 1
+        *i : at { ? all[i] == '\n' { row + 1 -> row } }
+        *i : wide - (name_size + (changed ? 3 ! 1) > wide ? wide ! name_size + (changed ? 3 ! 1)) { " " -> console }
+        (wide > 16 ? wide - 16 ! 0, 0) -> console.go
+        row -> console.number
+        " : " -> console
+        c + 1 -> console.number
+        "\x1b[0m" -> console
+        top -> p
+        *y : rows {
+            (0, y + 1) -> console.go
+            +n = 0
+            * p < size and all[p] != '\n' {
+                +next_one = p -> after
+                ? all[p] == '\t' {
+                    * {
+                        ? n >= side and n < side + wide { " " -> console }
+                        n + 1 -> n
+                        ? n % 4 == 0 { leave }
+                    }
+                }
+                ! {
+                    ? n >= side and n < side + wide { ? all[p] < 32 { "\x1b[7m?\x1b[0m" -> console } ! { all[p..next_one] -> console } }
+                    n + 1 -> n
+                }
+                next_one -> p
+            }
+            ? n < side + wide { "\x1b[K" -> console }
+            ? p < size { p + 1 -> p } ! { size + 1 -> p }
+            ? p > size {
+                size -> p
+                *z : y + 1..rows {
+                    (0, z + 1) -> console.go
+                    "\x1b[K" -> console
+                }
+                leave
+            }
+        }
+        (0, rows + 1) -> console.go
+        "\x1b[2m" -> console
+        note == "" ? " Ctrl+S save   Ctrl+Q quit   Ctrl+F find   Ctrl+G again   Ctrl+X cut   Ctrl+C copy   Ctrl+V paste" ! note -> status
+        "\x1b[K\x1b[0m" -> console
+        (c - side, lines + 1) -> console.go
+        "\x1b[?25h" -> console
+        -> console.show
+        "" -> note
+    }
+    status <- text { text[0..(text.length < console.columns ? text.length ! console.columns - 1)] -> console }
+
+    click <- (x:u64, y:u64) {
+        ? y == 0 or y > console.rows - 2 { done }
+        +p = top
+        *i : y - 1 {
+            p -> end_of -> p
+            ? p == size { leave }
+            p + 1 -> p
+        }
+        (p, x + side) -> at_column -> go
+    }
+    key <- k:u32 {
+        ? k == up { -> line_up }
+        ! ? k == down { -> line_down }
+        ! ? k == left_key { at -> before -> go }
+        ! ? k == right_key { at -> after -> go }
+        ! ? k == home { at -> start_of -> go }
+        ! ? k == end_key { at -> end_of -> go }
+        ! ? k == page_up { *i : console.rows - 3 { -> line_up } }
+        ! ? k == page_down { *i : console.rows - 3 { -> line_down } }
+        ! ? k == delete_key { (at, at -> after) -> remove }
+        ! ? k == '\b' { (at -> before, at) -> remove }
+        ! ? k == '\n' { -> new_line }
+        ! ? k == '\t' { "    " -> insert }
+        ! ? k == clicked { (console.click_x, console.click_y) -> click }
+        ! ? k == 24 { -> cut }
+        ! ? k == 3 { -> copy_line }
+        ! ? k == 22 { -> paste }
+        ! ? k == 7 { -> search }
+        ! ? k == 19 { -> save }
+        ! ? k >= 32 and k < 0x110000 {
+            +b:u8[4] = 0
+            ? k < 0x80 {
+                k -> u8 -> b[0]
+                b[0..1] -> insert
+            }
+            ! ? k < 0x800 {
+                0xC0 | k >> 6 -> u8 -> b[0]
+                0x80 | k & 63 -> u8 -> b[1]
+                b[0..2] -> insert
+            }
+            ! {
+                0xE0 | k >> 12 & 15 -> u8 -> b[0]
+                0x80 | k >> 6 & 63 -> u8 -> b[1]
+                0x80 | k & 63 -> u8 -> b[2]
+                b[0..3] -> insert
+            }
+        }
+    }
+}
+
+find_after <- (text, part:text) -> at:u64 {
+    ? text.length == 0 { fail "it is not in there" }
+    ((text[1..], part) -> find) + 1 -> at
+}
+
+// One line of input at the bottom
+#Question(console) {
+    +line:u8[100] = 0
+    +used:u64 = 0
+    <- what:text -> t:text {
+        0 -> used
+        * {
+            (0, console.rows - 1) -> console.go
+            "\x1b[7m" -> console
+            what -> console
+            line[0..used] -> console
+            " \x1b[0m\x1b[K" -> console
+            -> console.show
+            +k = console.key
+            ? k == '\n' { leave }
+            ? k == 0x1B {
+                0 -> used
+                leave
+            }
+            ? k == '\b' { ? used > 0 { used - 1 -> used } }
+            ! ? k >= 32 and k < 0x7F and used < 100 {
+                k -> u8 -> line[used]
+                used + 1 -> used
+            }
+        }
+        line[0..used] -> t
+    }
+}
+
+#Main(linux) {
+    +console = Console(linux)
+    +editor = Editor(linux, console)
+    +question = Question(console)
+    ? linux.count != 1 {
+        "edit FILE\n" -> console
+        -> console.show
+        !! 2
+    }
+    linux.args[0] -> editor.open ! why {
+        why -> console
+        "\n" -> console
+        -> console.show
+        !! 1
+    }
+    -> console.start
+    +sure = false
+    * {
+        -> console.measure
+        -> editor.draw
+        +k = console.key ! { leave }
+        ? k == 17 {
+            ? sure or not editor.is_changed { leave }
+            true -> sure
+            true -> editor.say
+            next
+        }
+        false -> sure
+        ? k == 6 {
+            +what = "find: " -> question ! { next }
+            what -> editor.set_wanted
+            -> editor.search
+            next
+        }
+        k -> editor.key
+    }
+    -> console.stop
+}

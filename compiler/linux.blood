@@ -25,6 +25,9 @@ define internal void @coal.stop(ptr %where, i64 %len) noinline cold nounwind {
   unreachable
 }
 
+; Whether a place is being created where another one may have been before.
+@coal.dirty = internal global i8 0
+
 @coal.newline = private constant [1 x i8] c"\0A"
 
 ; A failure nobody caught: where, why, and the end.

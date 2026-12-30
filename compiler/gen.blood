@@ -10,6 +10,9 @@ struct Cg {
     /// Per blueprint: IR field types, what it remembers, and the first field of its queue.
     fields: Vec<Vec<str>> = []
     state: Vec<Vec<Kept>> = []
+    /// Bytes and number of the big things #Main creates.
+    big: u64 = 0
+    bigs: u64 = 0
     queue_at: Vec<u64> = []
     /// Whether a plain `->` to it may leave something on the way: 0 unknown, 1 no, 2 yes.
     leaks: Vec<u64> = []
@@ -514,9 +517,36 @@ fn Cg.made_by(mut g: Cg, f: Fx, node: u64) -> u64 fails { Bad } {
     b
 }
 
+/// Bytes something takes, roughly.
+fn Cg.weight(g: Cg, k: Kept) -> u64 {
+    let one: u64 = match k.ty {
+        .Place(b) | .Group(b) => {
+            let sum: u64 = 0
+            for s in g.state[b] { sum += g.weight(s) }
+            sum
+        },
+        .Int(bits) | .Sig(bits) => bits / 8,
+        .Bool => 1,
+        _ => 16,
+    }
+    if k.count > 0 { one * k.count } else { one }
+}
+
 /// Room for something new: in the place being created, or in this function.
 fn Cg.ground(mut g: Cg, mut f: Fx, k: Kept) -> str {
     let ty = g.kept_ty(k)
+    // What #Main creates outside of loops exists exactly once. If it is big it gets memory that Linux hands
+    // out as zeros, page by page, and only when somebody uses it.
+    if g.linux && f.root && f.depth == 1 && f.loops.len() == 0 {
+        let size = g.weight(k)
+        if size >= 16384 && g.big + size < 0x40000000 {
+            g.big += size
+            g.bigs += 1
+            g.data.push("@big.${g.bigs} = internal global $ty zeroinitializer, align 16\n")
+            f.put("store i8 0, ptr @coal.dirty")
+            return "@big.${g.bigs}"
+        }
+    }
     if f.state_of is .Some(b) && f.depth == 1 {
         let at = g.fields[b].len()
         g.fields[b].push(ty)
@@ -594,12 +624,29 @@ fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     if ty is .Text && !x.fixed { bad<()>(pos, "$name can only remember text that never changes, copy it into an array: text -> line[0..]")? }
     let slot = g.ground(mut f, Kept { name: name.clone(), ty, count })
     if counted {
-        // Every item starts with the same value.
+        // Every item starts with the same value. Many zeros are only written where there can be something else.
+        let zero = x.a == "0" || x.a == "false"
+        let clean = ""
+        if zero && g.linux && g.weight(Kept { name: name.clone(), ty, count }) >= 4096 {
+            clean = f.label("clean")
+            let dirt = f.label("dirt")
+            let place = f.let("ptrtoint ptr $slot to i64")
+            let fixed = f.let("icmp ult i64 $place, 2147483648")
+            let used = f.let("load i8, ptr @coal.dirty")
+            let fresh = f.let("icmp eq i8 $used, 0")
+            let both_so = f.let("and i1 $fixed, $fresh")
+            f.put("br i1 $both_so, label %$clean, label %$dirt")
+            f.start(dirt)
+        }
         let (i, next, past) = f.count_to("0", "$count")
         let at = f.let("getelementptr inbounds [$count x ${mem_ty(ty)}], ptr $slot, i64 0, i64 $i")
         f.store(x, at)
         f.jump(next)
         f.start(past)
+        if clean != "" {
+            f.jump(clean)
+            f.start(clean)
+        }
         if g.linux { g.calls.push((f.name.clone(), "memset")) }
         f.scope.push(Local { name, role: .Array, ty, a: slot, count, depth })
         return
@@ -654,6 +701,8 @@ fn Cg.join_group(mut g: Cg, mut f: Fx, node: u64, i: u64, pos: u64) -> Val fails
     let reason = g.record("$name is full, it has room for $count")
     g.failed(mut f, reason, pos)?
     f.start(found)
+    // Somebody may have been in this seat before.
+    if g.linux { f.put("store i8 1, ptr @coal.dirty") }
     let local = g.make(mut f, name, node, ptr, b)?
     if local.owns.is_some() || local.opened != "" { bad<()>(pos, "hardware and files have one owner, so nobody in a group can have them")? }
     for u in local.uses {
