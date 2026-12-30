@@ -2,7 +2,7 @@
 namespace coal
 
 @derive(Copy, Eq, Show)
-pub enum Tok { Name, Num, Text, Sym, End }
+pub enum Tok { Name, Num, Dec, Text, Sym, End }
 
 pub struct Token {
     pub kind: Tok
@@ -33,6 +33,12 @@ priv fn digit_value(c: u8) -> u64 {
     99
 }
 
+/// Whether an exponent like `e10` or `e-3` starts at `i`.
+priv fn exponent(src: str, i: u64) -> bool {
+    if i + 1 >= src.len() || src.byte(i) != 'e' { return false }
+    is_digit(src.byte(i + 1)) || (src.byte(i + 1) == '-' && i + 2 < src.len() && is_digit(src.byte(i + 2)))
+}
+
 /// The character an escape like `\n` stands for.
 priv fn escaped(e: u8) -> Option<str> {
     if e == 'n' { return .Some("\n") }
@@ -46,14 +52,65 @@ priv fn escaped(e: u8) -> Option<str> {
     .None
 }
 
+/// One piece of a text, up to its " or to a \( with a value behind it. Answers whether a value follows.
+priv fn text_piece(src: str, mut i: u64, start: u64, first: bool, mut out: Vec<Token>) -> bool fails { Bad } {
+    let n = src.len()
+    let text = ""
+    let from = i
+    let open = false
+    while true {
+        if i >= n || src.byte(i) == '\n' { fail Bad { pos: start, msg: "this text never ends, a \" is missing" } }
+        let q = src.byte(i)
+        if q == '"' { break }
+        if q != '\\' {
+            i += 1
+            continue
+        }
+        text.push(src[from..i])
+        let e: u8 = if i + 1 < n { src.byte(i + 1) } else { ' ' }
+        if e == '(' {
+            open = true
+            from = i
+            break
+        }
+        if e == 'x' {
+            let hi: u64 = if i + 2 < n { digit_value(src.byte(i + 2)) } else { 99 }
+            let lo: u64 = if i + 3 < n { digit_value(src.byte(i + 3)) } else { 99 }
+            if hi > 7 || lo > 15 { fail Bad { pos: i, msg: "\\x needs two digits from 00 to 7F, bigger bytes go into a list like [0xE5]" } }
+            let one: Vec<u8> = [(hi * 16 + lo).to_u8()]
+            text.push(std.text.from_utf8_lossy(one))
+            i += 4
+            from = i
+            continue
+        }
+        if escaped(e) is .Some(c) { text.push(c) }
+        else { fail Bad { pos: i, msg: "only \\n \\t \\b \\f \\0 \\\" \\' \\\\ \\x1B and \\(value) are known here" } }
+        i += 2
+        from = i
+    }
+    text.push(src[from..i])
+    out.push(Token { kind: .Text, text, num: 0, pos: start, first })
+    if open {
+        out.push(Token { kind: .Sym, text: "\\(", num: 0, pos: i, first: false })
+        i += 2
+    } else {
+        i += 1
+    }
+    open
+}
+
 pub fn lex(src: str) -> Vec<Token> fails { Bad } {
     let out: Vec<Token> = []
+    // For every value inside a text: how many ( are open in it, and where its text began
+    let inside: Vec<u64> = []
+    let quotes: Vec<u64> = []
     let i: u64 = 0
     let first = true
     let n = src.len()
     while i < n {
         let c = src.byte(i)
         if c == '\n' {
+            if quotes.len() > 0 { fail Bad { pos: quotes[quotes.len() - 1], msg: "this text never ends, a \" is missing" } }
             first = true
             i += 1
             continue
@@ -78,55 +135,62 @@ pub fn lex(src: str) -> Vec<Token> fails { Bad } {
             }
             let digits = i
             let num: u64 = 0
+            let huge = false
             while i < n && is_name(src.byte(i)) {
                 if src.byte(i) == '_' && i > digits {
                     // 1_000_000 reads easier than 1000000.
                     i += 1
                     continue
                 }
+                if base == 10 && exponent(src, i) { break }
                 let d = digit_value(src.byte(i))
                 if d >= base { fail Bad { pos: i, msg: "this is not a digit" } }
-                if num > (std.u64.MAX - d) / base { fail Bad { pos: start, msg: "this number does not fit in 64 bits" } }
-                num = num * base + d
+                if num > (std.u64.MAX - d) / base { huge = true }
+                num = num.wrapping_mul(base).wrapping_add(d)
                 i += 1
             }
             if i == digits { fail Bad { pos: start, msg: "digits are missing here" } }
+            // 1.5, 2e10 and 1.5e-3 are decimal numbers, 1..5 is not.
+            if base == 10 && i + 1 < n && ((src.byte(i) == '.' && is_digit(src.byte(i + 1))) || exponent(src, i)) {
+                if src.byte(i) == '.' {
+                    i += 1
+                    while i < n && (is_digit(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+                }
+                if exponent(src, i) {
+                    i += 2
+                    while i < n && is_digit(src.byte(i)) { i += 1 }
+                }
+                if i < n && is_name(src.byte(i)) { fail Bad { pos: i, msg: "this is not a digit" } }
+                let shown = src[start..i].clone().replace("_", "").clone()
+                let value = std.num.parse_f64(shown) catch { _ => fail Bad { pos: start, msg: "this is not a number" } }
+                if value.to_bits() << 1 >= 0xFFE0_0000_0000_0000 { fail Bad { pos: start, msg: "this number is too big for an f64" } }
+                out.push(Token { kind: .Dec, text: shown, num: value.to_bits(), pos: start, first })
+                first = false
+                continue
+            }
+            if huge { fail Bad { pos: start, msg: "this number does not fit in 64 bits" } }
             out.push(Token { kind: .Num, text: src[start..i].clone(), num, pos: start, first })
         } else if is_name(c) {
             while i < n && is_name(src.byte(i)) { i += 1 }
             out.push(Token { kind: .Name, text: src[start..i].clone(), num: 0, pos: start, first })
         } else if c == '"' {
             i += 1
-            let text = ""
-            let from = i
-            while true {
-                if i >= n || src.byte(i) == '\n' { fail Bad { pos: start, msg: "this text never ends, a \" is missing" } }
-                let q = src.byte(i)
-                if q == '"' { break }
-                if q == '\\' {
-                    text.push(src[from..i])
-                    let e: u8 = if i + 1 < n { src.byte(i + 1) } else { ' ' }
-                    if e == 'x' {
-                        let hi: u64 = if i + 2 < n { digit_value(src.byte(i + 2)) } else { 99 }
-                        let lo: u64 = if i + 3 < n { digit_value(src.byte(i + 3)) } else { 99 }
-                        if hi > 7 || lo > 15 { fail Bad { pos: i, msg: "\\x needs two digits from 00 to 7F, bigger bytes go into a list like [0xE5]" } }
-                        let one: Vec<u8> = [(hi * 16 + lo).to_u8()]
-                        text.push(std.text.from_utf8_lossy(one))
-                        i += 4
-                        from = i
-                        continue
-                    }
-                    if escaped(e) is .Some(c) { text.push(c) }
-                    else { fail Bad { pos: i, msg: "only \\n \\t \\b \\f \\0 \\\" \\' and \\\\ are known here" } }
-                    i += 2
-                    from = i
-                } else {
-                    i += 1
-                }
+            inside.push(0)
+            quotes.push(start)
+            let open = text_piece(src, mut i, start, first, mut out)?
+            if !open {
+                let _ = inside.pop() ?? 0
+                let _ = quotes.pop() ?? 0
             }
-            text.push(src[from..i])
+        } else if inside.len() > 0 && c == ')' && inside[inside.len() - 1] == 0 {
+            // The value inside a text ends, and the text goes on.
+            out.push(Token { kind: .Sym, text: "\\)", num: 0, pos: start, first: false })
             i += 1
-            out.push(Token { kind: .Text, text, num: 0, pos: start, first })
+            let open = text_piece(src, mut i, quotes[quotes.len() - 1], false, mut out)?
+            if !open {
+                let _ = inside.pop() ?? 0
+                let _ = quotes.pop() ?? 0
+            }
         } else if c == '\'' {
             // One character is just its number: 'a' is 97.
             let num: u64 = 0
@@ -153,6 +217,11 @@ pub fn lex(src: str) -> Vec<Token> fails { Bad } {
             }
             if sym == "" { fail Bad { pos: i, msg: "this symbol is not part of the language" } }
             i += sym.len()
+            if inside.len() > 0 {
+                let k = inside.len() - 1
+                if sym == "(" { inside[k] += 1 }
+                if sym == ")" { inside[k] -= 1 }
+            }
             out.push(Token { kind: .Sym, text: sym, num: 0, pos: start, first })
         }
         first = false

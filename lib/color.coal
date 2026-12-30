@@ -1,0 +1,38 @@
+// Colors for the terminal: "\(c.red)no\(c.plain)\n" -> out. They are empty when nobody would see them,
+// like in a file, or when NO_COLOR is set.
+#Colors(linux) {
+    +asked = false
+    +on = false
+
+    look <- {
+        ? asked { done }
+        true -> asked
+        +box:u8[64] = 0
+        ((16, 1, 0x5401, box[0..]) -> linux.call) == 0 -> on
+        *i : linux.env_count {
+            +v = linux.env[i]
+            ? v.length > 9 { ? v[0..9] == "NO_COLOR=" { false -> on } }
+        }
+    }
+    // For options like --color=always
+    force <- yes:bool {
+        true -> asked
+        yes -> on
+    }
+    pick <- text -> t:text {
+        -> look
+        on ? text ! "" -> t
+    }
+    plain -> t:text { "\x1b[0m" -> pick -> t }
+    bold -> t:text { "\x1b[1m" -> pick -> t }
+    dim -> t:text { "\x1b[2m" -> pick -> t }
+    line -> t:text { "\x1b[4m" -> pick -> t }
+    black -> t:text { "\x1b[30m" -> pick -> t }
+    red -> t:text { "\x1b[31m" -> pick -> t }
+    green -> t:text { "\x1b[32m" -> pick -> t }
+    yellow -> t:text { "\x1b[33m" -> pick -> t }
+    blue -> t:text { "\x1b[34m" -> pick -> t }
+    pink -> t:text { "\x1b[35m" -> pick -> t }
+    cyan -> t:text { "\x1b[36m" -> pick -> t }
+    white -> t:text { "\x1b[37m" -> pick -> t }
+}

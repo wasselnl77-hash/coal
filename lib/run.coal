@@ -1,0 +1,120 @@
+// Starts other programs: "ls" -> run, "-l" -> run, then run.go is what it answered (0 is good).
+// To read what it says: -> run.start, then * run.next { run.piece -> ... }, then run.wait.
+#Run(linux) {
+    +bytes:u8[16384] = 0
+    +used:u64 = 0
+    +words:u64[256] = 0
+    +count:u64 = 0
+    +vars:u64[1024] = 0
+    +path:u8[1024] = 0
+    +ends:u8[8] = 0
+    +status:u8[8] = 0
+    +from:u64 = 0
+    +id:u64 = 0
+    +said:u8[4096] = 0
+    +got:u64 = 0
+
+    // The program first, then what stands behind it
+    <- text {
+        ? count == 255 or used + text.length + 1 > 16384 { fail "this is too much for one program" }
+        bytes[used..].address -> words[count]
+        text -> bytes[used..]
+        0 -> bytes[used + text.length]
+        used + text.length + 1 -> used
+        count + 1 -> count
+        0 -> words[count]
+    }
+    clear <- {
+        0 -> used
+        0 -> count
+    }
+    can_run <- length:u64 -> yes:bool {
+        0 -> path[length]
+        ((21, path[0..], 1) -> linux.call) == 0 -> yes
+    }
+    // Looks for the program where the shell would
+    look <- {
+        ? count == 0 { fail "there is no program to start" }
+        +end = 0
+        +slash = false
+        * bytes[end] != 0 {
+            ? bytes[end] == '/' { true -> slash }
+            end + 1 -> end
+        }
+        ? end == 0 or end > 900 { fail "there is no such program" }
+        ? slash {
+            bytes[0..end] -> path[0..]
+            ? end -> can_run { done }
+            fail "there is no such program"
+        }
+        *i : linux.env_count {
+            +v = linux.env[i]
+            ? v.length < 5 { next }
+            ? v[0..5] != "PATH=" { next }
+            +a = 5
+            * a < v.length {
+                +b = a
+                * b < v.length and v[b] != ':' { b + 1 -> b }
+                ? b > a and b - a + end < 1000 {
+                    v[a..b] -> path[0..]
+                    '/' -> path[b - a]
+                    bytes[0..end] -> path[b - a + 1..]
+                    ? (b - a + 1 + end) -> can_run { done }
+                }
+                b + 1 -> a
+            }
+        }
+        fail "there is no such program"
+    }
+    begin <- listen:bool {
+        ? id != 0 { fail "the last program is still running, wait for it first" }
+        -> look
+        +n = linux.env_count < 1023 ? linux.env_count ! 1023
+        *i : n { linux.env[i].address -> vars[i] }
+        0 -> vars[n]
+        ? listen { ? ((293, ends[0..], 0x80000) -> linux.call) < 0 { fail "there is no way to listen to it" } }
+        +child = (57, 0) -> linux.call
+        ? child < 0 { fail "no program can be started now" }
+        ? child == 0 {
+            // From here on this is the new program, until it is replaced.
+            ? listen { +heard = (33, ends[4], 1) -> linux.call }
+            +r = (59, path[0..], words, vars) -> linux.call
+            * { (231, 127) -> linux.call -> r }
+        }
+        child -> u64 -> id
+        ? listen {
+            +closed = (3, ends[4]) -> linux.call
+            ends[0] -> from
+        }
+    }
+    // Waits until it is done and answers its status
+    wait -> r:u64 {
+        ? id == 0 { fail "no program is running" }
+        ? from != 0 {
+            +closed = (3, from) -> linux.call
+            0 -> from
+        }
+        * {
+            +w = (61, id, status[0..], 0, 0) -> linux.call
+            ? w != -4 { leave }
+        }
+        0 -> id
+        (status[0] & 127) != 0 ? 128 + (status[0] & 127) ! status[1] -> r
+    }
+    go -> r:u64 {
+        false -> begin
+        wait -> r
+    }
+    start <- { true -> begin }
+    next -> more:bool {
+        ? from == 0 { fail "start it first" }
+        * {
+            +n = (0, from, said[0..], 4096) -> linux.call
+            ? n == -4 { next }
+            n > 0 ? (n -> u64) ! 0 -> got
+            leave
+        }
+        got > 0 -> more
+    }
+    piece -> t:text { said[0..got] -> t }
+}

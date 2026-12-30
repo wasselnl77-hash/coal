@@ -18,7 +18,7 @@ os/build.sh stick.img     # an image for a USB stick or a disk
 | Files | FAT32, so other systems can read the stick |
 | Network | Intel cards (e1000, e1000e): DHCP, DNS, TCP, UDP, ping |
 | USB | xHCI: sticks, keyboards, mice, plugged in and out while it runs |
-| Programs | static Linux programs for x86-64, each in memory of its own. `programs/` has seven, written in Coal |
+| Programs | static Linux programs for x86-64, each in memory of its own. `programs/` has some, written in Coal |
 
 ## Keys
 

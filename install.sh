@@ -8,6 +8,15 @@ while [ $# -gt 0 ]; do case $1 in
 to=${prefix:?}/share/coal
 # Only a folder this script made is ever emptied.
 if [ -e "$to" ] && [ ! -e "$to/.made-by-coal" ]; then echo "$to is there already and not from this installer, so I leave it alone"; exit 1; fi
+link=$prefix/bin/coal
+ours() { [ -L "$link" ] && [ "$(readlink "$link")" = "$here/bin/coal" ]; }
+if [ -n "$remove" ] && [ ! -e "$to" ] && ours; then rm "$link"; echo "the coal command is gone from $prefix"; exit; fi
+if [ -z "$remove" ] && [ ! -x "$here/toolchain/bin/clang" ] && [ -s "$here/toolchain/box" ] && ! command -v clang-19 > /dev/null; then
+    # No Clang out here, but a distrobox that has it: only the command is needed, everything stays where it is.
+    if [ -e "$link" ] && ! ours; then echo "$link is there already and not from this installer, so I leave it alone"; exit 1; fi
+    mkdir -p "$prefix/bin"; ln -sfn "$here/bin/coal" "$link"
+    echo "coal works in every terminal now, building happens in the distrobox $(cat "$here/toolchain/box")"; exit
+fi
 if [ -n "$remove" ]; then
     [ -e "$to" ] || { echo "Coal is not installed in $prefix"; exit 1; }
     rm -r "${to:?}"; [ -L "$prefix/bin/coal" ] && rm "$prefix/bin/coal"; echo "Coal is gone from $prefix"; exit

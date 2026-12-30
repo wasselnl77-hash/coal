@@ -13,6 +13,8 @@ struct Cg {
     /// Bytes and number of the big things #Main creates.
     big: u64 = 0
     bigs: u64 = 0
+    /// The statement being written, for messages.
+    at: u64 = 0
     queue_at: Vec<u64> = []
     /// Whether a plain `->` to it may leave something on the way: 0 unknown, 1 no, 2 yes.
     leaks: Vec<u64> = []
@@ -69,6 +71,7 @@ fn Cg.show_ty(g: Cg, t: Ty) -> str {
         .Lit => "a number",
         .Int(bits) => "u$bits",
         .Sig(bits) => "i$bits",
+        .Float => "f64",
         .Bool => "true or false",
         .Text => "text",
         .Port => "a port",
@@ -125,6 +128,7 @@ fn Cg.type_named(mut g: Cg, name: str, size: Option<u64>, me: Option<u64>, pos: 
     if name == "clock" { found = .Some(.Clock) }
     if name == "random" { found = .Some(.Random) }
     if found is .Some(t) {
+        if t is .Float && !g.linux { bad<()>(pos, "f64 is only for Linux programs, a kernel leaves that part of the processor alone")? }
         if size.is_some() { bad<()>(pos, "$name has no size of its own")? }
         return t
     }
@@ -224,7 +228,7 @@ fn Cg.take_in(mut g: Cg, mut f: Fx, inputs: Vec<Param>, me: Option<u64>) -> str 
     for k in 0..inputs.len() {
         let p = inputs[k].clone()
         let ty = g.param_ty(p, me)?
-        if !(ty is .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(p.pos, "numbers, true or false and text can be sent, ${g.show_ty(ty)} cannot")? }
+        if !(ty is .Int(_) | .Sig(_) | .Float | .Bool | .Text) { bad<()>(p.pos, "numbers, true or false and text can be sent, ${g.show_ty(ty)} cannot")? }
         if f.find(p.name).is_some() { bad<()>(p.pos, "${p.name} already exists here")? }
         if params != "" { params.push(", ") }
         params.push("${ir_ty(ty)} %in$k")
@@ -237,7 +241,7 @@ fn Cg.take_in(mut g: Cg, mut f: Fx, inputs: Vec<Param>, me: Option<u64>) -> str 
 fn Cg.expect_answer(mut g: Cg, mut f: Fx, output: Option<Param>, me: Option<u64>) fails { Bad } {
     let .Some(p) = output else { return }
     let ty = g.param_ty(p, me)?
-    if !(ty is .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(p.pos, "an answer is a number, true or false, or text")? }
+    if !(ty is .Int(_) | .Sig(_) | .Float | .Bool | .Text) { bad<()>(p.pos, "an answer is a number, true or false, or text")? }
     if f.find(p.name).is_some() { bad<()>(p.pos, "${p.name} already exists here")? }
     let slot = f.slot(mem_ty(ty))
     f.scope.push(Local { name: p.name.clone(), role: .Answer, ty, a: slot.clone() })
@@ -265,7 +269,7 @@ fn Cg.calc(mut g: Cg, c: u64, pos: u64) -> Called fails { Bad } {
         let v = g.expr_for(mut f, body, wanted)?
         let ty: Ty = if v.ty is .Lit { if v.neg { .Sig(64) } else { .Int(64) } } else { v.ty }
         if output.is_some() { ty = wanted }
-        if !(ty is .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(at, "a calculation gives back a number, true or false, or text")? }
+        if !(ty is .Int(_) | .Sig(_) | .Float | .Bool | .Text) { bad<()>(at, "a calculation gives back a number, true or false, or text")? }
         let x = g.fit(mut f, v, ty, g.ast.nodes[body].pos)?
         let slot = f.slot(mem_ty(ty))
         f.store(x, slot)
@@ -527,33 +531,80 @@ fn Cg.weight(g: Cg, k: Kept) -> u64 {
         },
         .Int(bits) | .Sig(bits) => bits / 8,
         .Bool => 1,
+        .Float => 8,
         _ => 16,
     }
     if k.count > 0 { one * k.count } else { one }
 }
 
 /// Room for something new: in the place being created, or in this function.
-fn Cg.ground(mut g: Cg, mut f: Fx, k: Kept) -> str {
+fn Cg.ground(mut g: Cg, mut f: Fx, k: Kept) -> str fails { Bad } {
     let ty = g.kept_ty(k)
-    // What #Main creates outside of loops exists exactly once. If it is big it gets memory that Linux hands
-    // out as zeros, page by page, and only when somebody uses it.
-    if g.linux && f.root && f.depth == 1 && f.loops.len() == 0 {
-        let size = g.weight(k)
-        if size >= 16384 && g.big + size < 0x40000000 {
-            g.big += size
-            g.bigs += 1
-            g.data.push("@big.${g.bigs} = internal global $ty zeroinitializer, align 16\n")
-            f.put("store i8 0, ptr @coal.dirty")
-            return "@big.${g.bigs}"
-        }
-    }
     if f.state_of is .Some(b) && f.depth == 1 {
         let at = g.fields[b].len()
         g.fields[b].push(ty)
         g.state[b].push(k.clone())
         return f.let("getelementptr inbounds %${g.ast.blueprints[b].name}, ptr %self, i32 0, i32 $at")
     }
+    // Big things never lie on the stack of a Linux program. No door leads back to itself, so there is only ever one
+    // of each, and it can have a fixed place. Linux hands that memory out as zeros, page by page, when it is used.
+    if g.linux {
+        let size = g.weight(k)
+        if size >= 16384 {
+            if g.big + size >= 0x40000000 { fail Bad { pos: g.at, msg: "with ${k.name} this program needs more than 1 GB at once" } }
+            g.big += size
+            g.bigs += 1
+            g.data.push("@big.${g.bigs} = internal global $ty zeroinitializer, align 16\n")
+            // What #Main creates outside of loops is created once, everything else may find old things there.
+            f.put("store i8 ${if f.root && f.loops.len() == 0 { "0" } else { "1" }}, ptr @coal.dirty")
+            return "@big.${g.bigs}"
+        }
+    }
     f.slot(ty)
+}
+
+/// The deepest block that owns something the value `n` uses, and whether all of it is known.
+fn Cg.reach(g: Cg, f: Fx, n: u64) -> u64 {
+    let deep: u64 = 0
+    let todo: Vec<u64> = [n]
+    while todo.len() > 0 {
+        let k = todo.pop() ?? 0
+        for kid in g.ast.nodes[k].kids { todo.push(kid) }
+        if g.ast.nodes[k].kind is .Name | .To && f.find(g.ast.nodes[k].text) is .Some(i) {
+            let d = if f.scope[i].ty is .Text && f.scope[i].role is .Value | .Var { f.scope[i].deep } else { f.scope[i].depth }
+            if d > deep { deep = d }
+        }
+    }
+    deep
+}
+
+/// What is sent to the text variable `name` in its block: whether something may not be text from the program,
+/// and whether something may lie in this function's own memory.
+fn Cg.text_life(g: Cg, f: Fx, name: str) -> (bool, bool) {
+    let loose = false
+    let local = false
+    let todo = f.here.clone()
+    while todo.len() > 0 {
+        let k = todo.pop() ?? 0
+        for kid in g.ast.nodes[k].kids { todo.push(kid) }
+        if !(g.ast.nodes[k].kind is .Send) || g.ast.nodes[g.ast.nodes[k].kids[1]].text != name { continue }
+        let parts: Vec<u64> = [g.ast.nodes[k].kids[0]]
+        while parts.len() > 0 {
+            let p = parts.pop() ?? 0
+            for kid in g.ast.nodes[p].kids { parts.push(kid) }
+            if g.ast.nodes[p].kind is .Apply | .Slice | .Field { loose = true }
+            if !(g.ast.nodes[p].kind is .Name | .To) || g.ast.nodes[p].text == name { continue }
+            if f.find(g.ast.nodes[p].text) is .Some(i) {
+                loose = true
+                if f.scope[i].depth > 0 && f.scope[i].ty is .Text | .Place(_) | .Group(_) | .Int(8) { local = true }
+            } else if g.ast.nodes[p].full == "" && g.ast.nodes[p].kind is .Name {
+                // Created further down
+                loose = true
+                local = true
+            }
+        }
+    }
+    (loose, local)
 }
 
 fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
@@ -570,10 +621,11 @@ fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
         let b = g.made_by(f, kid)?
         // What it is made of has to be known before there can be room for it.
         let _ = g.creator(b, g.ast.nodes[kid].pos)?
-        let dest = g.ground(mut f, Kept { name: name.clone(), ty: .Place(b), count: 0 })
+        let dest = g.ground(mut f, Kept { name: name.clone(), ty: .Place(b), count: 0 })?
         let local = g.make(mut f, name, kid, dest, b)?
+        local.quiet = !g.holds_back(b, 0)?
         f.scope.push(move local)
-        if g.leaks_of(b)? { f.mark(name, true) }
+        if g.born_leaking(b, 0)? { f.mark(name, true) }
         return
     }
     let count: u64 = 0
@@ -596,7 +648,7 @@ fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
         if !counted { bad<()>(pos, "a group needs its room: +$name:$wanted[8]")? }
         let _ = g.creator(b, pos)?
         let whole = g.group_ty(b, count)
-        let dest = g.ground(mut f, Kept { name: name.clone(), ty: .Group(b), count })
+        let dest = g.ground(mut f, Kept { name: name.clone(), ty: .Group(b), count })?
         f.put("store i64 0, ptr $dest")
         let (i, next, past) = f.count_to("0", "$count")
         let at = f.let("getelementptr inbounds $whole, ptr $dest, i32 0, i32 1, i64 $i")
@@ -607,25 +659,34 @@ fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
         f.scope.push(Local { name, role: .Group, ty: .Group(b), a: dest, count, depth })
         return
     }
-    if !(ty is .Lit | .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(pos, "$name cannot be ${g.show_ty(ty)}")? }
+    if !(ty is .Lit | .Int(_) | .Sig(_) | .Float | .Bool | .Text) { bad<()>(pos, "$name cannot be ${g.show_ty(ty)}")? }
     if g.ast.nodes[kid].kind is .Nothing { bad<()>(pos, "expected = and what $name starts with")? }
     if g.ast.nodes[kid].kind is .List { return g.create_list(mut f, name, kid, ty, if counted { count } else { 0 }, depth, pos)? }
     if sized && !counted { bad<()>(pos, "[] counts the items of a list, like [1, 2, 3]")? }
     let v = g.expr_for(mut f, kid, ty)?
     if ty is .Lit { ty = if v.ty is .Lit { if v.neg { .Sig(64) } else { .Int(64) } } else { v.ty } }
-    if !(ty is .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(pos, "${g.show_ty(ty)} cannot be kept under a name")? }
+    if !(ty is .Int(_) | .Sig(_) | .Float | .Bool | .Text) { bad<()>(pos, "${g.show_ty(ty)} cannot be kept under a name")? }
     let x = g.fit(mut f, v, ty, pos)?
     if ty is .Text && !counted {
         if wanted == "" && !remembered {
-            f.scope.push(Local { name, role: .Value, ty, a: x.a.clone(), b: x.b.clone(), depth, local: x.local, fixed: x.fixed, far: x.far, why: x.why.clone() })
+            f.scope.push(Local { name, role: .Value, ty, a: x.a.clone(), b: x.b.clone(), depth, deep: g.reach(f, kid), local: x.local, fixed: x.fixed, far: x.far, why: x.why.clone() })
             return
+        }
+        if !remembered {
+            let (loose, local) = g.text_life(f, name)
+            if loose || !x.fixed {
+                let slot = g.ground(mut f, Kept { name: name.clone(), ty, count })?
+                f.store(x, slot)
+                f.scope.push(Local { name, role: .Var, ty, a: slot, depth, deep: depth, loose: true, local: local || x.local })
+                return
+            }
         }
     }
     if ty is .Text && !x.fixed { bad<()>(pos, "$name can only remember text that never changes, copy it into an array: text -> line[0..]")? }
-    let slot = g.ground(mut f, Kept { name: name.clone(), ty, count })
+    let slot = g.ground(mut f, Kept { name: name.clone(), ty, count })?
     if counted {
         // Every item starts with the same value. Many zeros are only written where there can be something else.
-        let zero = x.a == "0" || x.a == "false"
+        let zero = x.a == "0" || x.a == "false" || x.a == "0x0000000000000000"
         let clean = ""
         if zero && g.linux && g.weight(Kept { name: name.clone(), ty, count }) >= 4096 {
             clean = f.label("clean")
@@ -669,8 +730,8 @@ fn Cg.create_list(mut g: Cg, mut f: Fx, name: str, list: u64, wanted: Ty, room: 
         vals.push(v)
     }
     if ty is .Lit { ty = .Int(64) }
-    if !(ty is .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(pos, "a list cannot hold ${g.show_ty(ty)}")? }
-    let slot = g.ground(mut f, Kept { name: name.clone(), ty, count })
+    if !(ty is .Int(_) | .Sig(_) | .Float | .Bool | .Text) { bad<()>(pos, "a list cannot hold ${g.show_ty(ty)}")? }
+    let slot = g.ground(mut f, Kept { name: name.clone(), ty, count })?
     for i in 0..vals.len() {
         let at_pos = g.ast.nodes[items[i]].pos
         let x = g.fit(mut f, vals[i], ty, at_pos)?
@@ -715,7 +776,7 @@ fn Cg.join_group(mut g: Cg, mut f: Fx, node: u64, i: u64, pos: u64) -> Val fails
     let was = f.let("load i64, ptr $at")
     let now = f.let("add i64 $was, 1")
     f.put("store i64 $now, ptr $at")
-    if g.leaks_of(b)? { f.mark(name, true) }
+    if g.born_leaking(b, 0)? { f.mark(name, true) }
     Val { ty: .Int(64), a: f.let("load i64, ptr $free") }
 }
 
@@ -728,6 +789,7 @@ fn Cg.send(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     let asked = g.ast.nodes[n].num == 1
     let soon = asked || f.soon
     let name = g.ast.nodes[to].text.clone()
+    if g.ast.nodes[value].kind is .Mix { return g.send_mix(mut f, value, to, asked, soon)? }
     match g.aim(mut f, to)? {
         .Cast(_) => bad(pos, "a number of another size goes nowhere, send it on")?,
         .Calc(_) => bad(pos, "the answer of $name goes nowhere, send it on")?,
@@ -754,6 +816,112 @@ fn Cg.send(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
             g.copy_to(mut f, value, base, r.count, to)?
         },
     }
+}
+
+/// `"x = \(x)" -> out`: every piece goes on its own, in this order.
+fn Cg.send_mix(mut g: Cg, mut f: Fx, value: u64, to: u64, asked: bool, soon: bool) fails { Bad } {
+    let pos = g.ast.nodes[to].pos
+    let name = g.ast.nodes[to].text.clone()
+    let dest = g.aim(mut f, to)?
+    match dest {
+        .Door(b, _, d, _) => {
+            let door = g.ast.blueprints[b].doors[d].name.clone()
+            if door != "" || g.ast.blueprints[b].doors[d].output.is_some() || g.ast.blueprints[b].doors[d].inputs.len() != 1 {
+                bad<()>(pos, "a text with values inside arrives in pieces, so it only goes to a file or to the main door of a place, like out. Build it first with Line from text")?
+            }
+        },
+        .Local(i) => {
+            if !(f.scope[i].ty is .File) { bad<()>(pos, "a text with values inside arrives in pieces, so $name cannot take it. Build it first with Line from text")? }
+        },
+        _ => bad<()>(pos, "a text with values inside arrives in pieces, so it only goes to a file or to the main door of a place, like out")?,
+    }
+    for kid in g.ast.nodes[value].kids.clone() {
+        if g.ast.nodes[kid].kind is .Text {
+            let v = g.string(g.ast.nodes[kid].text.clone())
+            g.give_piece(mut f, dest, v, asked, soon, pos)?
+            continue
+        }
+        let at = g.ast.nodes[kid].pos
+        let how = g.ast.nodes[kid].text.clone()
+        let v = g.shown(mut f, kid)?
+        if g.ast.nodes[kid].kids.len() < 2 {
+            g.give_piece(mut f, dest, v, asked, soon, pos)?
+            continue
+        }
+        let asked_wide = g.expr(mut f, g.ast.nodes[kid].kids[1])?
+        let wide = g.fit(mut f, asked_wide, .Int(64), at)?
+        let letters = f.let("call i64 @coal.letters(ptr ${v.a}, i64 ${v.b})")
+        g.calls.push((f.name.clone(), "coal.letters"))
+        let missing = f.let("call i64 @llvm.usub.sat.i64(i64 ${wide.a}, i64 $letters)")
+        let gap = f.let("call i64 @llvm.umin.i64(i64 $missing, i64 256)")
+        if how.contains("-") { g.give_piece(mut f, dest, v, asked, soon, pos)? }
+        let fill = f.label("fill")
+        let full = f.label("full")
+        let none = f.let("icmp eq i64 $gap, 0")
+        f.put("br i1 $none, label %$full, label %$fill")
+        f.start(fill)
+        let blank = Val { ty: .Text, a: if how.contains("0") { "@coal.zeros" } else { "@coal.blanks" }, b: gap, fixed: true }
+        g.give_piece(mut f, dest, blank, asked, soon, pos)?
+        f.jump(full)
+        f.start(full)
+        if !how.contains("-") { g.give_piece(mut f, dest, v, asked, soon, pos)? }
+    }
+}
+
+fn Cg.give_piece(mut g: Cg, mut f: Fx, dest: Dest, v: Val, asked: bool, soon: bool, pos: u64) fails { Bad } {
+    match dest {
+        .Door(b, ptr, d, through) => {
+            let want = g.param_ty(g.ast.blueprints[b].doors[d].inputs[0].clone(), .Some(b))?
+            let x = g.fit(mut f, v, want, pos)?
+            let _ = g.enter(mut f, b, ptr, d, "ptr ${x.a}, i64 ${x.b}", x.local, through, soon, pos)?
+            if asked && through != "" { f.mark(through, true) }
+        },
+        .Local(i) => {
+            if f.state_of.is_some() { bad<()>(pos, "a place cannot send to its file while it is being created")? }
+            let .Some(me) = f.me else { return bad(pos, "the file is not in reach here")? }
+            let at = f.scope[i].a.clone()
+            g.write_file(mut f, me, at, v, soon, pos)?
+        },
+        _ => {},
+    }
+}
+
+/// The value inside a text, as text.
+fn Cg.shown(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
+    let pos = g.ast.nodes[n].pos
+    let how = g.ast.nodes[n].text.clone()
+    let places = g.ast.nodes[n].num
+    let v = g.expr(mut f, g.ast.nodes[n].kids[0])?
+    if places > 0 && !(v.ty is .Float) { bad<()>(pos, "only an f64 has digits behind the point, this is ${g.show_ty(v.ty)}")? }
+    if (how.contains("h") || how.contains("l") || how.contains("0")) && !(v.ty is .Int(_) || (v.ty is .Lit && !v.neg)) {
+        bad<()>(pos, "hex, letter and leading zeros are for whole numbers from 0 up, this is ${g.show_ty(v.ty)}")?
+    }
+    if v.ty is .Text { return v }
+    if v.ty is .Bool {
+        let a = f.let("select i1 ${v.a}, ptr @coal.true, ptr @coal.false")
+        return Val { ty: .Text, a, b: f.let("select i1 ${v.a}, i64 4, i64 5"), fixed: true }
+    }
+    if v.ty is .Float {
+        let .Some(b) = g.find_blueprint("float.Shown") else { return bad(pos, "the module float is missing, it shows decimal numbers")? }
+        let c = g.creator(b, pos)?
+        let slot = f.slot("%float.Shown")
+        let _ = g.call(mut f, c, "ptr $slot", pos)?
+        let main = g.find_door(b, "") ?? 0
+        let all = g.find_door(b, "all") ?? 0
+        let _ = g.enter(mut f, b, slot, main, "double ${v.a}, i64 ${if places == 0 { "255" } else { "${places - 1}" }}", false, "", false, pos)?
+        let t = g.enter(mut f, b, slot, all, "", false, "", false, pos)?
+        t.local = true
+        return t
+    }
+    let signed = v.ty is .Sig(_) || v.neg
+    if !(v.ty is .Int(_) | .Sig(_) | .Lit) { bad<()>(pos, "${g.show_ty(v.ty)} cannot be shown as text")? }
+    let x = g.fit(mut f, v, if signed { .Sig(64) } else { .Int(64) }, pos)?
+    let slot = f.slot("[24 x i8]")
+    let name = if how.contains("h") { "coal.hex" } else if how.contains("l") { "coal.letter" } else if signed { "coal.signed" } else { "coal.digits" }
+    let got = f.let("call %text @$name(ptr $slot, i64 ${x.a})")
+    g.calls.push((f.name.clone(), name))
+    let a = f.let("extractvalue %text $got, 0")
+    Val { ty: .Text, a, b: f.let("extractvalue %text $got, 1"), local: true }
 }
 
 fn Cg.send_local(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64, asked: bool, soon: bool) fails { Bad } {
@@ -793,7 +961,9 @@ fn Cg.send_local(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64, asked: bool,
         },
         .Var => {
             let x = g.fit(mut f, v, ty, pos)?
-            if ty is .Text && !x.fixed { bad<()>(pos, "$name can only remember text that never changes, copy it into an array: text -> line[0..]")? }
+            if f.scope[i].loose {
+                if x.local && (!f.scope[i].local || g.reach(f, value) > f.scope[i].depth) { bad<()>(pos, "this text is gone before $name is, create what it lies in where $name is created")? }
+            } else if ty is .Text && !x.fixed { bad<()>(pos, "$name can only remember text that never changes, copy it into an array: text -> line[0..]")? }
             f.store(x, at)
         },
         .Value if ty is .File => {
@@ -991,6 +1161,83 @@ fn Ast.has_soon(a: Ast, n: u64) -> bool {
     false
 }
 
+/// Whether something can wait inside of blueprint `b` itself, not only in what it was handed.
+fn Cg.holds_back(mut g: Cg, b: u64, deep: u64) -> bool fails { Bad } {
+    if deep > 64 || g.has_queue(b)? { return true }
+    let todo = g.ast.blueprints[b].init.clone()
+    while todo.len() > 0 {
+        let n = todo.pop() ?? 0
+        for k in g.ast.nodes[n].kids { todo.push(k) }
+        if g.ast.nodes[n].kind is .Make | .Create {
+            if g.find_blueprint(g.ast.nodes[n].full) is .Some(other) { if g.holds_back(other, deep + 1)? { return true } }
+        }
+    }
+    false
+}
+
+/// Whether anything sent to blueprint `b` can end up in a queue: it writes to a file, or something it needs or holds does.
+fn Cg.can_wait(mut g: Cg, b: u64, deep: u64) -> bool fails { Bad } {
+    if deep > 64 || g.has_queue(b)? { return true }
+    for k in 0..g.ast.blueprints[b].needs.len() {
+        if g.need_ty(b, k)? is .Place(other) { if g.can_wait(other, deep + 1)? { return true } }
+    }
+    let todo = g.ast.blueprints[b].init.clone()
+    while todo.len() > 0 {
+        let n = todo.pop() ?? 0
+        for k in g.ast.nodes[n].kids { todo.push(k) }
+        if g.ast.nodes[n].kind is .Make | .Create {
+            if g.find_blueprint(g.ast.nodes[n].full) is .Some(other) { if g.can_wait(other, deep + 1)? { return true } }
+        }
+    }
+    false
+}
+
+/// Whether using door `d` of blueprint `b` can leave something on the way. One that only answers what the place
+/// remembers cannot.
+fn Cg.door_leaks(mut g: Cg, b: u64, d: u64, deep: u64) -> bool fails { Bad } {
+    if !g.leaks_of(b)? { return false }
+    if deep > 16 { return true }
+    let todo: Vec<u64> = [g.ast.blueprints[b].doors[d].body]
+    while todo.len() > 0 {
+        let n = todo.pop() ?? 0
+        for k in g.ast.nodes[n].kids { todo.push(k) }
+        if g.ast.nodes[n].kind is .Send && g.ast.nodes[n].num == 1 { return true }
+        if g.ast.nodes[n].kind is .Make | .Create {
+            if g.find_blueprint(g.ast.nodes[n].full) is .Some(other) { if g.leaks_of(other)? { return true } }
+        }
+        if !(g.ast.nodes[n].kind is .Name | .To | .Settle) { continue }
+        let name = g.ast.nodes[n].text.clone()
+        if name != "" && g.find_door(b, name) is .Some(other) { if other != d && g.door_leaks(b, other, deep + 1)? { return true } }
+        // Everything else that can be used in here was handed in, or is held.
+        for k in 0..g.ast.blueprints[b].needs.len() {
+            if g.ast.blueprints[b].needs[k].name == name && g.need_ty(b, k)? is .Place(other) { if g.leaks_of(other)? { return true } }
+        }
+        for k in g.ast.blueprints[b].init.clone() {
+            if g.ast.nodes[k].kind is .Create && g.ast.nodes[k].text == name { for m in g.ast.nodes[k].kids.clone() {
+                if g.find_blueprint(g.ast.nodes[m].full) is .Some(other) { if g.leaks_of(other)? { return true } }
+            }
+                if g.find_blueprint(g.ast.nodes[k].full) is .Some(other) { if g.leaks_of(other)? { return true } } }
+        }
+    }
+    false
+}
+
+/// Whether just creating blueprint `b` can leave something on the way.
+fn Cg.born_leaking(mut g: Cg, b: u64, deep: u64) -> bool fails { Bad } {
+    if deep > 64 { return true }
+    if !g.leaks_of(b)? { return false }
+    let todo = g.ast.blueprints[b].init.clone()
+    while todo.len() > 0 {
+        let n = todo.pop() ?? 0
+        for k in g.ast.nodes[n].kids { todo.push(k) }
+        if g.ast.nodes[n].kind is .Send | .Apply { return true }
+        if g.ast.nodes[n].kind is .Make | .Create {
+            if g.find_blueprint(g.ast.nodes[n].full) is .Some(other) { if g.born_leaking(other, deep + 1)? { return true } }
+        }
+    }
+    false
+}
+
 /// Whether using blueprint `b` can leave something on the way, itself or through what it needs and holds.
 fn Cg.leaks_of(mut g: Cg, b: u64) -> bool fails { Bad } {
     if !g.bundles { return false }
@@ -1098,7 +1345,10 @@ fn Cg.block(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     let kids = g.ast.nodes[n].kids.clone()
     let keep = f.scope.len()
     f.depth += 1
+    let outside = f.here.clone()
+    f.here = kids.clone()
     for k in kids { g.statement(mut f, k)? }
+    f.here = move outside
     f.depth -= 1
     if !f.done { g.go_out(mut f, keep, g.ast.nodes[n].pos)? }
     f.scope.truncate(keep)
@@ -1118,6 +1368,7 @@ fn Cg.round(mut g: Cg, mut f: Fx, body: u64, next: str, past: str, keep: u64, po
 
 fn Cg.statement(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     let pos = g.ast.nodes[n].pos
+    g.at = pos
     if f.done { bad<()>(pos, "this can never run, everything stops before it")? }
     let kids = g.ast.nodes[n].kids.clone()
     match g.ast.nodes[n].kind {
@@ -1524,6 +1775,7 @@ fn Cg.root(mut g: Cg, b: u64) fails { Bad } {
     let f = Fx { name: name.clone(), root: true }
     f.scope.push(Local { name: g.ast.blueprints[b].needs[0].name.clone(), role: .Machine, ty: needs, a: "" })
     let init = g.ast.blueprints[b].init.clone()
+    f.here = init.clone()
     for n in init { g.statement(mut f, n)? }
     if !f.done {
         f.all_arrived(0, pos)?
@@ -1616,8 +1868,15 @@ pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false) -> Pro
     ir.push("\n")
     ir.push(g.out)
     ir.push(SHARED_RUNTIME)
+    if g.out.contains("@coal.digits") || g.out.contains("@coal.signed") || g.out.contains("@coal.hex(") || g.out.contains("@coal.letter") || g.out.contains("@coal.true") {
+        let attrs = if g.linux { "nounwind" } else { KERNEL_ATTRS.clone() }
+        ir.push(SHOW_RUNTIME.replace("ATTRS", attrs).replace("BLANKS", std.text.repeat(" ", 256)).replace("ZEROS", std.text.repeat("0", 256)))
+        g.calls.push(("coal.signed", "coal.digits"))
+    }
+    if g.linux { ir.push(FLOAT_RUNTIME) }
     if g.linux {
-        let args = g.out.contains("@coal.argc") || g.out.contains("@coal.arg(")
+        let args = g.out.contains("@coal.argc") || g.out.contains("@coal.arg(") || g.out.contains("@coal.vars")
+        if g.out.contains("coal.vars") { ir.push(VARS_RUNTIME) }
         ir.push(LINUX_RUNTIME.replace("SAVE_ARGS\n", if args { ARGS_START } else { "" }))
         if args { ir.push(ARGS_RUNTIME) }
         if tests { ir.push(TEST_RUNTIME) }

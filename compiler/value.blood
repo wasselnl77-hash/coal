@@ -5,6 +5,11 @@ namespace coal
 fn Cg.fit(g: Cg, mut f: Fx, v: Val, want: Ty, pos: u64) -> Val fails { Bad } {
     if v.ty == want { return v.clone() }
     if v.ty is .Lit {
+        if want is .Float {
+            let whole = v.num.to_f64()
+            if v.num > 9007199254740992 && (whole >= 18446744073709551616.0 || whole.to_u64() != v.num) { bad<()>(pos, "${v.a} does not fit exactly in f64, write it as ${v.a}.0")? }
+            return dec((if v.neg { 0.0 - whole } else { whole }).to_bits())
+        }
         if want is .Int(bits) {
             if v.neg { bad<()>(pos, "${v.a} is below zero, but u$bits is needed")? }
             if v.num > max_of(bits) { bad<()>(pos, "${v.num} does not fit in u$bits")? }
@@ -32,6 +37,8 @@ fn Cg.fit(g: Cg, mut f: Fx, v: Val, want: Ty, pos: u64) -> Val fails { Bad } {
             bad<()>(pos, "this is i$from but $name is needed, turn it into one with -> $name")?
         }
     }
+    if v.ty is .Float && want is .Int(_) | .Sig(_) { bad<()>(pos, "this is f64 but ${g.show_ty(want)} is needed, cut off what is behind the point with -> ${g.show_ty(want)}")? }
+    if want is .Float && v.ty is .Int(_) | .Sig(_) { bad<()>(pos, "this is ${g.show_ty(v.ty)} but f64 is needed, turn it into one with -> f64")? }
     bad(pos, "this is ${g.show_ty(v.ty)}, but ${g.show_ty(want)} is needed")?
 }
 
@@ -59,8 +66,10 @@ fn roomy(ty: Ty, v: Val) -> Ty {
 /// The number type both sides fit in.
 fn Cg.meet(g: Cg, l: Val, r: Val, op: str, pos: u64) -> Ty fails { Bad } {
     for t in [l.ty, r.ty] {
-        if !(t is .Int(_) | .Sig(_) | .Lit) { bad<()>(pos, "$op works on numbers, not on ${g.show_ty(t)}")? }
+        if !(t is .Int(_) | .Sig(_) | .Lit | .Float) { bad<()>(pos, "$op works on numbers, not on ${g.show_ty(t)}")? }
     }
+    if l.ty is .Float && r.ty is .Float | .Lit { return .Float }
+    if r.ty is .Float && l.ty is .Lit { return .Float }
     if l.ty is .Lit { return if r.ty is .Lit { if l.neg || r.neg { .Sig(64) } else { .Int(64) } } else { roomy(r.ty, l) } }
     if r.ty is .Lit { return roomy(l.ty, r) }
     if l.ty is .Int(a) { if r.ty is .Int(b) { return .Int(if a > b { a } else { b }) } }
@@ -103,7 +112,8 @@ fn Cg.binary(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
         return Val { ty: .Bool, a: f.let("load i1, ptr $slot") }
     }
     let l = g.expr(mut f, left)?
-    let r = g.expr(mut f, right)?
+    // `below > (x ? 0 ! 1)`: the numbers to choose from follow the other side where nothing else would work.
+    let r = if l.ty is .Sig(_) | .Float { g.expr_for(mut f, right, l.ty)? } else { g.expr(mut f, right)? }
     if l.ty is .Lit && r.ty is .Lit { return fold(op, l, r, pos)? }
     let compares = prec(op) == 3
     let equal = op == "==" || op == "!="
@@ -119,6 +129,7 @@ fn Cg.binary(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
     // A shift keeps the type of what is shifted.
     let ty = if shifts && !(l.ty is .Lit) { l.ty } else { g.meet(l, r, op, pos)? }
     let signed = ty is .Sig(_)
+    if shifts && ty is .Float { bad<()>(pos, "$op works on whole numbers, not on f64")? }
     let bits: u64 = match ty { .Int(b) | .Sig(b) => b, _ => 64 }
     let a = g.fit(mut f, l, ty, pos)?
     if shifts {
@@ -132,6 +143,12 @@ fn Cg.binary(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
         return Val { ty, a: f.let("${ir_op(op, signed)} i$bits ${a.a}, $amount") }
     }
     let b = g.fit(mut f, r, ty, pos)?
+    if ty is .Float {
+        let with = if op == "+" { "fadd" } else if op == "-" { "fsub" } else if op == "*" { "fmul" } else if op == "/" { "fdiv" }
+            else if op == "==" { "fcmp oeq" } else if op == "!=" { "fcmp une" } else if op == "<" { "fcmp olt" } else if op == ">" { "fcmp ogt" }
+            else if op == "<=" { "fcmp ole" } else if op == ">=" { "fcmp oge" } else { bad(pos, "$op works on whole numbers, not on f64")? }
+        return Val { ty: if compares { .Bool } else { ty }, a: f.let("$with double ${a.a}, ${b.a}") }
+    }
     if (op == "/" || op == "%") && !(r.ty is .Lit && r.num != 0) {
         if r.ty is .Lit { bad<()>(pos, "this divides by zero")? }
         let zero = f.let("icmp eq i$bits ${b.a}, 0")
@@ -270,7 +287,7 @@ fn Cg.constant(mut g: Cg, mut f: Fx, c: u64, pos: u64) -> Val fails { Bad } {
     f.scope = move outside
     f.me = me
     let _ = g.busy_consts.pop() ?? ""
-    if !(v.ty is .Lit | .Text | .Bool) || (v.ty is .Text && !v.fixed) {
+    if !(v.ty is .Lit | .Text | .Bool | .Float) || (v.ty is .Text && !v.fixed) || (v.ty is .Float && !v.known()) {
         bad<()>(g.ast.consts[c].pos, "$name has to be known before the program runs")?
     }
     if g.ast.consts[c].ty != "" {
@@ -292,13 +309,16 @@ fn Cg.table(mut g: Cg, c: u64) -> Table fails { Bad } {
     let f = Fx { name: "constant" }
     let vals: Vec<Val> = []
     let below_zero = false
+    let point = false
     for i in items {
         let v = g.expr(mut f, i)?
-        if !(v.ty is .Lit | .Text | .Bool) { bad<()>(g.ast.nodes[i].pos, "a constant list holds numbers, texts or true and false")? }
+        if !(v.ty is .Lit | .Text | .Bool) && !v.known() { bad<()>(g.ast.nodes[i].pos, "a constant list holds numbers, texts or true and false")? }
         if v.neg { below_zero = true }
+        if v.ty is .Float { point = true }
         vals.push(v)
     }
     let ty: Ty = if vals[0].ty is .Lit { if below_zero { .Sig(64) } else { .Int(64) } } else { vals[0].ty }
+    if point { ty = .Float }
     if g.ast.consts[c].ty != "" { ty = g.type_named(g.ast.consts[c].ty, .None, .None, pos)? }
     let cells: Vec<str> = []
     for i in 0..vals.len() {
@@ -324,6 +344,11 @@ fn Cg.expr(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
     let pos = g.ast.nodes[n].pos
     match g.ast.nodes[n].kind {
         .Num => lit(g.ast.nodes[n].num, false),
+        .Dec => {
+            if !g.linux { bad<()>(pos, "decimal numbers are only for Linux programs, a kernel leaves that part of the processor alone")? }
+            dec(g.ast.nodes[n].num)
+        },
+        .Mix => bad(pos, "a text with values inside is sent piece by piece, like \"\\(x)\" -> out. To keep it, build it with Line from text")?,
         .Bool => yes(g.ast.nodes[n].num == 1),
         .Text => {
             let text = g.ast.nodes[n].text.clone()
@@ -341,6 +366,8 @@ fn Cg.expr(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
             let v = g.expr(mut f, kid)?
             if v.ty is .Lit { return lit(v.num, !v.neg) }
             if v.ty is .Sig(bits) { return Val { ty: v.ty, a: f.let("sub i$bits 0, ${v.a}") } }
+            if v.known() { return dec(v.num ^ 0x8000_0000_0000_0000) }
+            if v.ty is .Float { return Val { ty: v.ty, a: f.let("fneg double ${v.a}") } }
             bad(pos, "${g.show_ty(v.ty)} cannot be below zero, turn it into a signed number first, like -(x -> i64)")?
         },
         .Not => {
@@ -369,7 +396,12 @@ fn Cg.local_value(g: Cg, mut f: Fx, i: u64, pos: u64) -> Val fails { Bad } {
         .Var => {
             let ty = f.scope[i].ty
             let from = f.scope[i].a.clone()
-            f.load(ty, from)
+            let v = f.load(ty, from)
+            if f.scope[i].loose {
+                v.fixed = false
+                v.local = f.scope[i].local
+            }
+            v
         },
         .Array => bad(pos, "$text is ${f.scope[i].count} items, pick one like $text[0] or some like $text[0..2]")?,
         .Answer => {
@@ -459,6 +491,13 @@ fn Cg.field(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
     }
     let v = g.expr(mut f, base)?
     if v.ty is .Text && name == "length" { return Val { ty: .Int(64), a: v.b.clone() } }
+    if v.ty is .Text && name == "address" {
+        if !g.linux { bad<()>(pos, "text has a length, but no address in a kernel")? }
+        return Val { ty: .Int(64), a: f.let("ptrtoint ptr ${v.a} to i64") }
+    }
+    if v.ty is .Float && name == "bits" { return Val { ty: .Int(64), a: f.let("bitcast double ${v.a} to i64") } }
+    if v.ty is .Float && name == "root" { return Val { ty: .Float, a: f.let("call double @llvm.sqrt.f64(double ${v.a})") } }
+    if v.ty is .Int(64) && name == "unbits" && g.linux { return Val { ty: .Float, a: f.let("bitcast i64 ${v.a} to double") } }
     if v.ty is .Clock && (name == "ms" || name == "unix") {
         if name == "unix" && !g.linux { bad<()>(pos, "without Linux nobody knows the date, read the clock chip")? }
         g.calls.push((f.name.clone(), "coal.$name"))
@@ -496,8 +535,13 @@ fn Cg.machine_field(mut g: Cg, mut f: Fx, ty: Ty, name: str, pos: u64) -> Val fa
         bad<()>(pos, "machine has size, clock, random, info, guest and enter, everything else is at an address: machine @ 0x3F8")?
     }
     if name == "count" { return Val { ty: .Int(64), a: f.let("load i64, ptr @coal.argc") } }
+    if name == "env_count" {
+        g.calls.push((f.name.clone(), "coal.vars"))
+        return Val { ty: .Int(64), a: f.let("call i64 @coal.vars()") }
+    }
+    if name == "env" { bad<()>(pos, "pick one of the variables: linux.env[0], there are linux.env_count")? }
     if name == "args" { bad<()>(pos, "pick one of the arguments: linux.args[0], there are linux.count")? }
-    bad(pos, "linux has args, count, clock, random and call, files are at a number or a path: linux @ 1")?
+    bad(pos, "linux has args, count, env, env_count, clock, random and call, files are at a number or a path: linux @ 1")?
 }
 
 /// Bytes that lie in a row: text, or an array of u8. Start, length, whether they are ours, whether they stay.
@@ -583,6 +627,20 @@ fn Cg.pick(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
                     let a = f.let("extractvalue %text $got, 0")
                     return Val { ty: .Text, a, b: f.let("extractvalue %text $got, 1"), fixed: true }
                 }
+                if f.scope[i].ty is .Linux && field == "env" {
+                    let v = g.expr(mut f, index)?
+                    let count = f.let("call i64 @coal.vars()")
+                    g.calls.push((f.name.clone(), "coal.vars"))
+                    let k = g.within(mut f, v, count, pos)?
+                    // They stand behind the arguments, after one empty place.
+                    let args = f.let("load i64, ptr @coal.argc")
+                    let past = f.let("add i64 $args, 1")
+                    let at = f.let("add i64 $past, $k")
+                    let got = f.let("call %text @coal.arg(i64 $at)")
+                    g.calls.push((f.name.clone(), "coal.arg"))
+                    let a = f.let("extractvalue %text $got, 0")
+                    return Val { ty: .Text, a, b: f.let("extractvalue %text $got, 1"), fixed: true }
+                }
                 if f.scope[i].role is .Place {
                     let (b, ptr) = g.place(f, name, pos)?
                     if g.has_register(b, field) {
@@ -626,7 +684,7 @@ fn Cg.item(mut g: Cg, mut f: Fx, array: u64, index: u64, pos: u64) -> str fails 
 
 /// The value of `n`, which is going to be a `want`: numbers that are chosen between become that right away.
 fn Cg.expr_for(mut g: Cg, mut f: Fx, n: u64, want: Ty) -> Val fails { Bad } {
-    f.hint = if want is .Int(_) | .Sig(_) && g.ast.nodes[n].kind is .Choose { .Some(want) } else { .None }
+    f.hint = if want is .Int(_) | .Sig(_) | .Float && g.ast.nodes[n].kind is .Choose { .Some(want) } else { .None }
     let v = g.expr(mut f, n)?
     f.hint = .None
     v
@@ -635,7 +693,7 @@ fn Cg.expr_for(mut g: Cg, mut f: Fx, n: u64, want: Ty) -> Val fails { Bad } {
 /// The common type of two values that stand for the same thing.
 fn Cg.common(g: Cg, a: Val, b: Val, pos: u64) -> Ty fails { Bad } {
     if a.ty == b.ty && !(a.ty is .Lit) { return a.ty }
-    if a.ty is .Lit | .Int(_) | .Sig(_) && b.ty is .Lit | .Int(_) | .Sig(_) { return g.meet(a, b, "this", pos)? }
+    if a.ty is .Lit | .Int(_) | .Sig(_) | .Float && b.ty is .Lit | .Int(_) | .Sig(_) | .Float { return g.meet(a, b, "this", pos)? }
     bad(pos, "one side is ${g.show_ty(a.ty)}, the other ${g.show_ty(b.ty)}")?
 }
 
@@ -686,7 +744,7 @@ fn Cg.join_values(mut g: Cg, mut f: Fx, a: Val, b: Val, keep_a: str, keep_b: str
         if f.hint is .Some(want) { ty = want }
     }
     f.hint = .None
-    if !(ty is .Int(_) | .Sig(_) | .Bool | .Text) { bad<()>(pos, "${g.show_ty(ty)} cannot be chosen like this")? }
+    if !(ty is .Int(_) | .Sig(_) | .Float | .Bool | .Text) { bad<()>(pos, "${g.show_ty(ty)} cannot be chosen like this")? }
     let slot = f.slot(mem_ty(ty))
     f.start(keep_a)
     let x = g.fit(mut f, a, ty, pos)?
@@ -726,7 +784,22 @@ fn Cg.instead(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
 
 /// Cuts or stretches a number to `want`.
 fn Cg.cast(g: Cg, mut f: Fx, v: Val, want: Ty, pos: u64) -> Val fails { Bad } {
+    if want is .Float {
+        if !g.linux { bad<()>(pos, "f64 is only for Linux programs, a kernel leaves that part of the processor alone")? }
+        return match v.ty {
+            .Float => v.clone(),
+            .Lit => dec((if v.neg { 0.0 - v.num.to_f64() } else { v.num.to_f64() }).to_bits()),
+            .Int(b) => Val { ty: want, a: f.let("uitofp i$b ${v.a} to double") },
+            .Sig(b) => Val { ty: want, a: f.let("sitofp i$b ${v.a} to double") },
+            _ => bad(pos, "only numbers can become f64, this is ${g.show_ty(v.ty)}")?,
+        }
+    }
     let bits: u64 = match want { .Int(b) | .Sig(b) => b, _ => 64 }
+    if v.ty is .Float {
+        // What is too big or too small stops at the edge.
+        let kind = if want is .Sig(_) { "fptosi" } else { "fptoui" }
+        return Val { ty: want, a: f.let("call i$bits @llvm.$kind.sat.i$bits.f64(double ${v.a})") }
+    }
     if v.ty is .Lit {
         let raw = (if v.neg { 0u64.wrapping_sub(v.num) } else { v.num }) & max_of(bits)
         if want is .Sig(_) && raw >= (1u64 << (bits - 1)) {
@@ -865,6 +938,13 @@ fn Cg.linux_call(mut g: Cg, mut f: Fx, value: u64, pos: u64) -> Val fails { Bad 
     for k in 0..7u64 {
         let a = "0"
         if k < given.len() {
+            // An array of any kind goes as the address of its first item.
+            if g.ast.nodes[given[k]].kind is .Name && f.find(g.ast.nodes[given[k]].text) is .Some(i) && f.scope[i].role is .Array {
+                a = f.let("ptrtoint ptr ${f.scope[i].a} to i64")
+                how.push(",${regs[k]}")
+                args.push("${if k > 0 { ", " } else { "" }}i64 $a")
+                continue
+            }
             let v = g.expr(mut f, given[k])?
             a = match v.ty {
                 .Text => f.let("ptrtoint ptr ${v.a} to i64"),
@@ -885,7 +965,8 @@ fn Cg.linux_call(mut g: Cg, mut f: Fx, value: u64, pos: u64) -> Val fails { Bad 
 fn Cg.enter(mut g: Cg, mut f: Fx, b: u64, ptr: str, d: u64, args: str, local: bool, through: str, soon: bool, pos: u64) -> Val fails { Bad } {
     let called = g.door(b, d, soon, pos)?
     let all = if args == "" { "ptr $ptr" } else { "ptr $ptr, $args" }
-    if through != "" && (soon || g.leaks_of(b)?) { f.mark(through, true) }
+    // Where everything goes soon anyway, only places that can keep something back count.
+    if through != "" && ((soon && (!f.soon || g.can_wait(b, 0)?)) || g.door_leaks(b, d, 0)?) { f.mark(through, true) }
     let v = g.call(mut f, called, all, pos)?
     let mine = if through == "" { false } else if f.find(through) is .Some(i) { f.scope[i].depth > 0 } else { false }
     v.local = (local || mine) && !called.far

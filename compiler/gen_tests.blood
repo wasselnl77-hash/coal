@@ -163,7 +163,8 @@ test "a place that sends soon inside counts, even when it got a plain ->" {
     let l = "+o = Out(linux @ 1)\n+l = Log(o)\n"
     assert program("$l\"a\" -> l").contains("still be on the way")
     assert program("$l\"a\" -> l\n<~ l") == "accepted"
-    assert program("$l\"a\" -> l\n<~ o").contains("on the way to l")
+    // Log keeps nothing back itself, so waiting for o is enough.
+    assert program("$l\"a\" -> l\n<~ o") == "accepted"
 }
 
 test "a file has one owner and only linux gives files" {
@@ -271,4 +272,53 @@ test "a kernel place in a Linux program is left alone, nobody can create it" {
     let src = "$page#Main(linux) { }\n"
     let ir = try { compile_all([Source { module: "", path: "a.coal", text: src.clone(), base: 0 }])?.ir } catch { Bad { msg } => msg }
     assert !ir.contains("__image_end")
+}
+
+test "values inside of a text" {
+    assert program("+o = Out(linux @ 1)\n+x = 5\n\"x \\(x:4) \\(x > 3) \\(\"in \\\"it\")\\n\" -> o") == "accepted"
+    assert program("+o = Out(linux @ 1)\n+t = \"a\\(1)\"").contains("piece by piece")
+    assert program("+o = Out(linux @ 1)\n\"\\(o)\" -> o").contains("is a place")
+    assert program("+o = Out(linux @ 1)\n\"\\(3:.2)\" -> o").contains("only an f64")
+    assert program("+o = Out(linux @ 1)\n\"a\\(1\" -> o").contains("never ends")
+    assert kernel("+x = 1.5").contains("only for Linux")
+    assert kernel("+x:f64 = 1").contains("only for Linux")
+}
+
+test "decimal numbers do not mix by themselves" {
+    assert program("+x = 1.5 + 2\n+y:f64 = 3\n+z = x < y") == "accepted"
+    assert program("+x = 1.5 + linux.count").contains("mixes")
+    assert program("+x = 1.5\n+y = x % 2.0").contains("whole numbers")
+    assert program("+x:u8 = 1.5").contains("cut off")
+}
+
+test "it has to be clear what is sent on after a choice" {
+    let f = "f <- x:u64 = x + 1\n#Main(linux) {\n +x = 1\n"
+    assert refusal("${f}x > 1 ? x -> f ! x -> f -> x\n}\n").contains("Put ( ) around")
+    assert refusal("${f}x > 1 ? (x -> f) ! x -> x\n}\n") == "accepted"
+    assert refusal("${f}(x > 1 ? x -> f ! (x -> f)) -> x\n}\n") == "accepted"
+}
+
+test "a text variable never outlives what it looks at" {
+    let all = "+t:text = \"\"\n"
+    assert program("$all+a:u8[3] = 65\na[0..] -> t") == "accepted"
+    assert program("$all? true {\n+a:u8[3] = 65\na[0..] -> t\n}").contains("gone before t is")
+    assert program("$all? true {\n+a:u8[3] = 65\n+v = a[0..]\nv -> t\n}").contains("gone before t is")
+    assert refusal("#A() <- text -> r:text {\n+b:u8[4] = 65\n+t:text = text\nb[0..] -> t\nt -> r\n}\n#Main(linux) { }\n").contains("gone when the answer arrives")
+    assert refusal("cut <- text -> r:text {\n+t:text = text\n* t.length > 3 { t[1..] -> t }\nt -> r\n}\n#Main(linux) {\n+x = \"abcde\" -> cut\n}\n") == "accepted"
+}
+
+test "only doors that send soon leave something on the way" {
+    let p = "#Say(out:Out) {\n+n:u64 = 0\nput <- { \"a\" ~> out }\nover <- { -> put }\ncount -> r:u64 { n -> r }\n}\n#Hold(out:Out) {\n+s = Say(out)\ngo <- { -> s.put }\nlook -> r:u64 { s.count -> r }\n}\n#Out(file) <- text { text -> file }\n#Main(linux) {\n+o = Out(linux @ 1)\n"
+    assert refusal("$p+s = Say(o)\n+n = s.count\n}\n") == "accepted"
+    assert refusal("$p+s = Say(o)\n-> s.put\n}\n").contains("on the way")
+    assert refusal("$p+s = Say(o)\n-> s.over\n}\n").contains("on the way")
+    assert refusal("$p+h = Hold(o)\n-> h.go\n}\n").contains("on the way")
+    assert refusal("$p+h = Hold(o)\n-> h.go\n<~ h\n}\n") == "accepted"
+}
+
+test "big things never lie on the stack" {
+    let src = "#Main(linux) {\n? linux.count > 0 {\n+a:u8[20000000] = 0\n1 -> a[linux.count]\n}\n}\n"
+    let ir = try { compile_all([Source { module: "", path: "a.coal", text: src.clone(), base: 0 }])?.ir } catch { Bad { msg } => msg }
+    assert ir.contains("@big.1 = internal global [20000000 x i8]") && !ir.contains("alloca [20000000")
+    assert program("+a:u8[600000000] = 0\n+b:u8[600000000] = 0").contains("more than 1 GB")
 }

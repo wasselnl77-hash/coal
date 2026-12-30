@@ -1,0 +1,50 @@
+// Text with values, decimal numbers, text variables, and what is on its way when a program ends.
+<- io { Out }
+<- text { after_word, word }
+
+half = 0.5
+steps = [1.5, 2, 3.25]
+area <- r:f64 = r * r * 3.14159
+
+#Point {
+    +x:f64 = 0
+    +y:f64 = 1.5
+    size -> r:f64 { (x * x + y * y).root -> r }
+    <- (a:f64, b:f64) {
+        a -> x
+        b -> y
+    }
+}
+#Loud(out) <- text { "\(text)! " ~> out }
+#Deep(loud) { go <- n:u64 { *i : n { "\(i)" -> loud } } }
+
+last <- text -> r:text {
+    +t:text = text
+    * (t -> after_word).length > 0 { t -> after_word -> t }
+    t -> r
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +p = Point()
+    (3, 4) -> p
+    "\(p.size) \(2 -> area) \(half) \(steps[1]) \(-half)\n" -> out
+    +n = 7
+    "\(n -> f64) \((n -> f64) / 2) \(1e300 * 1e10 -> i32) \(-3.7 -> i64) \(300.5 -> u8)\n" -> out
+    "[\(n:4)] [\(n:-4)] [\(n:04)] [\(255:hex)] [\(255:hex, 04)] [\(half:.2)] [\(half:7.2)] [\("ä":3)] [\(65:letter)\(0x20AC:letter)\(0x1F525:letter)]\n" -> out
+    "nested \(n > 5 ? "yes (\")" ! "no") \(n < 5) \(-9223372036854775807 - 1)\n" ~> out
+    "\("one two three" -> last)\n" ~> out
+    *i : 3 {
+        // Every round starts with zeros, although this one is big.
+        +big:u8[100000] = 0
+        +sum = 0
+        *b : big { sum + b -> sum }
+        "\(sum) " ~> out
+        *k : 100000 { 1 -> big[k] }
+    }
+    +loud = Loud(out)
+    +deep = Deep(loud)
+    3 -> deep.go
+    // Waiting for the one that writes is enough.
+    <~ out
+}

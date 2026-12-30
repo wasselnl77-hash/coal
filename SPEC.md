@@ -1,4 +1,4 @@
-# Coal 0.2
+# Coal 0.3
 
 What the language is, exactly. To learn it, read `docs/GUIDE.md`. Files end in `.coal`, the command is `coal`.
 
@@ -41,6 +41,8 @@ Words: `and or not true false`, `done` leaves a door, `leave` and `next` are for
 Calculating, strongest first: `* / %`, `+ -`, `<< >>`, `&`, `^`, `|`, comparing, `not`, `and`, `or`, choosing
 `x ? a ! b`, sending.
 
+`x ? a -> f ! b` is fine, but in `x ? a -> f ! b -> g` nobody can see what goes to `g`, so that wants brackets.
+
 A statement ends with its line. `+`, `-` and `*` only mean create, end and loop at the start of a line. `-x` alone on
 its line ends `x`, `-x -> y` sends a number. The longest symbol wins, so "less than minus five" is `x < -5`.
 Comments start with `//`.
@@ -49,6 +51,10 @@ Comments start with `//`.
 
 - Whole numbers: `u8 u16 u32 u64` from 0 up, `i8 i16 i32 i64` also below zero. Without a type it is a `u64`, or an
   `i64` when it starts below zero. Written as `1_000`, `0xFF`, `0b101` or `'a'`.
+- `f64` is a decimal number like C's `double`, written `1.5`, `2e10` or `1.5e-3`. It has `+ - * /`, comparing, `x.root` and
+  `x.bits`, and `y.unbits` makes one from a `u64`. Dividing by zero gives infinity. Only Linux programs have it.
+- Whole and decimal numbers don't mix: `n -> f64` and `x -> i64` turn one into the other. The way back cuts off what is
+  behind the point and stops at the smallest and biggest number.
 - They wrap around like in C, on both kinds: 255 + 1 in a `u8` is 0. Numbers written in the code are checked, so
   `+x:u8 = 256` doesn't compile.
 - Smaller numbers grow by themselves where nothing can get lost. Everything else is said: `x -> u8`, `x -> i32`.
@@ -56,6 +62,12 @@ Comments start with `//`.
 - Shifting goes by the number modulo the width: `x << 65` is `x << 1` for a `u64`. `>>` keeps the sign of an `i` number.
 - Dividing by zero stops the program with file and line, or doesn't compile when it is visible.
 - `bool`, and `text`: a view of bytes that lie somewhere else. `text.length` counts bytes. `==` compares what is in it.
+- `"x = \(x)\n"` has a value inside, any number, `bool` or text. It is sent in pieces, one after the other, so it only goes
+  to a file or to the main door of a place. `\(x:8)` is 8 wide, `\(x:-8)` starts at the left, `\(x:08)` fills with zeros,
+  `\(x:hex)`, `\(x:letter)`, `\(x:.2)` has two digits behind the point, `\(x:8.2)` and `\(x:hex, 8)` do both. The width can be
+  calculated and counts letters, not bytes. A decimal number is shown as the shortest text that means exactly it.
+- `+t = text` stays what it is, `+t:text = text` can get another one. What it looks at has to live as long as it does.
+- `text.address` is where it lies, as a number, for `linux.call`.
 - A text is never allowed to outlive its bytes. A calculation can't answer a piece of its own memory, and a place can
   only remember text that is written in the program.
 - Arrays have a fixed size: `+a:u8[70] = 0`, `+b:u16[] = [1, 2, 3]`. `text -> a[5..]` copies.
@@ -115,7 +127,7 @@ it doesn't compile.
 - What is sent to the same place arrives in the order it was sent. `->` after `~>` sends off what is waiting first.
 - The message is copied, so its memory can be reused right away.
 - `$queue:65536` sets the size of the queue, 4096 bytes without it. When it is full, it is sent off.
-- Leaving a block without `<~` doesn't compile, on any path.
+- Leaving a block without `<~` doesn't compile, on any path. Waiting for the place that writes the file is enough.
 - A `~>` that went wrong is reported at `<~`.
 - Whoever sends decides: `~>` to a place makes what that place writes to files go soon as well.
 - Hardware registers always get everything right away.
@@ -128,7 +140,7 @@ There is no heap. `$heap:0` may be written and is always true.
 
 ## Imports
 
-`<- dev { Serial, Vga }` looks for `dev.coal` next to the file, then in the library. Imports bring blueprints,
+`<- dev { Serial, Vga }` looks for `dev.coal` next to the file, then in the library. A file never finds itself. Imports bring blueprints,
 calculations and fixed values, never access, and what is not used adds nothing. Two files can use the same names.
 
 ## A Linux program
@@ -142,6 +154,7 @@ calculations and fixed values, never access, and what is not used adds nothing. 
 | `text -> file` | writes all of it, or fails |
 | `+n = file -> bytes` | reads into an array, answers how much. 0 is the end |
 | `linux.args[i]`, `linux.count` | what was written behind the program's name |
+| `linux.env[i]`, `linux.env_count` | the environment, like `HOME=/home/ada` |
 | `linux.clock.ms`, `linux.clock.unix` | time that only goes forward, and seconds since 1970 |
 | `linux.random.next` | a random `u64` |
 
@@ -175,7 +188,8 @@ calculations and fixed values, never access, and what is not used adds nothing. 
 mistake. `text[0..]` hands over an address. Nothing checks what Linux then does with it, so keep these in small places of
 their own, like `lib/os.coal` does.
 
-What `#Main` creates outside of loops exists exactly once. If it is bigger than 16 KB it takes no memory until it is used.
+Things bigger than 16 KB never lie on the stack, they have a fixed place in the program and take no memory until they are used.
+All of them together can be 1 GB. A program that could need more than 7 MB of stack doesn't compile.
 
 ## Tests
 
@@ -184,7 +198,8 @@ What `#Main` creates outside of loops exists exactly once. If it is bigger than 
 ## What is not there
 
 - One processor core, x86-64 only, and no protection between places except the one the compiler checks.
-- No floating point, no heap, no recursion, no blueprints that work with any type.
+- No heap, no recursion, no blueprints that work with any type, no decimal numbers in kernels.
+- No https yet: `web` only speaks http.
 - No imports from the internet. Drivers are not part of the language, `os/` has some to copy from.
 - UEFI only starts disk images of kernels that use `machine.info`, and only with Secure Boot switched off.
 - Linux programs are built for the processor they are built on, and may not start on an older one. `--any` avoids that.

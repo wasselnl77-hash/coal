@@ -1,0 +1,94 @@
+// Shows JSON nicely, or one thing in it: json file.json users[0].name   or   get http://... | json - users[0].name
+<- args { Args }
+<- color { Colors }
+<- io { Out, Whole }
+<- json { Json, Quote, is_false, is_list, is_null, is_number, is_object, is_text, is_true }
+
+usage = "json [-r] [file or -] [path like users[0].name]\n  -r  texts without quotes\n"
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +errors = Out(linux @ 2)
+    +args = Args(linux)
+    +c = Colors(linux)
+    +quote = Quote[1000000]()
+    +doc = Json[16000000]()
+    // What we are inside of, and how many are still to come there
+    +left:u64[1000] = 0
+    +ends:u8[1000] = 0
+    +deep = 0
+
+    ? ("-h", "--help") -> args.flag {
+        usage -> out
+        !!
+    }
+    +raw = ("-r", "--raw") -> args.flag
+    +path = args.next_word ? args.word ! "-"
+    +inside = args.next_word ? args.word ! ""
+    ? path == "-" {
+        +file = Whole[16000000](linux @ 0)
+        file.all -> doc.read ! why {
+            "json: \(why), at byte \(doc.place)\n" -> errors
+            !! 1
+        }
+    }
+    ! {
+        +file = Whole[16000000](linux @ path) ! why {
+            "json: \(path): \(why)\n" -> errors
+            !! 1
+        }
+        file.all -> doc.read ! why {
+            "json: \(why), at byte \(doc.place)\n" -> errors
+            !! 1
+        }
+    }
+    +at = (0, inside) -> doc.get ! why {
+        "json: \(inside): \(why)\n" -> errors
+        !! 1
+    }
+    ? raw and (at -> doc.kind) == is_text {
+        "\(at -> doc.text)\n" -> out
+        !!
+    }
+    * {
+        +kind = at -> doc.kind
+        +opened = false
+        ? kind == is_list or kind == is_object {
+            +many = at -> doc.count
+            ? many == 0 { (kind == is_list ? "[]" ! "{}") ~> out } ! {
+                ? deep == 1000 {
+                    <~ out
+                    "json: this is nested too deep\n" -> errors
+                    !! 1
+                }
+                (kind == is_list ? "[" ! "{") ~> out
+                many -> left[deep]
+                kind == is_list ? ']' ! '}' -> ends[deep]
+                deep + 1 -> deep
+                true -> opened
+            }
+        }
+        ! ? kind == is_text { "\(c.green)\(at -> doc.text -> quote)\(c.plain)" ~> out }
+        ! ? kind == is_number { "\(c.yellow)\(at -> doc.written)\(c.plain)" ~> out }
+        ! { "\(c.pink)\(kind == is_true ? "true" ! kind == is_false ? "false" ! "null")\(c.plain)" ~> out }
+        opened ? (at -> doc.first) ! (at -> doc.after) -> at
+        // Close what is finished
+        ? not opened {
+            * deep > 0 and left[deep - 1] == 1 {
+                deep - 1 -> deep
+                "\n\("":deep * 2)" ~> out
+                ends[deep] ~> out.byte
+            }
+            ? deep == 0 { leave }
+            left[deep - 1] - 1 -> left[deep - 1]
+            "," ~> out
+        }
+        "\n\("":deep * 2)" ~> out
+        ? ends[deep - 1] == '}' {
+            "\(c.blue)\(at -> doc.text -> quote)\(c.plain): " ~> out
+            at + 1 -> at
+        }
+    }
+    "\n" ~> out
+    <~ out
+}

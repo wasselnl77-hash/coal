@@ -51,13 +51,28 @@ You don't have to write `Out` yourself, the library has one:
 
 #Main(linux) {
     +out = Out(linux @ 1)
-    "6 * 7 = " -> out
-    6 * 7 -> out.number
-    -> out.line
+    +name = "Ada"
+    "hello \(name), 6 * 7 = \(6 * 7)\n" -> out
 }
 ```
 ```text
-6 * 7 = 42
+hello Ada, 6 * 7 = 42
+```
+
+`\(...)` puts a value into a text. Behind a `:` you say how it should look:
+
+```coal
+<- io { Out }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    "[\(42:6)] [\(42:-6)] [\(42:06)]\n" -> out
+    "\(255:hex) \(2.0 / 3:.2) \(65:letter) \(3 > 2)\n" -> out
+}
+```
+```text
+[    42] [42    ] [000042]
+ff 0.67 A true
 ```
 
 ## Remembering
@@ -71,16 +86,34 @@ You don't have to write `Out` yourself, the library has one:
     +out = Out(linux @ 1)
     +x = 5
     x + 1 -> x
-    x -> out.number
-    -> out.line
+    "x is \(x)\n" -> out
 }
 ```
 ```text
-6
+x is 6
 ```
 
 A number without a type is a `u64`. The others are `u8 u16 u32` and `i8 i16 i32 i64`, which can be below zero:
 `+x:i32 = -5`. Small numbers grow into bigger ones by themselves. Going back is something you say: `x -> u8`.
+
+`1.5` is an `f64`, a decimal number. Whole and decimal numbers don't mix by themselves:
+
+```coal
+<- io { Out }
+<- math { pi, round }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +people = 3
+    +share = 10.0 / (people -> f64)
+    "\(share) is about \(share -> round), \(share -> u64) without the rest\n" -> out
+    "\(2.0.root) \(pi * 2 * 2:.3)\n" -> out
+}
+```
+```text
+3.3333333333333335 is about 3, 3 without the rest
+1.4142135623730951 12.566
+```
 
 ## Asking and repeating
 
@@ -92,15 +125,14 @@ A number without a type is a `u64`. The others are `u8 u16 u32` and `i8 i16 i32 
     *i : 1..6 {
         ? i == 3 { next }
         ? i == 5 { leave }
-        i -> out.number
-        (i % 2 == 0 ? " even\n" ! " odd\n") -> out
+        "\(i) is \(i % 2 == 0 ? "even" ! "odd")\n" -> out
     }
 }
 ```
 ```text
-1 odd
-2 even
-4 even
+1 is odd
+2 is even
+4 is even
 ```
 
 `?` asks, `!` is otherwise. `*i : 6` counts 0 to 5, `*i : 1..6` counts 1 to 5, `*b : "text"` goes through the letters,
@@ -123,15 +155,11 @@ sum_to <- n:u64 -> r:u64 {
 
 #Main(linux) {
     +out = Out(linux @ 1)
-    (3, 9) -> max -> out.number
-    -> out.line
-    100 -> sum_to -> out.number
-    -> out.line
+    "\((3, 9) -> max) \(100 -> sum_to)\n" -> out
 }
 ```
 ```text
-9
-5050
+9 5050
 ```
 
 ## Places with several doors
@@ -157,12 +185,11 @@ sum_to <- n:u64 -> r:u64 {
     +account = Account()
     100 -> account
     30 -> account.take
-    account.left -> out.number
-    -> out.line
+    "\(account.left) left\n" -> out
 }
 ```
 ```text
-70
+70 left
 ```
 
 The door without a name is the main one. `left -> n:u64` is a door that answers without getting anything. `money`
@@ -178,15 +205,13 @@ belongs to the place, nobody else can see it.
 
 #Main(linux) {
     +out = Out(linux @ 1)
-    ("12x" -> number ! 0) -> out.number
-    -> out.line
+    "\("12x" -> number ! 0)\n" -> out
 
     +n = "99999999999999999999" -> number ! why {
-        why -> out
-        -> out.line
+        "\(why)\n" -> out
         !!
     }
-    n -> out.number
+    "\(n)\n" -> out
 }
 ```
 ```text
@@ -223,6 +248,45 @@ mo tu we ..abc...
 `x[a..b]` starts at `a` and stops before `b`. Reaching past the end never touches other memory: it doesn't compile
 where the compiler can see it, and everywhere else the program stops and says where.
 
+`+t:text = ...` is a text that can move on to another piece. It only looks at bytes and never copies them, so it may
+not live longer than they do:
+
+```coal
+<- io { Out }
+<- text { word, after_word }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +rest:text = "send things to places"
+    * rest.length > 0 {
+        "[\(rest -> word)]" -> out
+        rest -> after_word -> rest
+    }
+    "\n" -> out
+}
+```
+```text
+[send][things][to][places]
+```
+
+A text with values inside arrives in pieces, so it goes to a file or a main door like `out`. To keep one, build it in a
+`Line`:
+
+```coal
+<- io { Out }
+<- text { Line }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +name = Line[40]()
+    *i : 3 { "part\(i) " -> name }
+    "\(name.all)has \(name.count) letters\n" -> out
+}
+```
+```text
+part0 part1 part2 has 18 letters
+```
+
 ## Things of any size, and many of one kind
 
 ```coal
@@ -241,9 +305,7 @@ where the compiler can see it, and everywhere else the program stops and says wh
 
 #Player(out, number:u64) {
     greet <- {
-        "player " -> out
-        number -> out.number
-        -> out.line
+        "player \(number)\n" -> out
     }
 }
 
@@ -252,10 +314,7 @@ where the compiler can see it, and everywhere else the program stops and says wh
     +stack = Stack[2]()
     1 -> stack
     2 -> stack
-    3 -> stack ! why {
-        why -> out
-        -> out.line
-    }
+    3 -> stack ! why { "\(why)\n" -> out }
 
     +players:Player[10]
     *i : 3 { Player(out, i + 1) -> players }
@@ -301,6 +360,46 @@ double <- x:u64 = x * 2
 test "double" {
     must (21 -> double) == 42
 }
+```
+
+## A real program
+
+Options, JSON, other programs and dates are all in the library. `programs/` has whole tools written with it: `json`
+shows JSON nicely, `stats` calculates with a column of numbers, `look` searches folders, `cal` is a calendar.
+
+```coal
+<- io { Out }
+<- json { Json, Quote }
+<- run { Run }
+<- time { Date }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+
+    +doc = Json[1000]()
+    "{\"users\": [{\"name\": \"Ada\", \"age\": 36}]}" -> doc.read
+    +user = (0, "users[0]") -> doc.get
+    "\((user, "name") -> doc.get -> doc.text) is \((user, "age") -> doc.get -> doc.whole)\n" -> out
+    +quote = Quote[100]()
+    "{\"said\": \("\"hi\"" -> quote)}\n" -> out
+
+    +run = Run(linux)
+    "echo" -> run
+    "hello from another program" -> run
+    +status = run.go
+    "it answered \(status)\n" -> out
+
+    +date = Date()
+    1798639509 -> date
+    "\(date.day_name), \(date.all)\n" -> out
+}
+```
+```text
+Ada is 36
+{"said": "\"hi\""}
+hello from another program
+it answered 0
+Wednesday, 2026-12-30 14:05:09
 ```
 
 ## A kernel
@@ -358,7 +457,14 @@ hello from the serial port
 
 | Module | What is in it |
 |---|---|
-| `io` | `Out`, `Lines`, `Pieces`: writing, reading line by line or in big pieces |
+| `io` | `Out`, `Lines`, `Pieces`, `Whole`: writing, reading line by line, in big pieces or all at once |
+| `args` | `Args`: options and words behind the name of the program |
+| `json` | `Json` reads and finds, `Quote` writes texts |
+| `run` | `Run`: starts other programs and reads what they say |
+| `color` | `Colors` for the terminal, empty where nobody sees them |
+| `time` | `Date`, `Zone` with summer time, `days`, names of days and months |
+| `math` | `pi`, `sin cos tan atan angle exp ln log10 pow round down up`, and `Row` for many decimal numbers |
+| `float` | `Shown` and `Reader`: decimal numbers to text and back, exactly |
 | `num` | `max min abs between gcd power root ones is_prime`, `number signed hex` from text, `Decimal Hex` to text |
 | `text` | `trim word after_word part find contains starts ends compare upper lower`, and `Line` to build a text |
 | `data` | `List Queue Map Texts Bits`, all with a fixed size |

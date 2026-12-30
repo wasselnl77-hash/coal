@@ -1,7 +1,7 @@
 /// The `coal` command.
 namespace coal
 
-pub const VERSION: str = "0.2"
+pub const VERSION: str = "0.3"
 
 const USAGE: str = r#"coal run FILE [ARGS...]     build it and run it; a kernel runs 3 seconds in QEMU, or say how many
 coal open FILE              boot a kernel in a window you can type in
@@ -22,8 +22,7 @@ double <- x:u64 = x * 2
 #Main(linux) {
     +out = Out(linux @ 1)
     "hello from NAME\n" -> out
-    21 -> double -> out.number
-    -> out.line
+    "twice 21 is \(21 -> double)\n" -> out
 }
 
 test "double" {
@@ -96,7 +95,11 @@ fn build_linux(p: Program, out: str, any: bool)
     // Clang leaves loops alone when it tunes for some processors, although unrolling them is faster there, too.
     let _ = tool(["clang", "-O3", if any { "-march=x86-64" } else { "-march=native" }, "-falign-loops=64", "-mllvm", "-unroll-allow-partial", "-mllvm", "-unroll-runtime",
         "-fstack-size-section", "-Wno-override-module", "-c", "$dir/main.ll", "-o", "$dir/main.o"])?
-    let _ = prove(p, "$dir/main.o")?
+    let frames = prove(p, "$dir/main.o")?
+    let seen: Map<str, u64> = Map.new()
+    let most = deepest("main", frames, p.calls, mut seen)?
+    // Linux gives 8 MB, and going past it would just crash.
+    if most > 7000000 { fail Bad { pos: 0, msg: "this program may use $most bytes of stack, and there are only 8 MB" } }
     let _ = tool(["ld.lld", "-static", "--gc-sections", "-z", "noseparate-code", "--build-id=none",
         "$dir/main.o", "-o", out.clone()])?
     std.sys.Fs.remove_tree(dir)?
@@ -199,11 +202,30 @@ fn read_all(path: str, lib: str, mut sources: Vec<Source>)
             if have { continue }
             let near = std.path.join(here, "${imp.module}.coal")
             let shared = std.path.join(lib, "${imp.module}.coal")
-            let from = if std.sys.Fs.exists(near)? { near } else { shared }
+            // A program called json.coal that imports json means the one in the library.
+            let own = sources[i - 1].path == "${imp.module}.coal" || sources[i - 1].path.ends_with("/${imp.module}.coal")
+            let from = if !own && std.sys.Fs.exists(near)? { near } else { shared }
             if !std.sys.Fs.exists(from)? { fail Bad { pos: imp.pos, msg: "there is no module called ${imp.module}, neither here nor in the library" } }
             let last = sources.len() - 1
             let base = sources[last].base + sources[last].text.len() + 1
             sources.push(Source { module: imp.module.clone(), path: from.clone(), text: read_file(from)?, base })
+        }
+        // Whoever calculates with decimal numbers can also show them, and that is written in Coal itself.
+        if i == sources.len() {
+            let points = false
+            let have = false
+            // A kernel has no decimal numbers, and hears so at the place where it uses one.
+            let top = lex(sources[0].text)?
+            for k in 1..top.len() { if top[k].text == "Kernel" && top[k - 1].text == "#" { have = true } }
+            for s in sources {
+                if s.module == "float" { have = true }
+                for t in lex(s.text)? { if t.kind is .Dec || (t.kind is .Name && t.text == "f64") { points = true } }
+            }
+            if points && !have {
+                let from = std.path.join(lib, "float.coal")
+                let last = i - 1
+                sources.push(Source { module: "float", path: from.clone(), text: read_file(from)?, base: sources[last].base + sources[last].text.len() + 1 })
+            }
         }
     }
 }

@@ -1,0 +1,10 @@
+#!/bin/sh
+# The coal command for any terminal. Where Clang is missing, building happens in the distrobox named in toolchain/box.
+here=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+case ${1:-} in
+    run | test | build | image | open | *.coal)
+        if [ ! -x "$here/toolchain/bin/clang" ] && [ -s "$here/toolchain/box" ] && command -v distrobox > /dev/null; then
+            exec distrobox enter "$(cat "$here/toolchain/box")" -- "$here/compiler/coal" "$@"
+        fi ;;
+esac
+exec "$here/compiler/coal" "$@"

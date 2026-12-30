@@ -91,6 +91,27 @@
     piece -> t:text { bytes[0..got] -> t }
 }
 
+// A whole file at once: +f = Whole[1000000](linux @ "notes"), then f.all. Fails when it is bigger than `size`.
+#Whole[size](file) {
+    +bytes:u8[size] = 0
+    +used:u64 = 0
+    +ready = false
+    all -> t:text {
+        * not ready {
+            ? used == size {
+                +more:u8[1] = 0
+                ? (file -> more[0..]) > 0 { fail "this file is too big for its place" }
+                true -> ready
+                leave
+            }
+            +got = file -> bytes[used..]
+            used + got -> used
+            got == 0 -> ready
+        }
+        bytes[0..used] -> t
+    }
+}
+
 #TestFile(file) <- text { text -> file }
 
 test "writing and reading a file" {
@@ -104,6 +125,17 @@ test "writing and reading a file" {
     must in.next and in.line == "third line"
     must in.next and in.line == "last"
     must not in.next
+}
+
+test "a whole file" {
+    +write = TestFile(linux @ "/tmp/coal-io-test")
+    "first\nlast" -> write
+    -write
+    +f = Whole[10](linux @ "/tmp/coal-io-test")
+    must f.all == "first\nlast" and f.all == "first\nlast"
+    +g = Whole[9](linux @ "/tmp/coal-io-test")
+    +t = g.all.length ! 99
+    must t == 99
 }
 
 test "a line that is too long" {

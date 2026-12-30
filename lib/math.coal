@@ -1,0 +1,255 @@
+// Calculating with decimal numbers: roots, powers, logarithms, angles. x.root is part of the language.
+// The way of sin, exp and ln, and their fixed numbers, are those of Sun's fdlibm, which is free for everybody:
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Permission to use, copy, modify, and
+// distribute this software is freely granted, provided that this notice is preserved.
+
+pi = 3.141592653589793
+e = 2.718281828459045
+
+size <- x:f64 = x < 0 ? -x ! x
+larger <- (a:f64, b:f64) = a > b ? a ! b
+smaller <- (a:f64, b:f64) = a < b ? a ! b
+
+// Down, up and to the nearest whole number; from 2^52 on they all are whole
+down <- x:f64 -> r:f64 {
+    x -> r
+    ? not ((x -> size) < 4503599627370496) { done }
+    +t = (x -> i64) -> f64
+    t > x ? t - 1 ! t -> r
+}
+up <- x:f64 -> r:f64 { -(-x -> down) -> r }
+round <- x:f64 -> r:f64 {
+    x -> r
+    ? not ((x -> size) < 4503599627370496) { done }
+    +t = (x -> i64) -> f64
+    +rest = x - t
+    rest >= 0.5 ? t + 1 ! rest <= -0.5 ? t - 1 ! t -> r
+}
+
+exp <- x:f64 -> r:f64 {
+    ? x != x {
+        x -> r
+        done
+    }
+    ? x > 709.782712893384 {
+        1e308 * 10 -> r
+        done
+    }
+    ? x < -745.2 {
+        0 -> r
+        done
+    }
+    +k = (x * 1.4426950408889634 + (x < 0 ? -0.5 ! 0.5)) -> i64
+    +hi = x - (k -> f64) * 0.6931471803691238
+    +lo = (k -> f64) * 1.9082149292705877e-10
+    +y = hi - lo
+    +t = y * y
+    +c = y - t * (0.16666666666666602 + t * (-0.0027777777777015593 + t * (6.613756321437934e-05 + t * (-1.6533902205465252e-06 + t * 4.1381367970572385e-08))))
+    +m = 1 - ((lo - y * c / (2 - c)) - hi)
+    // In two steps, for results at the very edge
+    +half = k / 2
+    m * (((half + 1023) -> u64) << 52).unbits * (((k - half + 1023) -> u64) << 52).unbits -> r
+}
+
+ln <- x:f64 -> r:f64 {
+    ? not (x > 0) {
+        x == 0 ? -1e308 * 10 ! (0.0 * (1e308 * 10)) -> r
+        done
+    }
+    ? x > 1.7976931348623157e308 {
+        x -> r
+        done
+    }
+    +b = x.bits
+    +k = 0 -> i64
+    ? b < 0x10000000000000 {
+        (x * 18014398509481984).bits -> b
+        -54 -> k
+    }
+    // Between 0.7 and 1.4, times a power of two
+    b + 0x95F6400000000 -> b
+    k + ((b >> 52) -> i64) - 1023 -> k
+    +f = ((b & 0xFFFFFFFFFFFFF) + 0x3FE6A09C00000000).unbits - 1
+    +s = f / (2 + f)
+    +z = s * s
+    +w = z * z
+    +t1 = w * (0.3999999999940942 + w * (0.22222198432149784 + w * 0.15313837699209373))
+    +t2 = z * (0.6666666666666735 + w * (0.2857142874366239 + w * (0.1818357216161805 + w * 0.14798198605116586)))
+    +half = 0.5 * f * f
+    +n = k -> f64
+    n * 0.6931471803691238 - ((half - (s * (half + t1 + t2) + n * 1.9082149292705877e-10)) - f) -> r
+}
+log10 <- x:f64 = (x -> ln) / 2.302585092994046
+
+// 2 to the 10, 9 to the 0.5. The whole part is multiplied, only the rest needs exp.
+pow <- (x:f64, y:f64) -> r:f64 {
+    +whole = (y -> round) -> i64
+    +part = y - (whole -> f64)
+    ? whole < -1024 or whole > 1024 {
+        ? x == 0 { y > 0 ? 0.0 ! 1e308 * 10 -> r } ! { y * (x -> ln) -> exp -> r }
+        done
+    }
+    ? part != 0 and x == 0 {
+        y > 0 ? 0.0 ! 1e308 * 10 -> r
+        done
+    }
+    +left = (whole < 0 ? 0 - whole ! whole) -> u64
+    +base = x
+    +got = 1.0
+    * left > 0 {
+        ? left & 1 == 1 { got * base -> got }
+        base * base -> base
+        left >> 1 -> left
+    }
+    ? whole < 0 { 1 / got -> got }
+    part == 0 ? got ! part == 0.5 ? got * x.root ! part == -0.5 ? got / x.root ! got * (part * (x -> ln) -> exp) -> r
+}
+
+// Sine and cosine between -45 and 45 degrees, `more` is what did not fit into x
+sin_near <- (x:f64, more:f64) -> r:f64 {
+    +z = x * x
+    +v = z * x
+    +p = 0.00833333333332249 + z * (-0.0001984126982985795 + z * (2.7557313707070068e-06 + z * (-2.5050760253406863e-08 + z * 1.58969099521155e-10)))
+    x - ((z * (0.5 * more - v * p) - more) + v * 0.16666666666666632) -> r
+}
+cos_near <- (x:f64, more:f64) -> r:f64 {
+    +z = x * x
+    +p = z * (0.0416666666666666 + z * (-0.001388888888887411 + z * (2.480158728947673e-05 + z * (-2.7557314351390663e-07 + z * (2.087572321298175e-09 + z * -1.1359647557788195e-11)))))
+    +half = 0.5 * z
+    +w = 1 - half
+    w + (((1 - w) - half) + (z * p - x * more)) -> r
+}
+// Which quarter of the circle, plus `turn`
+wave <- (x:f64, turn:i64) -> r:f64 {
+    ? not ((x -> size) < 1647099) { fail "this angle is too big, take it modulo 2 * pi first" }
+    +q = (x * 0.6366197723675814 + (x < 0 ? -0.5 ! 0.5)) -> i64
+    +n = q -> f64
+    // Half of pi has to be very exact here, so it comes in three pieces.
+    +a = x - n * 1.5707963267341256
+    +b = a - n * 6.077100506303966e-11
+    +c = b - n * 2.0222662487111665e-21
+    +w = n * 8.4784276603689e-32 - ((b - c) - n * 2.0222662487111665e-21)
+    +y = c - w
+    +more = (c - y) - w
+    +part = (q + turn) & 3
+    +got = part & 1 == 0 ? (y, more) -> sin_near ! ((y, more) -> cos_near)
+    part >= 2 ? -got ! got -> r
+}
+sin <- x:f64 = (x, 0) -> wave
+cos <- x:f64 = (x, 1) -> wave
+tan <- x:f64 = ((x, 0) -> wave) / ((x, 1) -> wave)
+
+atan_high = [0.0, 0.4636476090008061, 0.7853981633974483, 0.982793723247329, 1.5707963267948966]
+atan_low = [0.0, 2.2698777452961687e-17, 3.061616997868383e-17, 1.3903311031230998e-17, 6.123233995736766e-17]
+
+atan <- x:f64 -> r:f64 {
+    +a = x -> size
+    ? x != x or a > 1e17 {
+        x != x ? x ! x > 0 ? 1.5707963267948966 ! -1.5707963267948966 -> r
+        done
+    }
+    +k = a < 0.4375 ? 0 ! a < 0.6875 ? 1 ! a < 1.1875 ? 2 ! a < 2.4375 ? 3 ! 4
+    +t:f64 = k == 0 ? a ! k == 1 ? (2 * a - 1) / (2 + a) ! k == 2 ? (a - 1) / (a + 1) ! k == 3 ? (a - 1.5) / (1 + 1.5 * a) ! -1 / a
+    +z = t * t
+    +w = z * z
+    +s1 = z * (0.3333333333333293 + w * (0.14285714272503466 + w * (0.09090887133436507 + w * (0.06661073137387531 + w * (0.049768779946159324 + w * 0.016285820115365782)))))
+    +s2 = w * (-0.19999999999876483 + w * (-0.11111110405462356 + w * (-0.0769187620504483 + w * (-0.058335701337905735 + w * -0.036531572744216916))))
+    +got = k == 0 ? t - t * (s1 + s2) ! atan_high[k] - ((t * (s1 + s2) - atan_low[k]) - t)
+    x < 0 ? -got ! got -> r
+}
+// The angle of the point (x, y), all the way around
+angle <- (y:f64, x:f64) -> r:f64 {
+    ? x == 0 {
+        y > 0 ? pi / 2 ! y < 0 ? -pi / 2 ! 0.0 -> r
+        done
+    }
+    +near = y / x -> atan
+    x > 0 ? near ! y < 0 ? near - pi ! near + pi -> r
+}
+
+// Many decimal numbers: 1.5 -> row, then row.sum, row.mean, -> row.sort, 0 -> row.at
+#Row[size] {
+    +items:f64[size] = 0
+    +used:u64 = 0
+    <- x:f64 {
+        ? used == size { fail "the row is full" }
+        x -> items[used]
+        used + 1 -> used
+    }
+    at <- i:u64 -> x:f64 {
+        ? i >= used { fail "the row is not that long" }
+        items[i] -> x
+    }
+    count -> n:u64 { used -> n }
+    clear <- { 0 -> used }
+    // Keeps what gets lost with every adding and puts it back at the end
+    sum -> x:f64 {
+        +whole = 0.0
+        +lost = 0.0
+        *i : used {
+            +v = items[i]
+            +t = whole + v
+            lost + ((whole -> size_of) >= (v -> size_of) ? (whole - t) + v ! (v - t) + whole) -> lost
+            t -> whole
+        }
+        whole + lost -> x
+    }
+    size_of <- x:f64 -> r:f64 { x < 0 ? -x ! x -> r }
+    mean -> x:f64 {
+        ? used == 0 { fail "the row is empty" }
+        sum / (used -> f64) -> x
+    }
+    // How far the numbers are from the mean, usually
+    spread -> x:f64 {
+        ? used < 2 { fail "this needs two numbers at least" }
+        +m = mean
+        +squares = 0.0
+        *i : used { squares + (items[i] - m) * (items[i] - m) -> squares }
+        (squares / (used - 1 -> f64)).root -> x
+    }
+    sort <- {
+        +gap = 1
+        * gap < used / 3 { gap * 3 + 1 -> gap }
+        * gap > 0 {
+            *i : gap..used {
+                +x = items[i]
+                +k = i
+                * k >= gap and items[k - gap] > x {
+                    items[k - gap] -> items[k]
+                    k - gap -> k
+                }
+                x -> items[k]
+            }
+            gap / 3 -> gap
+        }
+    }
+}
+
+test "rounding" {
+    must (2.5 -> round) == 3 and (-2.5 -> round) == -3 and (2.4 -> round) == 2 and (0.49999999999999994 -> round) == 0
+    must (-0.5 -> down) == -1 and (-0.5 -> up) == 0 and (3 -> up) == 3 and (1e300 -> down) == 1e300
+}
+
+test "powers" {
+    must ((2, 10) -> pow) == 1024 and ((2, -2) -> pow) == 0.25 and ((9, 0.5) -> pow) == 3
+    must (0 -> exp) == 1 and (1 -> ln) == 0 and (1000 -> exp) > 1e308 and (-1000 -> exp) == 0
+}
+
+test "angles" {
+    must (0 -> sin) == 0 and (0 -> cos) == 1 and (pi / 2 -> sin) == 1 and ((pi -> sin) -> size) < 1e-15
+    must ((1, -1) -> angle) == 3 * pi / 4 and ((0, 1) -> angle) == 0
+}
+
+test "a row of numbers" {
+    +r = Row[4]()
+    1e100 -> r
+    1 -> r
+    -1e100 -> r
+    must r.sum == 1 and r.count == 3
+    -> r.sort
+    must (0 -> r.at) == -1e100 and (1 -> r.at) == 1
+    -> r.clear
+    2 -> r
+    4 -> r
+    must r.mean == 3 and r.spread == 1.4142135623730951
+}

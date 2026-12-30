@@ -1,0 +1,367 @@
+// JSON. text -> doc.read, then everything in it has a number, and the whole is number 0:
+// (0, "user.friends[2].name") -> doc.get -> doc.text. Json[size] has room for `size` bytes.
+<- float { Reader }
+
+nothing_there = 0xFFFFFFFF
+is_null = 0
+is_false = 1
+is_true = 2
+is_number = 3
+is_text = 4
+is_list = 5
+is_object = 6
+
+#Json[size] {
+    +bytes:u8[size] = 0
+    // One entry per value. For lists and objects `from` is what they are in and `to` how many are inside.
+    +kinds:u8[size / 2 + 2] = 0
+    +from:u32[size / 2 + 2] = 0
+    +to:u32[size / 2 + 2] = 0
+    +behind:u32[size / 2 + 2] = 0
+    +used:u64 = 0
+    +at:u64 = 0
+    +filled:u64 = 0
+    +numbers = Reader()
+
+    // Where reading stopped, for messages
+    place -> n:u64 { at -> n }
+    add <- (kind:u64, a:u64) -> n:u64 {
+        kind -> u8 -> kinds[used]
+        a -> u32 -> from[used]
+        0 -> to[used]
+        used -> n
+        used + 1 -> used
+    }
+    skip <- {
+        * at < filled {
+            +c = bytes[at]
+            ? c != ' ' and c != '\n' and c != '\t' and c != 13 { leave }
+            at + 1 -> at
+        }
+    }
+    four -> n:u64 {
+        0 -> n
+        *i : 4 {
+            ? at >= filled { fail "this text never ends" }
+            +c:u64 = bytes[at]
+            +d = c >= '0' and c <= '9' ? c - '0' ! c >= 'a' and c <= 'f' ? c - 'a' + 10 ! c >= 'A' and c <= 'F' ? c - 'A' + 10 ! 99
+            ? d == 99 { fail "\\u needs four digits" }
+            n * 16 + d -> n
+            at + 1 -> at
+        }
+    }
+    // A text gets its \n and so on right where it is, that never needs more room.
+    string <- {
+        at + 1 -> at
+        +node = (is_text, at) -> add
+        +w = at
+        * {
+            ? at >= filled { fail "this text never ends" }
+            +c = bytes[at]
+            at + 1 -> at
+            ? c == '"' { leave }
+            ? c < 32 { fail "a line end or tab inside a text has to be written as \\n or \\t" }
+            ? c != '\\' {
+                c -> bytes[w]
+                w + 1 -> w
+                next
+            }
+            ? at >= filled { fail "this text never ends" }
+            +e = bytes[at]
+            at + 1 -> at
+            ? e == 'u' {
+                +u = four
+                ? u >= 0xD800 and u < 0xDC00 {
+                    ? at + 1 >= filled { fail "half a letter is missing" }
+                    ? bytes[at] != '\\' or bytes[at + 1] != 'u' { fail "half a letter is missing" }
+                    at + 2 -> at
+                    +low = four
+                    ? low < 0xDC00 or low > 0xDFFF { fail "half a letter is missing" }
+                    0x10000 + ((u - 0xD800) << 10) + low - 0xDC00 -> u
+                }
+                ! ? u >= 0xDC00 and u <= 0xDFFF { fail "half a letter is missing" }
+                ? u < 0x80 {
+                    u -> u8 -> bytes[w]
+                    w + 1 -> w
+                    next
+                }
+                +more = u < 0x800 ? 1 ! u < 0x10000 ? 2 ! 3
+                ((more == 1 ? 0xC0 ! more == 2 ? 0xE0 ! 0xF0) | u >> (more * 6)) -> u8 -> bytes[w]
+                w + 1 -> w
+                *i : more {
+                    (0x80 | u >> ((more - 1 - i) * 6) & 63) -> u8 -> bytes[w]
+                    w + 1 -> w
+                }
+                next
+            }
+            +plain:u8 = e == 'n' ? '\n' ! e == 't' ? '\t' ! e == 'r' ? 13 ! e == 'b' ? '\b' ! e == 'f' ? '\f' ! e == '"' or e == '\\' or e == '/' ? e ! 0
+            ? plain == 0 { fail "this \\ means nothing" }
+            plain -> bytes[w]
+            w + 1 -> w
+        }
+        w -> u32 -> to[node]
+        used -> u32 -> behind[node]
+    }
+    digits <- {
+        +start = at
+        * at < filled and bytes[at] >= '0' and bytes[at] <= '9' { at + 1 -> at }
+        ? at == start { fail "a digit is missing" }
+    }
+    figure <- {
+        +node = (is_number, at) -> add
+        ? bytes[at] == '-' { at + 1 -> at }
+        ? at < filled and bytes[at] == '0' { at + 1 -> at } ! { -> digits }
+        ? at < filled and bytes[at] == '.' {
+            at + 1 -> at
+            -> digits
+        }
+        ? at < filled and (bytes[at] == 'e' or bytes[at] == 'E') {
+            at + 1 -> at
+            ? at < filled and (bytes[at] == '-' or bytes[at] == '+') { at + 1 -> at }
+            -> digits
+        }
+        at -> u32 -> to[node]
+        used -> u32 -> behind[node]
+    }
+    word <- (text, kind:u64) {
+        ? at + text.length > filled { fail "this is not JSON" }
+        ? bytes[at..at + text.length] != text { fail "this is not JSON" }
+        +node = (kind, at) -> add
+        at + text.length -> at
+        used -> u32 -> behind[node]
+    }
+
+    read <- text {
+        ? text.length > size { fail "this is too much JSON for its place" }
+        text -> bytes[0..]
+        text.length -> filled
+        0 -> used
+        0 -> at
+        +inside:u64 = nothing_there
+        +empty_yet = false
+        * {
+            -> skip
+            ? at >= filled { fail "something is missing at the end" }
+            +c = bytes[at]
+            // An end is only allowed here right after the beginning.
+            +ends = empty_yet and ((kinds[inside] == is_list and c == ']') or (kinds[inside] == is_object and c == '}'))
+            ? not ends {
+                ? inside != nothing_there {
+                    to[inside] + 1 -> u32 -> to[inside]
+                    ? kinds[inside] == is_object {
+                        ? c != '"' { fail "a name in quotes is missing" }
+                        -> string
+                        -> skip
+                        ? at >= filled { fail "a : is missing" }
+                        ? bytes[at] != ':' { fail "a : is missing" }
+                        at + 1 -> at
+                        -> skip
+                        ? at >= filled { fail "something is missing at the end" }
+                        bytes[at] -> c
+                    }
+                }
+                false -> empty_yet
+                ? c == '{' or c == '[' {
+                    (c == '{' ? is_object ! is_list, inside) -> add -> inside
+                    true -> empty_yet
+                    at + 1 -> at
+                    next
+                }
+                ? c == '"' { -> string }
+                ! ? c == '-' or (c >= '0' and c <= '9') { -> figure }
+                ! ? c == 't' { ("true", is_true) -> word }
+                ! ? c == 'f' { ("false", is_false) -> word }
+                ! { ("null", is_null) -> word }
+            }
+            false -> empty_yet
+            // Behind a value: as many ends as there are, then a comma or nothing more
+            +more = false
+            * {
+                -> skip
+                ? inside == nothing_there { leave }
+                ? at >= filled { fail "something is missing at the end" }
+                bytes[at] -> c
+                at + 1 -> at
+                ? c == ',' and not ends {
+                    true -> more
+                    leave
+                }
+                ? c != (kinds[inside] == is_list ? ']' ! '}') {
+                    at - 1 -> at
+                    fail "a comma is missing"
+                }
+                false -> ends
+                used -> u32 -> behind[inside]
+                from[inside] -> inside
+            }
+            ? not more { leave }
+        }
+        ? at < filled { fail "something stands behind the end" }
+    }
+
+    check <- n:u64 { ? n >= used { fail "there is no such value" } }
+    kind <- n:u64 -> k:u64 {
+        n -> check
+        kinds[n] -> k
+    }
+    // How many are in a list or an object
+    count <- n:u64 -> many:u64 {
+        n -> check
+        ? kinds[n] < is_list { fail "this is no list and no object" }
+        to[n] -> many
+    }
+    // The number of the first one inside, and of the one behind another. In objects these are the names,
+    // and the value is the name's number + 1.
+    first <- n:u64 -> r:u64 { n + 1 -> r }
+    after <- n:u64 -> r:u64 {
+        n -> check
+        behind[n] -> r
+    }
+    member <- (n:u64, name:text) -> r:u64 {
+        n -> check
+        ? kinds[n] != is_object { fail "there is no such value" }
+        +key = n + 1
+        *i : to[n] {
+            ? bytes[from[key]..to[key]] == name {
+                key + 1 -> r
+                done
+            }
+            behind[key + 1] -> key
+        }
+        fail "there is no such value"
+    }
+    item <- (n:u64, i:u64) -> r:u64 {
+        n -> check
+        ? kinds[n] != is_list { fail "there is no such value" }
+        ? i >= to[n] { fail "there is no such value" }
+        +x = n + 1
+        *k : i { behind[x] -> x }
+        x -> r
+    }
+    // Follows "a.b[2].c" from a value on
+    get <- (n:u64, path:text) -> r:u64 {
+        +here = n
+        +i = 0
+        * i < path.length {
+            ? path[i] == '.' {
+                i + 1 -> i
+                next
+            }
+            ? path[i] == '[' {
+                +which = 0
+                +some = false
+                i + 1 -> i
+                * i < path.length and path[i] != ']' {
+                    ? path[i] < '0' or path[i] > '9' or which > 0xFFFFFFFF { fail "between [ and ] goes a number" }
+                    which * 10 + path[i] - '0' -> which
+                    true -> some
+                    i + 1 -> i
+                }
+                ? not some or i >= path.length { fail "between [ and ] goes a number" }
+                i + 1 -> i
+                (here, which) -> item -> here
+                next
+            }
+            +e = i
+            * e < path.length and path[e] != '.' and path[e] != '[' { e + 1 -> e }
+            (here, path[i..e]) -> member -> here
+            e -> i
+        }
+        here -> r
+    }
+    text <- n:u64 -> t:text {
+        n -> check
+        ? kinds[n] != is_text { fail "this is not a text" }
+        bytes[from[n]..to[n]] -> t
+    }
+    // How a number is written
+    written <- n:u64 -> t:text {
+        n -> check
+        ? kinds[n] != is_number { fail "this is not a number" }
+        bytes[from[n]..to[n]] -> t
+    }
+    number <- n:u64 -> x:f64 { n -> written -> numbers -> x }
+    whole <- n:u64 -> x:i64 {
+        +t = n -> written
+        +minus = t[0] == '-'
+        +sum = 0
+        *c : t[(minus ? 1 ! 0)..] {
+            ? c < '0' or c > '9' { fail "this is not a whole number" }
+            ? sum > 922337203685477579 { fail "this number is too big" }
+            sum * 10 + c - '0' -> sum
+        }
+        minus ? 0 - sum ! sum -> i64 -> x
+    }
+    truth <- n:u64 -> yes:bool {
+        n -> check
+        ? kinds[n] != is_true and kinds[n] != is_false { fail "this is neither true nor false" }
+        kinds[n] == is_true -> yes
+    }
+}
+
+// A text the way JSON wants it, quotes included: "{\"name\": \(name -> quote)}" -> out
+#Quote[size] {
+    +bytes:u8[size] = 0
+    +used:u64 = 0
+    byte <- c:u8 {
+        ? used == size { fail "this text is too long to be quoted here" }
+        c -> bytes[used]
+        used + 1 -> used
+    }
+    <- text -> t:text {
+        0 -> used
+        '"' -> byte
+        *c : text {
+            ? c == '"' or c == '\\' {
+                '\\' -> byte
+                c -> byte
+            }
+            ! ? c >= 32 { c -> byte }
+            ! {
+                '\\' -> byte
+                +short:u8 = c == '\n' ? 'n' ! c == '\t' ? 't' ! c == 13 ? 'r' ! 0
+                ? short != 0 { short -> byte } ! {
+                    *z : "u00" { z -> byte }
+                    c / 16 + '0' -> u8 -> byte
+                    (c % 16 < 10 ? c % 16 + '0' ! c % 16 + 'a' - 10) -> u8 -> byte
+                }
+            }
+        }
+        '"' -> byte
+        bytes[0..used] -> t
+    }
+}
+
+test "reading" {
+    +j = Json[400]()
+    " {\"a\": 1, \"b\": [true, null, {\"c\": \"x\\n\\u00e4\\ud83d\\ude00\"}, []], \"d\": {}, \"e\": -2.5e1} " -> j.read
+    must (0 -> j.kind) == is_object and (0 -> j.count) == 4
+    must ((0, "a") -> j.get -> j.whole) == 1
+    must ((0, "b[2].c") -> j.get -> j.text) == "x\nä😀"
+    must (0, "b[0]") -> j.get -> j.truth
+    must ((0, "e") -> j.get -> j.number) == -25
+    must ((0, "b") -> j.get -> j.count) == 4 and ((0, "b[3]") -> j.get -> j.count) == 0
+    must ((0, "nope") -> j.get ! 77) == 77 and ((0, "b[4]") -> j.get ! 77) == 77 and ((0, "a.x") -> j.get ! 77) == 77
+}
+
+test "going through" {
+    +j = Json[100]()
+    "{\"x\": [1, [2, 3], 4], \"y\": 5}" -> j.read
+    +key = 0 -> j.first
+    must (key -> j.text) == "x"
+    key + 1 -> j.after -> key
+    must (key -> j.text) == "y" and (key + 1 -> j.whole) == 5
+    +sum = 0
+    +list = (0, "x") -> j.get
+    +i = list -> j.first
+    *k : list -> j.count {
+        ? (i -> j.kind) == is_number { sum + ((i -> j.whole) -> u64) -> sum }
+        i -> j.after -> i
+    }
+    must sum == 5
+}
+
+test "quoting" {
+    +q = Quote[60]()
+    must ("a\"b\\c\n\x01ä" -> q) == "\"a\\\"b\\\\c\\n\\u0001ä\""
+}

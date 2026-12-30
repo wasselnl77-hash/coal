@@ -447,6 +447,27 @@ module asm "  leaq 16(%rsp), %rax"
 module asm "  movq %rax, coal.argv(%rip)"
 "#
 
+/// How many variables the environment has.
+pub const VARS_RUNTIME: str = r#"define internal i64 @coal.vars() noinline nounwind {
+entry:
+  %argv = load ptr, ptr @coal.argv
+  %argc = load i64, ptr @coal.argc
+  %skip = add i64 %argc, 1
+  %first = getelementptr inbounds ptr, ptr %argv, i64 %skip
+  br label %look
+look:
+  %n = phi i64 [ 0, %entry ], [ %n2, %look ]
+  %p = getelementptr inbounds ptr, ptr %first, i64 %n
+  %v = load ptr, ptr %p
+  %n2 = add i64 %n, 1
+  %end = icmp eq ptr %v, null
+  br i1 %end, label %done, label %look
+done:
+  ret i64 %n
+}
+
+"#
+
 pub const ARGS_RUNTIME: str = r#"@coal.argc = global i64 0
 @coal.argv = global ptr null
 
@@ -519,4 +540,159 @@ yes:
 no:
   ret i1 false
 }
+"#
+
+/// Showing values inside of texts. The digits go into 24 bytes of whoever asks.
+pub const SHOW_RUNTIME: str = r#"
+@coal.true = private constant [4 x i8] c"true"
+@coal.false = private constant [5 x i8] c"false"
+@coal.blanks = private constant [256 x i8] c"BLANKS"
+@coal.zeros = private constant [256 x i8] c"ZEROS"
+declare i64 @llvm.usub.sat.i64(i64, i64)
+declare i64 @llvm.umin.i64(i64, i64)
+
+define internal %text @coal.digits(ptr %room, i64 %n) noinline ATTRS {
+entry:
+  br label %look
+look:
+  %at = phi i64 [ 24, %entry ], [ %at2, %look ]
+  %left = phi i64 [ %n, %entry ], [ %left2, %look ]
+  %left2 = udiv i64 %left, 10
+  %tens = mul i64 %left2, 10
+  %digit = sub i64 %left, %tens
+  %c = add i64 %digit, 48
+  %b = trunc i64 %c to i8
+  %at2 = sub i64 %at, 1
+  %p = getelementptr inbounds i8, ptr %room, i64 %at2
+  store i8 %b, ptr %p
+  %end = icmp eq i64 %left2, 0
+  br i1 %end, label %done, label %look
+done:
+  %len = sub i64 24, %at2
+  %x = insertvalue %text undef, ptr %p, 0
+  %y = insertvalue %text %x, i64 %len, 1
+  ret %text %y
+}
+
+define internal %text @coal.signed(ptr %room, i64 %n) noinline ATTRS {
+entry:
+  %below = icmp slt i64 %n, 0
+  %minus = sub i64 0, %n
+  %size = select i1 %below, i64 %minus, i64 %n
+  %t = call %text @coal.digits(ptr %room, i64 %size)
+  br i1 %below, label %sign, label %plain
+plain:
+  ret %text %t
+sign:
+  %a = extractvalue %text %t, 0
+  %l = extractvalue %text %t, 1
+  %p = getelementptr inbounds i8, ptr %a, i64 -1
+  store i8 45, ptr %p
+  %len = add i64 %l, 1
+  %x = insertvalue %text undef, ptr %p, 0
+  %y = insertvalue %text %x, i64 %len, 1
+  ret %text %y
+}
+
+define internal %text @coal.hex(ptr %room, i64 %n) noinline ATTRS {
+entry:
+  br label %look
+look:
+  %at = phi i64 [ 24, %entry ], [ %at2, %look ]
+  %left = phi i64 [ %n, %entry ], [ %left2, %look ]
+  %left2 = lshr i64 %left, 4
+  %digit = and i64 %left, 15
+  %small = icmp ult i64 %digit, 10
+  %base = select i1 %small, i64 48, i64 87
+  %c = add i64 %digit, %base
+  %b = trunc i64 %c to i8
+  %at2 = sub i64 %at, 1
+  %p = getelementptr inbounds i8, ptr %room, i64 %at2
+  store i8 %b, ptr %p
+  %end = icmp eq i64 %left2, 0
+  br i1 %end, label %done, label %look
+done:
+  %len = sub i64 24, %at2
+  %x = insertvalue %text undef, ptr %p, 0
+  %y = insertvalue %text %x, i64 %len, 1
+  ret %text %y
+}
+
+; A letter by its Unicode number, as UTF-8.
+define internal %text @coal.letter(ptr %room, i64 %n) noinline ATTRS {
+entry:
+  %one = icmp ult i64 %n, 128
+  br i1 %one, label %plain, label %look
+plain:
+  %b = trunc i64 %n to i8
+  store i8 %b, ptr %room
+  %x1 = insertvalue %text undef, ptr %room, 0
+  %y1 = insertvalue %text %x1, i64 1, 1
+  ret %text %y1
+look:
+  %at = phi i64 [ 24, %entry ], [ %at2, %look ]
+  %left = phi i64 [ %n, %entry ], [ %left2, %look ]
+  %most = phi i64 [ 64, %entry ], [ %most2, %look ]
+  %low = and i64 %left, 63
+  %tail = or i64 %low, 128
+  %tb = trunc i64 %tail to i8
+  %at2 = sub i64 %at, 1
+  %p = getelementptr inbounds i8, ptr %room, i64 %at2
+  store i8 %tb, ptr %p
+  %left2 = lshr i64 %left, 6
+  %most2 = lshr i64 %most, 1
+  %fits = icmp ult i64 %left2, %most2
+  %short = icmp ult i64 %at2, 22
+  %end = or i1 %fits, %short
+  br i1 %end, label %first, label %look
+first:
+  ; 110, 1110 or 11110 in front, by how many are behind it
+  %behind = sub i64 24, %at2
+  %s = sub i64 6, %behind
+  %mark = shl i64 -1, %s
+  %m2 = shl i64 %mark, 1
+  %lead = or i64 %m2, %left2
+  %lb = trunc i64 %lead to i8
+  %at3 = sub i64 %at2, 1
+  %q = getelementptr inbounds i8, ptr %room, i64 %at3
+  store i8 %lb, ptr %q
+  %len = sub i64 24, %at3
+  %x = insertvalue %text undef, ptr %q, 0
+  %y = insertvalue %text %x, i64 %len, 1
+  ret %text %y
+}
+
+; How many letters a text has: bytes that only continue one do not count.
+define internal i64 @coal.letters(ptr %t, i64 %n) noinline ATTRS {
+entry:
+  br label %look
+look:
+  %i = phi i64 [ 0, %entry ], [ %i2, %next ]
+  %sum = phi i64 [ 0, %entry ], [ %sum2, %next ]
+  %end = icmp eq i64 %i, %n
+  br i1 %end, label %done, label %next
+next:
+  %p = getelementptr inbounds i8, ptr %t, i64 %i
+  %b = load i8, ptr %p
+  %top = and i8 %b, -64
+  %more = icmp ne i8 %top, -128
+  %one = zext i1 %more to i64
+  %sum2 = add i64 %sum, %one
+  %i2 = add i64 %i, 1
+  br label %look
+done:
+  ret i64 %sum
+}
+"#
+
+pub const FLOAT_RUNTIME: str = r#"
+declare double @llvm.sqrt.f64(double)
+declare i8 @llvm.fptoui.sat.i8.f64(double)
+declare i16 @llvm.fptoui.sat.i16.f64(double)
+declare i32 @llvm.fptoui.sat.i32.f64(double)
+declare i64 @llvm.fptoui.sat.i64.f64(double)
+declare i8 @llvm.fptosi.sat.i8.f64(double)
+declare i16 @llvm.fptosi.sat.i16.f64(double)
+declare i32 @llvm.fptosi.sat.i32.f64(double)
+declare i64 @llvm.fptosi.sat.i64.f64(double)
 "#

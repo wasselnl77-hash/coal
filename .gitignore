@@ -21,3 +21,6 @@ examples/shout
 examples/guess
 tests/empty
 toolchain/box
+tests/values
+programs/calc
+programs/json

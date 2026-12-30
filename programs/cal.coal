@@ -1,0 +1,35 @@
+// A calendar: cal, cal 12, cal 12 2026
+<- args { Args }
+<- color { Colors }
+<- io { Out }
+<- num { number }
+<- time { Date, Zone, days, month_names }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +args = Args(linux)
+    +c = Colors(linux)
+    +zone = Zone(linux)
+    +today = Date()
+    linux.clock.unix -> i64 -> zone.local -> today
+    +month = today.month
+    +year = today.year
+    ? args.next_word { args.word -> number -> month }
+    ? args.next_word { args.word -> number -> i64 -> year }
+    ? month < 1 or month > 12 { fail "a year has the months 1 to 12" }
+    +first = (year, month -> i64, 1) -> days
+    +next_one = (month == 12 ? year + 1 ! year, month == 12 ? 1 ! (month -> i64) + 1, 1) -> days
+    "\(c.bold)\(month_names[month - 1]) \(year)\(c.plain)\n\(c.dim)Mo Tu We Th Fr Sa Su\(c.plain)\n" ~> out
+    // Monday is 0
+    +column = ((first % 7 + 10) % 7) -> u64
+    "\("":column * 3)" ~> out
+    *d : (next_one - first) -> u64 {
+        +is_today = d + 1 == today.day and month == today.month and year == today.year
+        ? is_today { "\(c.green)\(c.bold)\(d + 1:2)\(c.plain)" ~> out } ! { "\(d + 1:2)" ~> out }
+        (column % 7 == 6 ? "\n" ! " ") ~> out
+        column + 1 -> column
+    }
+    ? column % 7 != 0 { "\n" ~> out }
+    "\(today.day_name), \(today.all)\n" ~> out
+    <~ out
+}

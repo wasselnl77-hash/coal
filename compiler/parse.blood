@@ -4,7 +4,7 @@ namespace coal
 @derive(Copy, Eq, Show)
 pub enum Kind {
     // values
-    Num, Bool, Text, Name, Field, Index, Slice, At, Neg, Bin, Not, Apply, Make, Hand, Choose, Or, List, Tuple, Nothing,
+    Num, Dec, Bool, Text, Mix, Show, Name, Field, Index, Slice, At, Neg, Bin, Not, Apply, Make, Hand, Choose, Or, List, Tuple, Nothing,
     // where something is sent
     To,
     // statements
@@ -293,6 +293,50 @@ fn Parser.make(mut p: Parser) -> u64 fails { Bad } {
     p.add(Node { kind: .Make, pos, num, text, kids })
 }
 
+/// `"x = \(x), y = \(y:8)"`: texts and values in turns.
+fn Parser.mix(mut p: Parser, first: u64, pos: u64) -> u64 fails { Bad } {
+    let kids: Vec<u64> = []
+    if p.nodes[first].text != "" { kids.push(first) }
+    while p.take("\\(") {
+        let at = p.pos()
+        let shown: Vec<u64> = [p.value(true)?]
+        // What `text` says: 0 fills with zeros, - puts it to the left, h is hex, l a letter. `num` is digits behind the point, plus 1.
+        let text = ""
+        let num: u64 = 0
+        if p.take(":") {
+            if p.is_kind(.Name) && (p.toks[p.at].text == "hex" || p.toks[p.at].text == "letter") {
+                text.push(if p.toks[p.at].text == "hex" { "h" } else { "l" })
+                p.at += 1
+                if p.sym(",") { p.at += 1 }
+            }
+            if p.take("-") { text.push("-") }
+            if p.is_kind(.Dec) {
+                // 8.2 is eight wide with two digits behind the point.
+                let how = p.toks[p.at].text.clone()
+                let dot = how.find(".") ?? 0
+                let wide = std.num.parse_u64(how[0..dot]) catch { _ => 0 }
+                num = (std.num.parse_u64(how[dot + 1..how.len()]) catch { _ => return p.no("this is no width")? }) + 1
+                shown.push(p.add(Node { kind: .Num, pos: p.pos(), num: wide }))
+                p.at += 1
+            } else if p.take(".") {
+                if !p.is_kind(.Num) { return p.no("how many digits behind the point?")? }
+                num = p.toks[p.at].num + 1
+                p.at += 1
+            } else if !p.sym("\\)") {
+                if p.is_kind(.Num) && p.toks[p.at].text.len() > 1 && p.toks[p.at].text.byte(0) == '0' { text.push("0") }
+                shown.push(p.expr(1)?)
+            }
+            if num > 101 { return p.no("100 digits behind the point are the most")? }
+        }
+        p.need("\\)", "after the value inside the text")?
+        kids.push(p.add(Node { kind: .Show, pos: at, num, text, kids: shown }))
+        let rest = p.toks[p.at].text.clone()
+        if rest != "" { kids.push(p.add(Node { kind: .Text, pos: p.pos(), text: rest })) }
+        p.at += 1
+    }
+    p.add(Node { kind: .Mix, pos, kids })
+}
+
 fn Parser.primary(mut p: Parser) -> u64 fails { Bad } {
     let pos = p.pos()
     let left: u64 = 0
@@ -300,10 +344,15 @@ fn Parser.primary(mut p: Parser) -> u64 fails { Bad } {
         let num = p.toks[p.at].num
         p.at += 1
         left = p.add(Node { kind: .Num, pos, num })
+    } else if p.is_kind(.Dec) {
+        let num = p.toks[p.at].num
+        p.at += 1
+        left = p.add(Node { kind: .Dec, pos, num })
     } else if p.is_kind(.Text) {
         let text = p.toks[p.at].text.clone()
         p.at += 1
         left = p.add(Node { kind: .Text, pos, text })
+        if p.sym("\\(") { return p.mix(left, pos)? }
     } else if p.makes() {
         return p.make()?
     } else if p.is_kind(.Name) {
@@ -325,7 +374,7 @@ fn Parser.primary(mut p: Parser) -> u64 fails { Bad } {
     } else if p.take("[") {
         let kids: Vec<u64> = []
         while !p.sym("]") {
-            kids.push(p.expr(1)?)
+            kids.push(p.value(true)?)
             if !p.take(",") { break }
         }
         p.need("]", "to close the list")?
@@ -344,10 +393,10 @@ fn Parser.primary(mut p: Parser) -> u64 fails { Bad } {
             continue
         }
         p.at += 1
-        let a = p.expr(1)?
+        let a = p.value(true)?
         if p.take("..") {
             let kids: Vec<u64> = [left, a]
-            if !p.sym("]") { kids.push(p.expr(1)?) }
+            if !p.sym("]") { kids.push(p.value(true)?) }
             left = p.add(Node { kind: .Slice, pos: at, kids })
         } else {
             left = p.add(Node { kind: .Index, pos: at, kids: [left, a] })
@@ -393,9 +442,13 @@ fn Parser.choice(mut p: Parser) -> u64 fails { Bad } {
     if !p.more("?") { return left }
     let pos = p.pos()
     p.at += 1
-    let yes = p.expr(1)?
+    let yes = p.choice()?
+    let bare = p.more("->")
+    if bare { yes = p.sent_on(yes)? }
     p.need("!", "and what it is otherwise")?
     let no = p.choice()?
+    // `x ? a -> f ! b -> g` looks as if f and g were the same kind of thing, but g would get whatever was chosen.
+    if bare && p.more("->") { return p.no("is this only for the last part, or for whatever was chosen? Put ( ) around what you mean")? }
     p.add(Node { kind: .Choose, pos, kids: [left, yes, no] })
 }
 
@@ -413,12 +466,12 @@ fn Parser.target(mut p: Parser) -> u64 fails { Bad } {
     if p.more("[") {
         p.at += 1
         num = TO_ITEM
-        kids.push(p.expr(1)?)
+        kids.push(p.value(true)?)
         if p.take("..") {
             num = TO_REST
             if !p.sym("]") {
                 num = TO_PIECE
-                kids.push(p.expr(1)?)
+                kids.push(p.value(true)?)
             }
         }
         p.need("]", "to close the bracket")?
@@ -430,7 +483,7 @@ fn Parser.target(mut p: Parser) -> u64 fails { Bad } {
             if num != TO_PLAIN { return p.no("one pair of brackets is enough here")? }
             p.at += 1
             num = TO_ROW
-            kids.push(p.expr(1)?)
+            kids.push(p.value(true)?)
             p.need("]", "to close the bracket")?
         }
     }
@@ -438,6 +491,18 @@ fn Parser.target(mut p: Parser) -> u64 fails { Bad } {
 }
 
 /// `value -> calc -> calc ! instead`, used where a value is wanted.
+/// `a -> f -> g` when a is read already.
+fn Parser.sent_on(mut p: Parser, first: u64) -> u64 fails { Bad } {
+    let left = first
+    while p.more("->") {
+        let pos = p.pos()
+        p.at += 1
+        let to = p.target()?
+        left = p.add(Node { kind: .Apply, pos, kids: [left, to] })
+    }
+    left
+}
+
 fn Parser.value(mut p: Parser, or: bool) -> u64 fails { Bad } {
     let left = p.choice()?
     if or { left = p.otherwise(left)? }
@@ -552,8 +617,8 @@ fn Parser.statement(mut p: Parser) -> u64 fails { Bad } {
         }
         let text = p.name("for each item")?
         p.at += 1
-        let kids: Vec<u64> = [p.expr(1)?]
-        if p.take("..") { kids.push(p.expr(1)?) }
+        let kids: Vec<u64> = [p.value(false)?]
+        if p.take("..") { kids.push(p.value(false)?) }
         kids.push(p.block()?)
         return p.add(Node { kind: .Loop, pos, text, kids })
     }

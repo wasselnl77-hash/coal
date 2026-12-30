@@ -2,7 +2,7 @@
 namespace coal
 
 @derive(Copy, Eq, Show)
-pub enum Ty { Lit, Int(u64), Sig(u64), Bool, Text, Port, Memory, File, Clock, Random, Machine, Linux, Place(u64), Group(u64) }
+pub enum Ty { Lit, Int(u64), Sig(u64), Float, Bool, Text, Port, Memory, File, Clock, Random, Machine, Linux, Place(u64), Group(u64) }
 
 /// A computed value. `a` is its IR operand; a text also has its length in `b`.
 struct Val {
@@ -43,9 +43,15 @@ struct Local {
     hi: u64 = 0
     /// Something sent with `~>` may still be on the way here.
     pending: bool = false
+    /// It writes to no file, so nothing ever waits in it.
+    quiet: bool = false
     local: bool = false
     fixed: bool = false
     far: bool = false
+    /// A text variable that may look at any bytes, not only at text from the program.
+    loose: bool = false
+    /// For a view: the deepest block that owns something it may look at.
+    deep: u64 = 0
     why: str = ""
     /// File that was opened for it and is closed with it.
     opened: str = ""
@@ -87,6 +93,8 @@ struct Fx {
     near: bool = false
     /// Writing the version of a handler that `~>` runs: everything it sends goes soon, too.
     soon: bool = false
+    /// The statements of the block being written.
+    here: Vec<u64> = []
     /// Blueprint whose own registers and doors are in reach.
     me: Option<u64> = .None
     /// `.Some` while writing a blueprint's creation: its variables become state.
@@ -166,6 +174,7 @@ fn bad<T>(pos: u64, msg: str) -> T fails { Bad } { fail Bad { pos, msg: msg.clon
 fn ir_ty(t: Ty) -> str {
     match t {
         .Int(bits) | .Sig(bits) => "i$bits",
+        .Float => "double",
         .Bool => "i1",
         .Port => "i16",
         .File | .Clock | .Random | .Linux => "i32",
@@ -178,6 +187,7 @@ fn ir_ty(t: Ty) -> str {
 fn mem_ty(t: Ty) -> str { if t is .Text { "%text" } else { ir_ty(t) } }
 
 fn number_named(name: str) -> Option<Ty> {
+    if name == "f64" { return .Some(.Float) }
     let bits = type_bits(name)
     if bits != 0 { return .Some(.Int(bits)) }
     let signed = signed_bits(name)
@@ -289,14 +299,18 @@ fn Fx.count_to(mut f: Fx, from: str, count: str) -> (str, str, str) {
 fn Fx.mark(mut f: Fx, name: str, on: bool) {
     let todo: Vec<str> = [name.clone()]
     let at: u64 = 0
+    let some = false
     while at < todo.len() {
         let next = todo[at].clone()
         at += 1
         if f.find(next) is .Some(i) {
-            f.scope[i].pending = on
+            // What keeps nothing back itself does not count, as long as there is something behind it that does.
+            f.scope[i].pending = on && !f.scope[i].quiet
+            if f.scope[i].pending { some = true }
             for u in f.scope[i].uses.clone() { if !todo.contains(u) { todo.push(u.clone()) } }
         }
     }
+    if on && !some && f.find(name) is .Some(i) { f.scope[i].pending = true }
 }
 
 /// Refuses to forget anything still on the way to the places from `keep` on.
@@ -338,6 +352,19 @@ fn Fx.shut(mut f: Fx, from: u64) -> bool {
     }
     any
 }
+
+/// A decimal number that is known, by its bits.
+fn dec(bits: u64) -> Val {
+    let digits = "0123456789ABCDEF"
+    let a = "0x"
+    for k in 0..16u64 {
+        let d = bits >> (60 - k * 4) & 15
+        a.push(digits[d..d + 1])
+    }
+    Val { ty: .Float, a, num: bits }
+}
+
+fn Val.known(v: Val) -> bool { v.ty is .Lit || (v.ty is .Float && v.a.starts_with("0x")) }
 
 fn yes(v: bool) -> Val { Val { ty: .Bool, a: if v { "true" } else { "false" } } }
 

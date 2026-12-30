@@ -1,0 +1,72 @@
+// What a column of numbers says: stats numbers.txt   or   stats -c 3 -d , table.csv
+<- args { Args }
+<- color { Colors }
+<- float { Reader }
+<- io { Lines, Out }
+<- math { Row }
+<- text { part, trim, word, after_word }
+
+usage = "stats [-c column] [-d separator] [-b bars] [file]\n  Without -d the columns are separated by spaces.\n"
+bar = "████████████████████████████████████████"
+
+#Read(row:Row[10000000]) {
+    +reader = Reader()
+    +skipped:u64 = 0
+    // Lines without a number, like headings, only get counted.
+    <- (line:text, column:u64, by:text) {
+        +t:text = line -> trim
+        ? by.length > 0 { ((line, by[0], column) -> part ! "") -> trim -> t }
+        ! { *i : column { t -> after_word -> t } }
+        (by.length > 0 ? t ! t -> word) -> reader -> row ! { skipped + 1 -> skipped }
+    }
+    odd -> n:u64 { skipped -> n }
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +args = Args(linux)
+    +c = Colors(linux)
+    +row = Row[10000000]()
+    +read = Read(row)
+    ? ("-h", "--help") -> args.flag {
+        usage -> out
+        !!
+    }
+    +number = Reader()
+    +column = (("-c", "--column") -> args.value ! "1") -> number -> u64
+    ? column == 0 { fail "columns count from 1" }
+    +by = ("-d", "--separator") -> args.value ! ""
+    +bars = (("-b", "--bars") -> args.value ! "10") -> number -> u64
+    +path = args.next_word ? args.word ! "/dev/stdin"
+    +in = Lines[65536](linux @ path)
+    * in.next { (in.line, column - 1, by) -> read }
+    ? row.count == 0 { fail "there are no numbers in that column" }
+    -> row.sort
+    +n = row.count
+    +low = 0 -> row.at
+    +high = n - 1 -> row.at
+    +middle = ((n / 2 -> row.at) + ((n - 1) / 2 -> row.at)) / 2
+    "count  \(n)\n" ~> out
+    ? read.odd > 0 { "       \(read.odd) lines without a number\n" ~> out }
+    "sum    \(row.sum)\nmean   \(row.mean)\nmiddle \(middle)\nleast  \(low)\nmost   \(high)\n" ~> out
+    ? n > 1 { "spread \(row.spread)\n" ~> out }
+    // How many there are in which range
+    ? high > low and bars > 0 and bars <= 100 {
+        +hits:u64[100] = 0
+        +most = 0
+        *i : n {
+            +k = ((i -> row.at) - low) / (high - low) * (bars -> f64) -> u64
+            ? k >= bars { bars - 1 -> k }
+            hits[k] + 1 -> hits[k]
+            ? hits[k] > most { hits[k] -> most }
+        }
+        "\n" ~> out
+        *k : bars {
+            +from = low + (high - low) * (k -> f64) / (bars -> f64)
+            // Every block is three bytes.
+            +long = (hits[k] * 40 + most - 1) / most
+            "\(from:12.3) \(c.green)\(bar[0..long * 3])\(c.plain) \(hits[k])\n" ~> out
+        }
+    }
+    <~ out
+}

@@ -17,6 +17,7 @@ place has to be created before anything can be sent to it. So you can see what e
 - No recursion, no heap, fixed sizes: the memory a program needs is known before it runs.
 - `$stack:128` is a promise, checked on the finished machine code.
 - Failures have to be noticed. A kernel that ignores one doesn't compile.
+- Values go right into text: `"\(name) is \(age)\n" -> out`.
 - Linux programs contain no C library. Hello is a file of 3 KB and uses 16 KB of memory.
 
 ## Try it
@@ -30,7 +31,7 @@ coal run examples/numbers.coal
 coal new mine
 ```
 
-`./install.sh` installs `coal` for you, `--editor` adds support for VSCodium and VS Code, `--remove` takes it away again.
+`./install.sh` installs `coal` for you (with Clang in a distrobox, write its name into `toolchain/box`), `--editor` adds support for VSCodium and VS Code, `--remove` takes it away again.
 
 ## What is here
 
@@ -39,7 +40,7 @@ coal new mine
 | `docs/GUIDE.md` | learning Coal, start here |
 | `SPEC.md` | the exact rules, and what is missing |
 | [`os/`](os/README.md) | an operating system: windows, mouse, files, network, USB, in 588 KB of memory |
-| `programs/` | its programs, which also run on Linux: editor, files, browser, downloads, calculator, Snake |
+| `programs/` | its programs, which also run on Linux: editor, files, browser, downloads, calculator, JSON, statistics, search, calendar, Snake |
 | `lib/` | the library, written in Coal |
 | `compiler/` | the compiler, written in [Blood](https://github.com/anomalyco/blood) 0.0.26 |
 | `bench/` | benchmarks against [C](bench/RESULTS.md) and [Blood](bench/BLOOD.md) |

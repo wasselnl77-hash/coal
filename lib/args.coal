@@ -1,0 +1,82 @@
+// What stands behind the name of a program: ("-n", "--lines") -> args.value, ("-v", "--loud") -> args.flag,
+// then * args.next { args.word -> ... } for everything else.
+#Args(linux) {
+    // How much of an argument was asked for, 255 is all of it
+    +taken:u8[256] = 0
+    +at:u64 = 0
+    +now:u64 = 0
+
+    // Where the options end: at -- or at the last argument
+    options -> n:u64 {
+        linux.count < 256 ? linux.count ! 256 -> n
+        *i : n { ? linux.args[i] == "--" {
+                i -> n
+                leave
+        } }
+    }
+    // Is it there? Short ones may stand together: -la
+    flag <- (short:text, long:text) -> yes:bool {
+        false -> yes
+        *i : options {
+            +a = linux.args[i]
+            ? a == long and long.length > 0 {
+                255 -> taken[i]
+                true -> yes
+                next
+            }
+            ? short.length != 2 or a.length < 2 or taken[i] == 255 { next }
+            ? a[0] != '-' or a[1] == '-' { next }
+            *c : a[1..] { ? c == short[1] {
+                    taken[i] + 1 -> taken[i]
+                    true -> yes
+            } }
+            ? (taken[i] -> u64) >= a.length - 1 { 255 -> taken[i] }
+        }
+    }
+    // What belongs to an option: -n 5, -n5, --lines 5 or --lines=5. Fails when it is not there.
+    value <- (short:text, long:text) -> t:text {
+        +last = options
+        *i : last {
+            +a = linux.args[i]
+            ? taken[i] > 0 { next }
+            ? (a == short and short.length > 0) or (a == long and long.length > 0) {
+                ? i + 1 >= linux.count { fail "something is missing behind the last option" }
+                255 -> taken[i]
+                ? i + 1 < 256 { 255 -> taken[i + 1] }
+                linux.args[i + 1] -> t
+                done
+            }
+            ? long.length > 0 and a.length > long.length {
+                ? a[0..long.length] == long and a[long.length] == '=' {
+                    255 -> taken[i]
+                    a[long.length + 1..] -> t
+                    done
+                }
+            }
+            ? short.length == 2 and a.length > 2 {
+                ? a[0..2] == short {
+                    255 -> taken[i]
+                    a[2..] -> t
+                    done
+                }
+            }
+        }
+        fail "this option was not given"
+    }
+    // The next one that is no option. Ask for the options first.
+    next_word -> more:bool {
+        false -> more
+        +last = options
+        * at < linux.count {
+            +i = at
+            at + 1 -> at
+            ? i < 256 { ? taken[i] == 255 { next } }
+            ? i == last and linux.args[i] == "--" { next }
+            ? i < last and linux.args[i].length > 1 { ? linux.args[i][0] == '-' { fail "there is an option this program does not know" } }
+            i -> now
+            true -> more
+            done
+        }
+    }
+    word -> t:text { linux.args[now] -> t }
+}

@@ -1,0 +1,213 @@
+// Dates and the clock on the wall: linux.clock.unix -> zone.local -> date, then "\(date.all)".
+
+// Days since 1970 of a date, also long ago
+days <- (year:i64, month:i64, day:i64) -> n:i64 {
+    +y = month <= 2 ? year - 1 ! year
+    +era = (y >= 0 ? y ! y - 399) / 400
+    +yoe = y - era * 400
+    +doy = (153 * (month > 2 ? month - 3 ! month + 9) + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468 -> n
+}
+
+leap <- year:i64 = (year % 4 == 0 and year % 100 != 0) or year % 400 == 0
+day_names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+month_names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+// Seconds since 1970 as a date
+#Date {
+    +y:i64 = 1970
+    +m:i64 = 1
+    +d:i64 = 1
+    +rest:i64 = 0
+    +wd:i64 = 4
+    +shown:u8[32] = 0
+
+    <- unix:i64 {
+        +whole = unix / 86400
+        unix % 86400 -> rest
+        ? rest < 0 {
+            rest + 86400 -> rest
+            whole - 1 -> whole
+        }
+        (whole % 7 + 11) % 7 -> wd
+        +z = whole + 719468
+        +era = (z >= 0 ? z ! z - 146096) / 146097
+        +doe = z - era * 146097
+        +yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+        +doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        +mp = (5 * doy + 2) / 153
+        doy - (153 * mp + 2) / 5 + 1 -> d
+        mp < 10 ? mp + 3 ! mp - 9 -> m
+        yoe + era * 400 + (m <= 2 ? 1 ! 0) -> y
+    }
+    year -> n:i64 { y -> n }
+    month -> n:u64 { m -> u64 -> n }
+    day -> n:u64 { d -> u64 -> n }
+    hour -> n:u64 { rest / 3600 -> u64 -> n }
+    minute -> n:u64 { rest / 60 % 60 -> u64 -> n }
+    second -> n:u64 { rest % 60 -> u64 -> n }
+    // 0 is Sunday
+    weekday -> n:u64 { wd -> u64 -> n }
+    day_name -> t:text { day_names[wd -> u64] -> t }
+    month_name -> t:text { month_names[(m -> u64) - 1] -> t }
+    two <- (at:u64, x:i64) {
+        x / 10 % 10 + '0' -> u8 -> shown[at]
+        x % 10 + '0' -> u8 -> shown[at + 1]
+    }
+    // 2026-12-30 14:05:09
+    all -> t:text {
+        (0, y / 100) -> two
+        (2, y % 100) -> two
+        '-' -> shown[4]
+        (5, m) -> two
+        '-' -> shown[7]
+        (8, d) -> two
+        ' ' -> shown[10]
+        (11, rest / 3600) -> two
+        ':' -> shown[13]
+        (14, rest / 60 % 60) -> two
+        ':' -> shown[16]
+        (17, rest % 60) -> two
+        shown[0..19] -> t
+    }
+    date -> t:text { all[0..10] -> t }
+    clock -> t:text { all[11..19] -> t }
+}
+
+// Knows what the clocks here show, summer and winter time included
+#Zone(linux) {
+    +data:u8[16384] = 0
+    +size:u64 = 0
+    +ready = false
+    // Where the rule for all later years is read
+    +at:u64 = 0
+
+    load <- text {
+        true -> ready
+        0 -> size
+        +fd = (2, text, 0) -> linux.call
+        ? fd < 0 { done }
+        +n = (0, fd, data[0..], 16384) -> linux.call
+        +closed = (3, fd) -> linux.call
+        ? n > 44 { ? data[0..4] == "TZif" { n -> u64 -> size } }
+    }
+    big <- (i:u64, wide:u64) -> n:i64 {
+        +x = data[i] >= 128 ? 0xFFFFFFFFFFFFFFFF ! 0
+        *k : wide { x << 8 | data[i + k] -> x }
+        x -> i64 -> n
+    }
+    many <- (head:u64, k:u64) -> n:u64 { (head + 20 + k * 4, 4) -> big -> u64 -> n }
+
+    digits -> n:i64 {
+        0 -> n
+        * at < size and data[at] >= '0' and data[at] <= '9' {
+            n * 10 + data[at] - '0' -> n
+            at + 1 -> at
+        }
+    }
+    // -3:30 as seconds
+    span -> n:i64 {
+        +minus = at < size and data[at] == '-'
+        ? at < size and (data[at] == '-' or data[at] == '+') { at + 1 -> at }
+        +sum = digits * 3600
+        ? at < size and data[at] == ':' {
+            at + 1 -> at
+            sum + digits * 60 -> sum
+        }
+        ? at < size and data[at] == ':' {
+            at + 1 -> at
+            sum + digits -> sum
+        }
+        minus ? 0 - sum ! sum -> n
+    }
+    skip_name <- {
+        ? at < size and data[at] == '<' {
+            * at < size and data[at] != '>' { at + 1 -> at }
+            at + 1 -> at
+            done
+        }
+        * at < size and ((data[at] >= 'A' and data[at] <= 'Z') or (data[at] >= 'a' and data[at] <= 'z')) { at + 1 -> at }
+    }
+    // ",M3.5.0/2": the moment in this year, by the clock on the wall
+    change <- year:i64 -> n:i64 {
+        at + 2 -> at
+        +month = digits
+        at + 1 -> at
+        +week = digits
+        at + 1 -> at
+        +wanted = digits
+        +hour:i64 = 7200
+        ? at < size and data[at] == '/' {
+            at + 1 -> at
+            span -> hour
+        }
+        +first = (year, month, 1) -> days
+        +day = first + (wanted - (first % 7 + 11) % 7 + 7) % 7 + (week - 1) * 7
+        +after = (month == 12 ? year + 1 ! year, month == 12 ? 1 ! month + 1, 1) -> days
+        * day >= after { day - 7 -> day }
+        day * 86400 + hour -> n
+    }
+    by_rule <- (unix:i64, start:u64) -> n:i64 {
+        start -> at
+        -> skip_name
+        +normal = 0 - span
+        normal -> n
+        ? at >= size or data[at] == '\n' { done }
+        -> skip_name
+        +summer = normal + 3600
+        ? at < size and data[at] != ',' { 0 - span -> summer }
+        ? at + 1 >= size { done }
+        ? data[at + 1] != 'M' { done }
+        +when = Date()
+        unix + normal -> when
+        +begins = (when.year -> change) - normal
+        +stops = (when.year -> change) - summer
+        ? begins < stops { unix >= begins and unix < stops ? summer ! normal -> n }
+        ! { unix >= begins or unix < stops ? summer ! normal -> n }
+    }
+    // How many seconds the clocks here are ahead of UTC at a moment
+    ahead <- unix:i64 -> n:i64 {
+        ? not ready { "/etc/localtime\0" -> load }
+        0 -> n
+        ? size == 0 { done }
+        +head = 0
+        +wide = 4
+        ? data[4] >= '2' {
+            44 + ((0, 3) -> many) * 5 + ((0, 4) -> many) * 6 + ((0, 5) -> many) + ((0, 2) -> many) * 8 + ((0, 1) -> many) + ((0, 0) -> many) -> head
+            8 -> wide
+        }
+        +times = (head, 3) -> many
+        +types = (head, 4) -> many
+        +from = head + 44
+        +info = from + times * (wide + 1)
+        ? times == 0 or unix >= ((from + (times - 1) * wide, wide) -> big) {
+            // After the last entry there is a rule, if there is one.
+            +rule = info + types * 6 + ((head, 5) -> many) + ((head, 2) -> many) * (wide + 4) + ((head, 1) -> many) + ((head, 0) -> many) + 1
+            ? wide == 8 and rule < size { ? data[rule] != '\n' {
+                    (unix, rule) -> by_rule -> n
+                    done
+            } }
+        }
+        +kind = 0
+        *i : times {
+            ? ((from + i * wide, wide) -> big) > unix { leave }
+            data[from + times * wide + i] -> kind
+        }
+        (info + kind * 6, 4) -> big -> n
+    }
+    local <- unix:i64 -> n:i64 { unix + (unix -> ahead) -> n }
+}
+
+test "dates" {
+    +d = Date()
+    0 -> d
+    must d.all == "1970-01-01 00:00:00" and d.day_name == "Thursday"
+    1798639509 -> d
+    must d.all == "2026-12-30 14:05:09" and d.day_name == "Wednesday" and d.month_name == "December"
+    -1 -> d
+    must d.all == "1969-12-31 23:59:59" and d.day_name == "Wednesday"
+    951782400 -> d
+    must d.date == "2000-02-29" and d.clock == "00:00:00"
+    must ((2026, 12, 30) -> days) * 86400 + 50709 == 1798639509
+    must (2000 -> leap) and not (1900 -> leap) and (2024 -> leap)
+}

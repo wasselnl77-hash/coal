@@ -44,7 +44,7 @@ pub fn explain(sources: Vec<Source>, b: Bad) -> str {
     "${s.path}:${s.line}:${s.column}: ${b.msg}\n    ${s.text}\n    $mark^\n"
 }
 
-pub const OWN_WORDS: [str; 9] = ["text", "bool", "port", "memory", "file", "clock", "machine", "linux", "random"]
+pub const OWN_WORDS: [str; 10] = ["f64", "text", "bool", "port", "memory", "file", "clock", "machine", "linux", "random"]
 
 pub fn own_word(name: str) -> bool {
     for w in OWN_WORDS { if w == name { return true } }

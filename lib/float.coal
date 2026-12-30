@@ -1,0 +1,529 @@
+// Decimal numbers as text, and back. Exact: what is shown is the shortest text that means this very f64,
+// and what is read is the f64 closest to the text. "\(x)" uses this by itself.
+
+// Four numbers of any length, in rows of 32 bits, small end first
+#Numbers[room] {
+    +w:u32[room] = 0
+    +used:u64[4] = 0
+
+    wide -> n:u64 { room / 4 -> n }
+    clip <- a:u64 {
+        +n = used[a]
+        * n > 0 and w[a * wide + n - 1] == 0 { n - 1 -> n }
+        n -> used[a]
+    }
+    set <- (a:u64, x:u64) {
+        x & 0xFFFFFFFF -> u32 -> w[a * wide]
+        x >> 32 -> u32 -> w[a * wide + 1]
+        2 -> used[a]
+        a -> clip
+    }
+    copy <- (from:u64, to:u64) {
+        *i : used[from] { w[from * wide + i] -> w[to * wide + i] }
+        used[from] -> used[to]
+    }
+    // a * by + more
+    times <- (a:u64, by:u64, more:u64) {
+        +carry = more
+        *i : used[a] {
+            +x = w[a * wide + i] * by + carry
+            x & 0xFFFFFFFF -> u32 -> w[a * wide + i]
+            x >> 32 -> carry
+        }
+        ? carry > 0 {
+            carry -> u32 -> w[a * wide + used[a]]
+            used[a] + 1 -> used[a]
+        }
+    }
+    times_ten <- (a:u64, power:u64) {
+        +left = power
+        * left >= 9 {
+            (a, 1000000000, 0) -> times
+            left - 9 -> left
+        }
+        * left > 0 {
+            (a, 10, 0) -> times
+            left - 1 -> left
+        }
+    }
+    double <- (a:u64, power:u64) {
+        ? used[a] == 0 or power == 0 { done }
+        +whole = power / 32
+        +part = power % 32
+        +n = used[a]
+        +base = a * wide
+        // Whatever a longer number left behind has to go.
+        *i : whole + 1 { 0 -> w[base + n + i] }
+        *k : n {
+            +i = n - 1 - k
+            +x = (w[base + i] -> u64) << part
+            w[base + i + whole + 1] | (x >> 32 -> u32) -> w[base + i + whole + 1]
+            ? whole > 0 { 0 -> w[base + i] }
+            x & 0xFFFFFFFF -> u32 -> w[base + i + whole]
+        }
+        n + whole + 1 -> used[a]
+        a -> clip
+    }
+    // Divides by 2^power, the rest is gone
+    halve <- (a:u64, power:u64) {
+        +whole = power / 32
+        +part = power % 32
+        ? whole >= used[a] {
+            0 -> used[a]
+            done
+        }
+        *i : used[a] - whole {
+            +x:u64 = w[a * wide + i + whole]
+            ? i + whole + 1 < used[a] { x | (w[a * wide + i + whole + 1] -> u64) << 32 -> x }
+            x >> part & 0xFFFFFFFF -> u32 -> w[a * wide + i]
+        }
+        used[a] - whole -> used[a]
+        a -> clip
+    }
+    // -1, 0 or 1
+    compare <- (a:u64, b:u64) -> r:i64 {
+        0 -> r
+        ? used[a] != used[b] {
+            used[a] < used[b] ? -1 ! 1 -> r
+            done
+        }
+        *k : used[a] {
+            +i = used[a] - 1 - k
+            +x = w[a * wide + i]
+            +y = w[b * wide + i]
+            ? x != y {
+                x < y ? -1 ! 1 -> r
+                done
+            }
+        }
+    }
+    add <- (a:u64, b:u64) {
+        +carry = 0
+        +n = used[a] > used[b] ? used[a] ! used[b]
+        *i : n {
+            +x = carry
+            ? i < used[a] { x + w[a * wide + i] -> x }
+            ? i < used[b] { x + w[b * wide + i] -> x }
+            x & 0xFFFFFFFF -> u32 -> w[a * wide + i]
+            x >> 32 -> carry
+        }
+        n -> used[a]
+        ? carry > 0 {
+            1 -> w[a * wide + n]
+            n + 1 -> used[a]
+        }
+    }
+    // a - b, b is not bigger
+    take <- (a:u64, b:u64) {
+        +borrow = 0
+        *i : used[a] {
+            +y = borrow + (i < used[b] ? (w[b * wide + i] -> u64) ! 0)
+            +x:u64 = w[a * wide + i]
+            ? x < y {
+                x + 0x100000000 - y -> u32 -> w[a * wide + i]
+                1 -> borrow
+            }
+            ! {
+                x - y -> u32 -> w[a * wide + i]
+                0 -> borrow
+            }
+        }
+        a -> clip
+    }
+    // How often b goes into a, at most 9 times; a becomes the rest
+    digit <- (a:u64, b:u64) -> d:u64 {
+        +n = 0
+        * ((a, b) -> compare) >= 0 {
+            (a, b) -> take
+            n + 1 -> n
+        }
+        n -> d
+    }
+    // Divides by 10^9, answers the rest
+    cut <- a:u64 -> rest:u64 {
+        +carry = 0
+        *k : used[a] {
+            +i = used[a] - 1 - k
+            +x = carry << 32 | w[a * wide + i]
+            x / 1000000000 -> u32 -> w[a * wide + i]
+            x % 1000000000 -> carry
+        }
+        a -> clip
+        carry -> rest
+    }
+    is_zero <- a:u64 -> yes:bool { used[a] == 0 -> yes }
+    bits <- a:u64 -> n:u64 {
+        0 -> n
+        ? used[a] == 0 { done }
+        +top = w[a * wide + used[a] - 1]
+        +b = 0
+        * top > 0 {
+            top >> 1 -> top
+            b + 1 -> b
+        }
+        (used[a] - 1) * 32 + b -> n
+    }
+    bit <- (a:u64, i:u64) -> on:bool { i / 32 < used[a] and w[a * wide + i / 32] >> i % 32 & 1 == 1 -> on }
+}
+
+// (x, 255) -> shown is the shortest text for x, (x, 2) -> shown has two digits behind the point. Then shown.all
+#Shown {
+    +out:u8[440] = 0
+    +used:u64 = 0
+    +digits:u8[440] = 0
+    +count:u64 = 0
+    // The point stands in front of digit number `point`.
+    +point:i64 = 0
+    +n = Numbers[192]()
+
+    all -> t:text { out[0..used] -> t }
+    byte <- c:u8 {
+        c -> out[used]
+        used + 1 -> used
+    }
+    word <- text {
+        text -> out[used..]
+        used + text.length -> used
+    }
+
+    // Steele and White's way: digits come until they can only mean this number.
+    shortest <- (m:u64, e:i64) {
+        +even = m & 1 == 0
+        // At a power of two the numbers below are closer together.
+        +edge = m == 0x10000000000000 and e > -1074
+        +extra:u64 = edge ? 2 ! 1
+        // 0: the number, 1: what it is divided by, 2: half a step up, 3: half a step down
+        (0, m) -> n.set
+        (1, 1) -> n.set
+        (2, 1) -> n.set
+        (3, 1) -> n.set
+        ? e >= 0 {
+            (0, (e -> u64) + extra) -> n.double
+            (1, extra) -> n.double
+            (2, (e -> u64) + extra - 1) -> n.double
+            (3, e -> u64) -> n.double
+        }
+        ! {
+            (0, extra) -> n.double
+            (1, (0 - e -> u64) + extra) -> n.double
+            (2, extra - 1) -> n.double
+        }
+        +size = 0
+        *i : 53 { ? m >> i != 0 { i + 1 -> size } }
+        // About the logarithm; one too small at most
+        +about = (e + (size -> i64) - 1) * 315652 >> 20
+        ? about >= 0 { (1, about -> u64) -> n.times_ten }
+        ! {
+            (0, 0 - about -> u64) -> n.times_ten
+            (2, 0 - about -> u64) -> n.times_ten
+            (3, 0 - about -> u64) -> n.times_ten
+        }
+        // Is the first digit already in front of the point?
+        * (0 -> above) >= (even ? 0 ! 1) {
+            (1, 10, 0) -> n.times
+            about + 1 -> about
+        }
+        about -> point
+        0 -> count
+        * count < 20 {
+            (0, 10, 0) -> n.times
+            (2, 10, 0) -> n.times
+            (3, 10, 0) -> n.times
+            +d = (0, 1) -> n.digit
+            +low = ((0, 3) -> n.compare) < (even ? 1 ! 0)
+            +high = (0 -> above) >= (even ? 0 ! 1)
+            ? low or high {
+                ? high and low {
+                    // Both would do: the closer one, or the even one in the very middle
+                    (0, 1) -> n.double
+                    +side = (0, 1) -> n.compare
+                    ? side > 0 or (side == 0 and d & 1 == 1) { d + 1 -> d }
+                }
+                ! ? high { d + 1 -> d }
+            }
+            d + '0' -> u8 -> digits[count]
+            count + 1 -> count
+            ? low or high { leave }
+        }
+    }
+    // Compares the number plus half a step with the divisor
+    above <- skip:u64 -> r:i64 {
+        (0, 2) -> n.add
+        (0, 1) -> n.compare -> r
+        (0, 2) -> n.take
+    }
+
+    // m * 2^e * 10^places as a whole number, rounded like everybody does it: half goes to the even one
+    fixed <- (m:u64, e:i64, places:u64) {
+        (0, m) -> n.set
+        (0, places) -> n.times_ten
+        ? e >= 0 { (0, e -> u64) -> n.double }
+        ! {
+            +down = 0 - e -> u64
+            +half = down > 0 and ((0, down - 1) -> n.bit)
+            +rest = false
+            ? half { *i : down - 1 { ? (0, i) -> n.bit {
+                        true -> rest
+                        leave
+            } } }
+            (0, down) -> n.halve
+            ? half and (rest or ((0, 0) -> n.bit)) {
+                (1, 1) -> n.set
+                (0, 1) -> n.add
+            }
+        }
+        // Digits from the back
+        +from = 440
+        * not (0 -> n.is_zero) {
+            +nine = 0 -> n.cut
+            *i : 9 {
+                from - 1 -> from
+                nine % 10 + '0' -> u8 -> digits[from]
+                nine / 10 -> nine
+            }
+        }
+        * from < 440 and digits[from] == '0' { from + 1 -> from }
+        440 - from -> count
+        digits[from..440] -> digits[0..]
+        (count -> i64) - (places -> i64) -> point
+    }
+    <- (x:f64, places:u64) {
+        0 -> used
+        +b = x.bits
+        +e = (b >> 52 & 0x7FF) -> i64
+        +m = b & 0xFFFFFFFFFFFFF
+        ? e == 0x7FF {
+            m != 0 ? "nan" ! b >> 63 == 1 ? "-inf" ! "inf" -> word
+            done
+        }
+        ? e == 0 { -1074 -> e } ! {
+            m | 0x10000000000000 -> m
+            e - 1075 -> e
+        }
+        0 -> count
+        0 -> point
+        ? places == 255 { ? m != 0 { (m, e) -> shortest } }
+        ! { (m, e, places) -> fixed }
+        ? b >> 63 == 1 and (count > 0 or places == 255) { '-' -> byte }
+        ? places != 255 {
+            ? point <= 0 { '0' -> byte }
+            *i : count {
+                ? (i -> i64) == point { '.' -> byte }
+                digits[i] -> byte
+            }
+            ? point <= 0 and places > 0 {
+                // Nothing but zeros in front: 0.004
+                +shift = (0 - point) -> u64
+                0 -> used
+                ? b >> 63 == 1 and count > 0 { '-' -> byte }
+                "0." -> word
+                *i : shift < places ? shift ! places { '0' -> byte }
+                digits[0..count] -> word
+            }
+            done
+        }
+        ? m == 0 {
+            '0' -> byte
+            done
+        }
+        ? point > 21 or point < -5 {
+            digits[0] -> byte
+            ? count > 1 {
+                '.' -> byte
+                digits[1..count] -> word
+            }
+            'e' -> byte
+            +power = point - 1
+            ? power < 0 {
+                '-' -> byte
+                0 - power -> power
+            }
+            ? power >= 100 { power / 100 + '0' -> u8 -> byte }
+            ? power >= 10 { power / 10 % 10 + '0' -> u8 -> byte }
+            power % 10 + '0' -> u8 -> byte
+        }
+        ! ? point <= 0 {
+            "0." -> word
+            *i : (0 - point) -> u64 { '0' -> byte }
+            digits[0..count] -> word
+        }
+        ! {
+            *i : count {
+                ? (i -> i64) == point { '.' -> byte }
+                digits[i] -> byte
+            }
+            *i : (point > (count -> i64) ? (point -> u64) - count ! 0) { '0' -> byte }
+        }
+    }
+}
+
+// "3.14" to the f64 closest to it. Also takes "-2", "1e10" and "inf".
+#Reader {
+    +n = Numbers[512]()
+    +got:u64 = 0
+
+    <- text -> x:f64 {
+        +at = 0
+        +minus = text.length > 0 and text[0] == '-'
+        ? minus { 1 -> at }
+        +sign:u64 = minus ? 0x8000000000000000 ! 0
+        ? text[at..] == "inf" {
+            (sign | 0x7FF0000000000000).unbits -> x
+            done
+        }
+        (0, 0) -> n.set
+        +small = 0
+        +digits = 0
+        +power:i64 = 0
+        +point = false
+        +some = false
+        +lost = false
+        * at < text.length {
+            +c = text[at]
+            ? c == '.' and not point { true -> point }
+            ! ? c >= '0' and c <= '9' {
+                true -> some
+                ? digits < 800 {
+                    ? digits < 19 { small * 10 + c - '0' -> small }
+                    (0, 10, c - '0') -> n.times
+                    ? digits > 0 or c != '0' { digits + 1 -> digits }
+                    ? digits == 1 and (0 -> n.is_zero) { (0, c - '0') -> n.set }
+                    ? point { power - 1 -> power }
+                }
+                ! {
+                    // What comes this late only matters if it is not zero.
+                    ? c != '0' { true -> lost }
+                    ? not point { power + 1 -> power }
+                }
+            }
+            ! { leave }
+            at + 1 -> at
+        }
+        ? not some { fail "this is not a number" }
+        ? at < text.length {
+            ? text[at] != 'e' and text[at] != 'E' { fail "this is not a number" }
+            at + 1 -> at
+            +down = false
+            ? at < text.length and (text[at] == '-' or text[at] == '+') {
+                text[at] == '-' -> down
+                at + 1 -> at
+            }
+            ? at == text.length { fail "this is not a number" }
+            +e:i64 = 0
+            * at < text.length {
+                ? text[at] < '0' or text[at] > '9' { fail "this is not a number" }
+                ? e < 100000 { e * 10 + text[at] - '0' -> e }
+                at + 1 -> at
+            }
+            power + (down ? 0 - e ! e) -> power
+        }
+        ? lost {
+            (0, 10, 1) -> n.times
+            power - 1 -> power
+        }
+        ? 0 -> n.is_zero {
+            sign.unbits -> x
+            done
+        }
+        // Small numbers are exact right away.
+        ? digits <= 15 and power >= -22 and power <= 22 {
+            +value = small -> f64
+            +ten = 1.0
+            *i : (power < 0 ? 0 - power ! power) -> u64 { ten * 10 -> ten }
+            power < 0 ? value / ten ! value * ten -> value
+            minus ? -value ! value -> x
+            done
+        }
+        ? (digits -> i64) + power > 310 { fail "this number is too big for an f64" }
+        ? (digits -> i64) + power < -330 {
+            sign.unbits -> x
+            done
+        }
+        (1, 1) -> n.set
+        ? power >= 0 { (0, power -> u64) -> n.times_ten } ! { (1, 0 - power -> u64) -> n.times_ten }
+        // Bring both to the same length, then the bits of the result come out one by one.
+        +size = ((0 -> n.bits) -> i64) - ((1 -> n.bits) -> i64)
+        ? size > 0 { (1, size -> u64) -> n.double } ! { (0, 0 - size -> u64) -> n.double }
+        ? ((0, 1) -> n.compare) < 0 {
+            (0, 1) -> n.double
+            size - 1 -> size
+        }
+        // The value is 1.something * 2^size now. Very small ones have fewer bits.
+        +bits:i64 = size >= -1022 ? 53 ! size + 1075
+        ? bits < 0 {
+            sign.unbits -> x
+            done
+        }
+        +m = 0
+        *i : bits -> u64 {
+            +one = ((0, 1) -> n.compare) >= 0
+            m << 1 | (one ? 1 ! 0) -> m
+            ? one { (0, 1) -> n.take }
+            (0, 1) -> n.double
+        }
+        // What is left decides about rounding, half goes to the even one.
+        +rest = (0, 1) -> n.compare
+        ? rest > 0 or (rest == 0 and m & 1 == 1) { m + 1 -> m }
+        ? size >= -1022 {
+            // Adding makes the carry of the rounding go into the power, too.
+            m + ((size + 1022 -> u64) << 52) -> m
+            ? m >= 0x7FF0000000000000 { fail "this number is too big for an f64" }
+        }
+        (m | sign).unbits -> x
+    }
+}
+
+test "showing the shortest text" {
+    +s = Shown()
+    (0.1, 255) -> s
+    must s.all == "0.1"
+    (0.1 + 0.2, 255) -> s
+    must s.all == "0.30000000000000004"
+    (5, 255) -> s
+    must s.all == "5"
+    (-1234.5, 255) -> s
+    must s.all == "-1234.5"
+    (1e20, 255) -> s
+    must s.all == "100000000000000000000"
+    (1e21, 255) -> s
+    must s.all == "1e21"
+    (1.5e300, 255) -> s
+    must s.all == "1.5e300"
+    (5e-324, 255) -> s
+    must s.all == "5e-324"
+    (2.9802322387695312e-8, 255) -> s
+    must s.all == "2.9802322387695312e-8"
+    (0, 255) -> s
+    must s.all == "0"
+    (1.0 / 0, 255) -> s
+    must s.all == "inf"
+}
+
+test "showing some digits" {
+    +s = Shown()
+    (3.14159, 2) -> s
+    must s.all == "3.14"
+    (0.004, 2) -> s
+    must s.all == "0.00"
+    (0.005, 1) -> s
+    must s.all == "0.0"
+    (2.5, 0) -> s
+    must s.all == "2"
+    (-0.996, 2) -> s
+    must s.all == "-1.00"
+    (1234567, 3) -> s
+    must s.all == "1234567.000"
+    (0.05, 2) -> s
+    must s.all == "0.05"
+}
+
+test "reading" {
+    +r = Reader()
+    must ("3.14" -> r) == 3.14 and ("-2" -> r) == -2 and ("1e3" -> r) == 1000 and (".5" -> r) == 0.5
+    must ("0.1" -> r) == 0.1 and ("123456789012345678901234567890" -> r) == 123456789012345678901234567890.0
+    must ("5e-324" -> r) == 5e-324 and ("1e-400" -> r) == 0 and ("2.2250738585072011e-308" -> r) == 2.2250738585072011e-308
+    // Nothing of a long number may be left in the next one.
+    must ("1.7976931348623157e308" -> r) == 1.7976931348623157e308 and ("1.5513568157389974e253" -> r) == 1.5513568157389974e253 and ("3e-300" -> r) == 3e-300
+    must ("2.9802322387695312e-08" -> r) == 2.9802322387695312e-8
+    must ("" -> r ! 7) == 7 and ("1.2.3" -> r ! 7) == 7 and ("1e" -> r ! 7) == 7 and ("abc" -> r ! 7) == 7 and ("1e999" -> r ! 7) == 7
+}

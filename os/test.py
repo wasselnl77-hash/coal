@@ -106,6 +106,8 @@ def main():
                 m.type("clear\n"); check(f"{name}: starts, files", ok, m)
                 ok = m.run(f"get {url}big big", "700000 bytes", 60); m.type("sync\n"); time.sleep(0.5); check(f"{name}: network", ok, m)
                 m.type(f"clear\nbrowse {url}\n"); ok = m.wait("First page"); m.type("1\n"); ok = m.wait("Second page") and ok; m.type("q"); check(f"{name}: browser", ok, m)
+                ok = m.run("clear\ncal 2 2024", "February 2024") and m.run("clear\nlook -l Hallo new", "new/three") and m.run("clear\ncalc sqrt(2)", "1.4142135623731")
+                check(f"{name}: calendar, search, decimal numbers", ok, m); m.type("clear\n"); time.sleep(0.3)
                 m.type("edit note\n"); time.sleep(0.8); m.type("first\nsecond"); m.key("ctrl-s"); ok = m.wait("saved"); m.key("ctrl-q"); time.sleep(0.3)
                 ok = m.run("cat note", "#second") and ok; check(f"{name}: editor", ok, m)
                 time.sleep(2.5); check(f"{name}: idle, {m.busy(1)*100:.0f}% of a core", m.busy(1) < 0.1, m); m.type("clear\n"); time.sleep(0.3)

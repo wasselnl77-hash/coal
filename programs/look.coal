@@ -1,0 +1,152 @@
+// Looks for a text in files and whole folders: look -i hello src
+<- args { Args }
+<- color { Colors }
+<- io { Lines, Out }
+<- os { Folder, Paths }
+<- text { Line, find, lower }
+
+usage = "look [-i] [-l] [-w] text [files and folders]\n  -i  big and small letters are the same\n  -l  only the names of the files\n  -w  whole words only\n"
+
+// Folders that still have to be visited
+#Todo {
+    +names:u8[4000000] = 0
+    +used:u64 = 0
+    <- (folder:text, name:text) {
+        ? used + folder.length + name.length + 10 > 4000000 { fail "there are too many folders at once" }
+        +start = used
+        folder -> names[used..]
+        used + folder.length -> used
+        ? folder.length > 0 and name.length > 0 { ? folder[folder.length - 1] != '/' {
+                '/' -> names[used]
+                used + 1 -> used
+        } }
+        name -> names[used..]
+        used + name.length -> used
+        // Its length stands behind it, so the last one can be taken off.
+        +long = used - start
+        *i : 4 { long >> (i * 8) & 255 -> u8 -> names[used + i] }
+        used + 4 -> used
+    }
+    more -> yes:bool { used > 0 -> yes }
+    // Valid until the next one comes in
+    take -> t:text {
+        +long = 0
+        *i : 4 { long | (names[used - 4 + i] -> u64) << (i * 8) -> long }
+        used - 4 - long -> used
+        names[used..used + long] -> t
+    }
+}
+
+#Search(out, c:Colors) {
+    +wanted = Line[256]()
+    +small:u8[65536] = 0
+    +loose = false
+    +only_names = false
+    +whole = false
+    +hits:u64 = 0
+
+    set <- (text, l:bool, n:bool, w:bool) {
+        l -> loose
+        n -> only_names
+        w -> whole
+        *b : text { loose ? (b -> lower) ! b -> wanted.byte }
+    }
+    found -> n:u64 { hits -> n }
+    // Where it is in the line from `from` on
+    next_hit <- (line:text, from:u64) -> at:u64 {
+        +start = from
+        * {
+            +k = start + ((line[start..], wanted.all) -> find)
+            k -> at
+            ? not whole { done }
+            +end = k + wanted.count
+            +before = k > 0 ? line[k - 1] -> in_word ! false
+            +behind = end < line.length ? line[end] -> in_word ! false
+            ? not before and not behind { done }
+            k + 1 -> start
+        }
+    }
+    in_word <- b:u8 -> yes:bool { (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_' or b >= 128 -> yes }
+    // Answers whether the rest of the file is still interesting
+    <- (path:text, number:u64, line:text) -> go_on:bool {
+        true -> go_on
+        +seen:text = line
+        ? loose {
+            *i : line.length { line[i] -> lower -> small[i] }
+            small[0..line.length] -> seen
+        }
+        +at = (seen, 0) -> next_hit ! { done }
+        hits + 1 -> hits
+        ? only_names {
+            "\(path)\n" ~> out
+            false -> go_on
+            done
+        }
+        "\(c.pink)\(path)\(c.plain):\(c.green)\(number)\(c.plain):" ~> out
+        +from = 0
+        * {
+            "\(line[from..at])\(c.bold)\(c.red)\(line[at..at + wanted.count])\(c.plain)" ~> out
+            at + wanted.count -> from
+            (seen, from) -> next_hit -> at ! { leave }
+        }
+        "\(line[from..])\n" ~> out
+    }
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +errors = Out(linux @ 2)
+    +args = Args(linux)
+    +c = Colors(linux)
+    +todo = Todo()
+    +folder = Folder(linux)
+    +paths = Paths(linux)
+    +search = Search(out, c)
+    +loose = ("-i", "--ignore-case") -> args.flag
+    +only = ("-l", "--list") -> args.flag
+    +whole = ("-w", "--word") -> args.flag
+    ? (("-h", "--help") -> args.flag) or not args.next_word {
+        usage -> errors
+        !! 2
+    }
+    ? args.word.length == 0 { fail "an empty text is everywhere" }
+    (args.word, loose, only, whole) -> search.set
+    +some = false
+    * args.next_word {
+        (args.word, "") -> todo
+        true -> some
+    }
+    ? not some { (".", "") -> todo }
+    * todo.more {
+        +path:u8[4096] = 0
+        +taken = todo.take
+        +n = taken.length
+        ? n > 4000 { next }
+        taken -> path[0..]
+        +is_folder = path[0..n] -> paths.is_folder ! why {
+            "look: \(path[0..n]): \(why)\n" -> errors
+            next
+        }
+        ? is_folder {
+            path[0..n] -> folder.open ! { next }
+            * folder.next {
+                ? folder.name[0] == '.' { next }
+                (path[0..n], folder.name) -> todo
+            }
+            next
+        }
+        +in = Lines[65536](linux @ path[0..n]) ! { next }
+        +number = 0
+        * {
+            // A line that is too long means that this is no text.
+            +more = in.next ! { leave }
+            ? not more { leave }
+            number + 1 -> number
+            +line = in.line
+            ? number == 1 { ? ((line, "\0") -> find ! 99999) < line.length { leave } }
+            ? not ((path[0..n], number, line) -> search) { leave }
+        }
+    }
+    <~ out
+    ? search.found == 0 { !! 1 }
+}
