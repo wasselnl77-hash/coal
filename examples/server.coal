@@ -1,0 +1,47 @@
+// A small web server that says how often it was visited: coal run examples/server.coal, then open http://127.0.0.1:8080
+// Sixteen can be connected at the same time, and nobody has to wait for anybody else. Ctrl-C ends it.
+<- io { Out }
+<- num { number }
+<- serve { Host, Guest }
+<- text { Line, find, part }
+<- wait { Wait, Ending }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +ending = Ending(linux)
+    +wait = Wait[18](linux)
+    +host = Host(linux)
+    +guests:Guest[2048][16]
+    *i : 16 { Guest[2048](linux) -> guests }
+    +page = Line[1000]()
+    +visits = 0
+
+    (linux.count > 0 ? linux.args[0] -> number ! 8080) -> host.open
+    "http://127.0.0.1:\(host.port_is)\n" -> out
+    * {
+        ending.number -> wait
+        +room = false
+        *g : guests {
+            g.number -> wait
+            ? not g.here { true -> room }
+        }
+        // Whoever finds no room waits until there is some
+        ? room { host.number -> wait }
+        -> wait.go
+        ? ending.asked { leave }
+        *g : guests {
+            ? not (g.number -> wait.has) or not g.hear { next }
+            // A question ends with an empty line
+            +end = (g.said, "\r\n\r\n") -> find ! { next }
+            visits + 1 -> visits
+            -> page.clear
+            "You asked for \((g.said, ' ', 1) -> part). Visit number \(visits).\n" -> page
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \(page.count)\r\nConnection: close\r\n\r\n\(page.all)" -> g ! { }
+            -> g.close
+        }
+        ? host.number -> wait.has {
+            *g : guests { ? not g.here { ? not (host.number -> g.let_in) { leave } } }
+        }
+    }
+    "\(visits) visits\n" -> out
+}

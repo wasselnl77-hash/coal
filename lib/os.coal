@@ -264,6 +264,30 @@ nothing = 0x11FFFF
         0 -> two[to.length]
         ((82, one[0..], two[0..]) -> linux.call) -> look_at
     }
+    // A file only this user may read, for keys and passwords. It is there as a whole or not at all.
+    secret <- (file:text, what:text) {
+        file -> first
+        ? file.length > 507 { fail "this name is too long" }
+        file -> two[0..]
+        ".new\0" -> two[file.length..]
+        // Not one that somebody else has put there
+        +r = (87, two[0..]) -> linux.call
+        +fd = (2, two[0..], 0xA00C1, 0x180) -> linux.call
+        fd -> look_at
+        +at = 0
+        * at < what.length {
+            (1, fd, what[at..], what.length - at) -> linux.call -> r
+            ? r == -4 { next }
+            ? r <= 0 {
+                +c = (3, fd) -> linux.call
+                (87, two[0..]) -> linux.call -> c
+                fail "the disk is full"
+            }
+            at + (r -> u64) -> at
+        }
+        (3, fd) -> linux.call -> r
+        ((82, two[0..], one[0..]) -> linux.call) -> look_at
+    }
     // Bytes in a file
     size <- text -> n:u64 {
         text -> first
@@ -480,4 +504,14 @@ test "folders" {
     must full
     "/tmp/coal-os-test/two" -> paths.remove
     "/tmp/coal-os-test" -> paths.remove
+}
+
+test "secret files" {
+    +paths = Paths(linux)
+    ("/tmp/coal-secret-test", "one") -> paths.secret
+    ("/tmp/coal-secret-test", "three") -> paths.secret
+    must ("/tmp/coal-secret-test" -> paths.size) == 5
+    +facts:u8[256] = 0
+    must ((4, "/tmp/coal-secret-test\0", facts) -> linux.call) == 0 and facts[24] == 0x80 and facts[25] == 0x81
+    "/tmp/coal-secret-test" -> paths.remove
 }

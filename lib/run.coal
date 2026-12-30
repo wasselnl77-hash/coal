@@ -1,16 +1,28 @@
 // Starts other programs: "ls" -> run, "-l" -> run, then run.go is what it answered (0 is good).
 // To read what it says: -> run.start, then * run.next { run.piece -> ... }, then run.wait.
+// To do something else meanwhile: one Run for each program, their run.number -> wait from lib/wait.coal, and when
+// something is there, run.next reads it without waiting.
 #Run(linux) {
     +bytes:u8[16384] = 0
     +used:u64 = 0
     +words:u64[256] = 0
     +count:u64 = 0
+    // What it finds in its environment, like LC_ALL=C, on top of what this program has
+    +extra:u8[2048] = 0
+    +extra_used:u64 = 0
+    +extra_at:u64[16] = 0
+    +extras:u64 = 0
     +vars:u64[1024] = 0
     +path:u8[1024] = 0
-    +ends:u8[8] = 0
     +status:u8[8] = 0
-    +from:u64 = 0
+    // Where it is heard, and where it listens, below zero for not at all
+    +from:i64 = -1
+    +into:i64 = -1
     +id:u64 = 0
+    +ended = false
+    +silent = false
+    +together = false
+    +alone = false
     +said:u8[4096] = 0
     +got:u64 = 0
 
@@ -24,10 +36,30 @@
         count + 1 -> count
         0 -> words[count]
     }
+    // "C" -> run["LC_ALL"]
+    set <- (name:text, value:text) {
+        ? extras == 16 or extra_used + name.length + value.length + 2 > 2048 { fail "this is too much for one program" }
+        extra_used -> extra_at[extras]
+        extras + 1 -> extras
+        name -> extra[extra_used..]
+        '=' -> extra[extra_used + name.length]
+        extra_used + name.length + 1 -> extra_used
+        value -> extra[extra_used..]
+        0 -> extra[extra_used + value.length]
+        extra_used + value.length + 1 -> extra_used
+    }
+    // Ready for another program. `quiet` and `bound` stay.
     clear <- {
         0 -> used
         0 -> count
+        0 -> extra_used
+        0 -> extras
     }
+    // It gets nothing to read, and nobody sees its complaints
+    quiet <- { true -> silent }
+    // It ends when this program ends, however that happens
+    bound <- { true -> together }
+
     can_run <- length:u64 -> yes:bool {
         0 -> path[length]
         ((21, path[0..], 1) -> linux.call) == 0 -> yes
@@ -62,38 +94,109 @@
         }
         fail "there is no such program"
     }
-    begin <- listen:bool {
-        ? id != 0 { fail "the last program is still running, wait for it first" }
-        -> look
-        +n = linux.env_count < 1023 ? linux.env_count ! 1023
-        *i : n { linux.env[i].address -> vars[i] }
+    // Whether run["..."] says something else about this variable
+    replaced <- one:text -> yes:bool {
+        false -> yes
+        *i : extras {
+            +a = extra_at[i]
+            +k = 0
+            * k < one.length and one[k] == extra[a + k] and one[k] != '=' { k + 1 -> k }
+            ? k < one.length and one[k] == '=' and extra[a + k] == '=' { true -> yes }
+        }
+    }
+    collect <- {
+        +n = 0
+        *i : extras {
+            extra[extra_at[i]..].address -> vars[n]
+            n + 1 -> n
+        }
+        *i : linux.env_count {
+            ? n == 1023 { leave }
+            +one = linux.env[i]
+            ? one -> replaced { next }
+            one.address -> vars[n]
+            n + 1 -> n
+        }
         0 -> vars[n]
-        ? listen { ? ((293, ends[0..], 0x80000) -> linux.call) < 0 { fail "there is no way to listen to it" } }
+    }
+    shut <- n:i64 { ? n >= 0 { +r = (3, n) -> linux.call } }
+    // From here on this is the new program, until it is replaced
+    become <- (in:i64, out:i64, none:i64, parent:i64) {
+        +r:i64 = 0
+        ? together {
+            (157, 1, 9) -> linux.call -> r
+            // It may have ended before that
+            ? ((110, 0) -> linux.call) != parent { * { (231, 127) -> linux.call -> r } }
+        }
+        ? in >= 0 { (33, in, 0) -> linux.call -> r } ! ? silent { (33, none, 0) -> linux.call -> r }
+        ? out >= 0 { (33, out, 1) -> linux.call -> r } ! ? silent and alone { (33, none, 1) -> linux.call -> r }
+        // Closing the terminal or Ctrl-C in it means somebody else then
+        ? alone { (112, 0) -> linux.call -> r }
+        ? silent { (33, none, 2) -> linux.call -> r }
+        // What this program keeps back, like Ctrl-C, reaches the new one
+        +nothing_held:u64[1] = 0
+        (14, 2, nothing_held, 0, 8) -> linux.call -> r
+        (59, path[0..], words, vars) -> linux.call -> r
+        * { (231, 127) -> linux.call -> r }
+    }
+    // Starts it, and with true this program listens to it
+    begin <- listen:bool { (listen, false) -> begin_with }
+    begin_with <- (listen:bool, talk_to:bool) {
+        ? id != 0 or ended { fail "the last program is still running, wait for it first" }
+        -> look
+        -> collect
+        +out:u32[2] = 0
+        +in:u32[2] = 0
+        +none:i64 = -1
+        ? silent {
+            (2, "/dev/null\0", 0x80002) -> linux.call -> none
+            ? none < 0 { fail "there is no /dev/null" }
+        }
+        ? listen {
+            ? ((293, out, 0x80000) -> linux.call) < 0 {
+                none -> shut
+                fail "there is no way to listen to it"
+            }
+        }
+        ? talk_to {
+            ? ((293, in, 0x80000) -> linux.call) < 0 {
+                none -> shut
+                ? listen {
+                    (out[0] -> i64) -> shut
+                    (out[1] -> i64) -> shut
+                }
+                fail "there is no way to talk to it"
+            }
+        }
+        +me = (39, 0) -> linux.call
         +child = (57, 0) -> linux.call
-        ? child < 0 { fail "no program can be started now" }
-        ? child == 0 {
-            // From here on this is the new program, until it is replaced.
-            ? listen { +heard = (33, ends[4], 1) -> linux.call }
-            +r = (59, path[0..], words, vars) -> linux.call
-            * { (231, 127) -> linux.call -> r }
+        ? child == 0 { (talk_to ? (in[0] -> i64) ! -1, listen ? (out[1] -> i64) ! -1, none, me) -> become }
+        none -> shut
+        ? listen {
+            (out[1] -> i64) -> shut
+            out[0] -> i64 -> from
+        }
+        ? talk_to {
+            (in[0] -> i64) -> shut
+            in[1] -> i64 -> into
+        }
+        ? child < 0 {
+            -> let_go
+            fail "no program can be started now"
         }
         child -> u64 -> id
-        ? listen {
-            +closed = (3, ends[4]) -> linux.call
-            ends[0] -> from
-        }
     }
     // Waits until it is done and answers its status
     wait -> r:u64 {
-        ? id == 0 { fail "no program is running" }
-        ? from != 0 {
-            +closed = (3, from) -> linux.call
-            0 -> from
-        }
-        * {
+        ? id == 0 and not ended { fail "no program is running" }
+        from -> shut
+        -1 -> from
+        -> said_all
+        * not ended {
             +w = (61, id, status[0..], 0, 0) -> linux.call
-            ? w != -4 { leave }
+            ? w != -4 { true -> ended }
         }
+        false -> ended
         0 -> id
         (status[0] & 127) != 0 ? 128 + (status[0] & 127) ! status[1] -> r
     }
@@ -101,9 +204,36 @@
         false -> begin
         wait -> r
     }
+    // Starts it and goes on. With `start` this program reads what it says, with `talk` it also gives it something to read.
     start <- { true -> begin }
+    talk <- { (true, true) -> begin_with }
+    // Starts something that has nothing to do with this program from then on, and goes on when this one ends
+    launch <- {
+        true -> alone
+        (false, false) -> begin_with ! why {
+            false -> alone
+            fail why
+        }
+        false -> alone
+        -> let_go
+    }
+    // Whether it is still at work
+    running -> yes:bool {
+        ? id != 0 and not ended { ((61, id, status[0..], 1, 0) -> linux.call) == (id -> i64) -> ended }
+        id != 0 and not ended -> yes
+    }
+    // For lib/wait.coal: there is something to read, or it has nothing more to say. Below zero while nobody listens.
+    number -> n:i64 { from -> n }
+    // Whether `next` would not have to wait
+    ready -> yes:bool {
+        false -> yes
+        ? from < 0 { done }
+        +asked:u64[1] = [(from -> u64) | 1 << 32]
+        ((7, asked, 1, 0) -> linux.call) > 0 -> yes
+    }
+    // Reads on, and waits when there is nothing yet. False when it has nothing more to say.
     next -> more:bool {
-        ? from == 0 { fail "start it first" }
+        ? from < 0 { fail "start it first" }
         * {
             +n = (0, from, said[0..], 4096) -> linux.call
             ? n == -4 { next }
@@ -113,4 +243,142 @@
         got > 0 -> more
     }
     piece -> t:text { said[0..got] -> t }
+    // Something for it to read, after `talk`. It may have ended or not read at all, and that is an answer.
+    say <- text {
+        ? into < 0 { fail "nobody is listening there" }
+        +ignore:u64[4] = [1, 0, 0, 0]
+        +before:u64[4] = 0
+        +s = (13, 13, ignore, before, 8) -> linux.call
+        +at = 0
+        +gone = false
+        * at < text.length and not gone {
+            +n = (1, into, text[at..], text.length - at) -> linux.call
+            ? n == -4 { next }
+            ? n <= 0 { true -> gone } ! { at + (n -> u64) -> at }
+        }
+        (13, 13, before, 0, 8) -> linux.call -> s
+        ? gone {
+            -> said_all
+            fail "it does not listen any more"
+        }
+    }
+    // That was everything
+    said_all <- {
+        into -> shut
+        -1 -> into
+    }
+    // Asks it to end. It can tidy up first, so it may take a while, or say no.
+    quit <- { ? id != 0 and not ended { +r = (62, id, 15) -> linux.call } }
+    // Ends it now, whatever it is doing, and forgets it. Nothing happens when nothing is running.
+    stop <- {
+        ? id != 0 and not ended {
+            +r = (62, id, 9) -> linux.call
+            * { ? ((61, id, 0, 0, 0) -> linux.call) != -4 { leave } }
+        }
+        -> let_go
+    }
+    // It goes on by itself, and this Run is free for another one
+    let_go <- {
+        from -> shut
+        -1 -> from
+        -> said_all
+        0 -> id
+        false -> ended
+    }
+}
+
+test "what a program answers" {
+    +run = Run(linux)
+    "sh" -> run
+    "-c" -> run
+    "exit 3" -> run
+    must run.go == 3
+    -> run.clear
+    "there-is-no-such-program" -> run
+    +r = run.go ! why {
+        must why == "there is no such program"
+        done
+    }
+    must false
+}
+
+test "listening" {
+    +run = Run(linux)
+    -> run.quiet
+    -> run.bound
+    "sh" -> run
+    "-c" -> run
+    "echo $COAL_TEST-$HOME; cat; echo no >&2" -> run
+    "yes" -> run["COAL_TEST"]
+    "here" -> run["HOME"]
+    must run.number < 0 and not run.ready and not run.running
+    -> run.start
+    must run.running and run.number > 2 and run.next and run.piece == "yes-here\n"
+    must not run.next and run.wait == 0 and not run.running and run.number < 0
+}
+
+test "talking" {
+    +run = Run(linux)
+    "tr" -> run
+    "a-z" -> run
+    "A-Z" -> run
+    -> run.talk
+    must not run.ready
+    "hello " -> run.say
+    "there" -> run.say
+    -> run.said_all
+    +n = 0
+    * run.next { n + run.piece.length -> n }
+    must n == 11 and run.wait == 0
+    // Somebody who does not listen
+    -> run.clear
+    "true" -> run
+    -> run.talk
+    must not run.next
+    "much" -> run.say ! why {
+        must why == "it does not listen any more" and run.wait == 0
+        done
+    }
+    must false
+}
+
+test "several, and ending them" {
+    +a = Run(linux)
+    +b = Run(linux)
+    "sleep" -> a
+    "100" -> a
+    "sh" -> b
+    "-c" -> b
+    "trap 'echo bye; exit 5' TERM; echo ready; while :; do sleep 0.01; done" -> b
+    -> a.start
+    -> b.start
+    must a.running and b.next and b.piece == "ready\n"
+    -> b.quit
+    must b.next and b.piece == "bye\n" and not b.next and b.wait == 5
+    +from = linux.clock.ms
+    -> a.stop
+    must linux.clock.ms - from < 1000 and not a.running and a.number < 0
+    -> a.stop
+    "0" -> a
+    -> a.clear
+    "sleep" -> a
+    "100" -> a
+    -> a.start
+    -> a.quit
+    must a.wait == 143
+}
+
+test "programs of their own" {
+    +run = Run(linux)
+    +look = Run(linux)
+    -> run.quiet
+    "sh" -> run
+    "-c" -> run
+    "sleep 0.05; test $(ps -o sid= -p $$) = $$ && touch /tmp/coal-launch-test" -> run
+    -> run.launch
+    must not run.running and run.number < 0
+    "sh" -> look
+    "-c" -> look
+    "for i in 1 2 3 4 5 6 7 8 9; do sleep 0.05; test -e /tmp/coal-launch-test && exec rm /tmp/coal-launch-test; done; exit 1" -> look
+    must look.go == 0
 }

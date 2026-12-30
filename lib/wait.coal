@@ -1,0 +1,166 @@
+// Waits for several things at once: other programs, the network, the keyboard, a time.
+// In every round you say what matters now, and get back what is there. Nothing has to be taken out again.
+//
+// +wait = Wait[8](linux)
+// * {
+//     host.number -> wait
+//     run.number -> wait
+//     5000 -> wait.within
+//     -> wait.go
+//     ? host.number -> wait.has { ... }
+//     ? run.number -> wait.has { ... }
+//     ? wait.quiet { ... }
+// }
+//
+// Everything that can be waited for has a `number`: Run, Socket, Host, Guest, Ending, Window. It is below zero while there
+// is nothing to wait for, and is left out then. 0 is what is typed.
+#Wait[most](linux) {
+    // As Linux wants it: which one, what is asked in the bits from 32 on, and what is there in the bits from 48 on
+    +asked:u64[most] = 0
+    +count:u64 = 0
+    +place:u64 = 0
+    +until_is:u64 = 0
+    +timed = false
+    // What was asked for belongs to the last round
+    +over = false
+    +calm = false
+
+    fresh <- {
+        ? not over { done }
+        false -> over
+        false -> timed
+        0 -> count
+    }
+    add <- (n:i64, what:u64) {
+        -> fresh
+        ? n < 0 { done }
+        ? count == most { fail "this is more than there is room for to wait at once" }
+        (n -> u64) | what << 32 -> asked[count]
+        count + 1 -> count
+    }
+    // Until there is something to read, or it has ended
+    <- n:i64 { (n, 1) -> add }
+    // Until it takes more
+    room_in <- n:i64 { (n, 4) -> add }
+    // Not longer than some milliseconds, or until a moment of linux.clock.ms. The first one counts.
+    within <- ms:u64 { linux.clock.ms + ms -> until }
+    until <- ms:u64 {
+        -> fresh
+        ? not timed or ms < until_is { ms -> until_is }
+        true -> timed
+    }
+    go <- {
+        -> fresh
+        ? count == 0 and not timed { fail "there is nothing to wait for" }
+        true -> over
+        0 -> place
+        false -> calm
+        * {
+            +left:i64 = -1
+            ? timed {
+                +now = linux.clock.ms
+                +rest = until_is > now ? until_is - now ! 0
+                (rest < 1000000000 ? rest ! 1000000000) -> i64 -> left
+            }
+            +n = (7, asked, count, left) -> linux.call
+            // -4: something else came up, like the window of a terminal that changed
+            ? n == -4 { next }
+            ? n < 0 { fail "Linux cannot wait for this" }
+            ? n > 0 { leave }
+            ? timed and linux.clock.ms >= until_is {
+                true -> calm
+                leave
+            }
+        }
+    }
+    look <- (n:i64, what:u64) -> yes:bool {
+        false -> yes
+        ? n < 0 { done }
+        // They are mostly asked for in the order they came in
+        *i : count {
+            +k = (place + i) % count
+            ? asked[k] & 0xFFFFFFFFFFFF != ((n -> u64) | what << 32) { next }
+            asked[k] >> 48 != 0 -> yes
+            // Only once, because the same number may be something new after this
+            asked[k] & 0xFFFFFFFFFFFF -> asked[k]
+            k + 1 -> place
+            leave
+        }
+    }
+    // Whether there is something to read or it has ended. True once in every round.
+    has <- n:i64 -> yes:bool { (n, 1) -> look -> yes }
+    has_room <- n:i64 -> yes:bool { (n, 4) -> look -> yes }
+    // Whether only the time has passed
+    quiet -> yes:bool { calm -> yes }
+}
+
+// Ctrl-C, or the system asks this program to end: with this place it can tidy up first. ending.number -> wait, and then
+// ending.asked says whether it is time. Create it only when you look at it, because nothing ends the program by itself then.
+#Ending(linux) {
+    // 1 is a terminal that was closed, 2 Ctrl-C, 15 the usual way to ask
+    +which:u64[1] = [1 | 1 << 1 | 1 << 14]
+    +held_back = (14, 0, which, 0, 8) -> linux.call
+    +fd = (289, -1, which, 8, 0x80800) -> linux.call
+    +yes_it_was = false
+
+    number -> n:i64 { fd -> n }
+    asked -> yes:bool {
+        +what:u64[16] = 0
+        ? ((0, fd, what, 128) -> linux.call) > 0 { true -> yes_it_was }
+        yes_it_was -> yes
+    }
+}
+
+test "only the time" {
+    +wait = Wait[2](linux)
+    +from = linux.clock.ms
+    30 -> wait.within
+    1000 -> wait.within
+    -> wait.go
+    +took = linux.clock.ms - from
+    must wait.quiet and took >= 30 and took < 900
+    -> wait.go ! why {
+        must why == "there is nothing to wait for"
+        done
+    }
+    must false
+}
+
+test "several at once" {
+    +wait = Wait[3](linux)
+    +one:u32[2] = 0
+    +two:u32[2] = 0
+    must ((293, one, 0x80000) -> linux.call) == 0 and ((293, two, 0x80000) -> linux.call) == 0
+    +a = one[0] -> i64
+    +b = two[0] -> i64
+    +n = (1, two[1], "x", 1) -> linux.call
+    -1 -> wait
+    a -> wait
+    b -> wait
+    -> wait.go
+    must not wait.quiet and not (a -> wait.has) and (b -> wait.has) and not (b -> wait.has) and not (-1 -> wait.has)
+    // In the next round only what is said again counts
+    a -> wait
+    (two[1] -> i64) -> wait.room_in
+    0 -> wait.within
+    -> wait.go
+    must not (b -> wait.has) and not (a -> wait.has) and ((two[1] -> i64) -> wait.has_room)
+    (3, one[1]) -> linux.call -> n
+    a -> wait
+    -> wait.go
+    must a -> wait.has
+    *i : 3 { a -> wait }
+    a -> wait ! { done }
+    must false
+}
+
+test "being asked to end" {
+    +ending = Ending(linux)
+    +wait = Wait[1](linux)
+    must not ending.asked
+    +me = (39, 0) -> linux.call
+    +r = (62, me, 15) -> linux.call
+    ending.number -> wait
+    -> wait.go
+    must (ending.number -> wait.has) and ending.asked and ending.asked
+}

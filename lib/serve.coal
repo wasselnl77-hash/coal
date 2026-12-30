@@ -1,0 +1,245 @@
+// Being the one others connect to. A host has a place in the network, and every guest is a connection of its own.
+//
+// +host = Host(linux)
+// +guest = Guest[4096](linux)
+// 8080 -> host.open
+// ? host.number -> guest.let_in { "hello\n" -> guest }
+//
+// For many at once, use Guest[4096][16] and lib/wait.coal, see examples/server.coal.
+<- os { Socket }
+<- wait { Wait }
+
+#Host(linux) {
+    +fd:i64 = -1
+    +where_to:u8[16] = 0
+
+    number -> n:i64 { fd -> n }
+    close <- {
+        ? fd >= 0 { +r = (3, fd) -> linux.call }
+        -1 -> fd
+    }
+    begin <- (port_is:u64, ip:u32) {
+        -> close
+        ? port_is > 65535 { fail "a port is a number up to 65535" }
+        (41, 2, 0x80801, 0) -> linux.call -> fd
+        ? fd < 0 { fail "there is no network" }
+        // Right after it ended, a program may have its port again
+        +yes:u32[1] = 1
+        +r = (54, fd, 1, 2, yes, 4) -> linux.call
+        *i : 16 { 0 -> where_to[i] }
+        2 -> where_to[0]
+        port_is >> 8 -> u8 -> where_to[2]
+        port_is & 255 -> u8 -> where_to[3]
+        *i : 4 { ip >> (24 - i * 8) & 255 -> u8 -> where_to[4 + i] }
+        (49, fd, where_to, 16) -> linux.call -> r
+        ? r < 0 {
+            -> close
+            ? r == -98 { fail "somebody else has this port" }
+            ? r == -13 { fail "ports below 1024 are for the system" }
+            fail "this port cannot be used"
+        }
+        (50, fd, 128) -> linux.call -> r
+        +long:u32[1] = 16
+        (51, fd, where_to, long) -> linux.call -> r
+    }
+    // Only programs on this computer can come in. Port 0 takes any that is free, and port_is says which.
+    open <- port_is:u64 { (port_is, 0x7F000001) -> begin }
+    // Everybody who can reach this computer
+    open_to_all <- port_is:u64 { (port_is, 0) -> begin }
+    port_is -> n:u64 { (where_to[2] -> u64) << 8 | where_to[3] -> n }
+}
+
+// One connection, with room for what was said and is not dealt with yet. It can be used again after it was closed.
+#Guest[room](linux) {
+    +fd:i64 = -1
+    +in:u8[room] = 0
+    +used:u64 = 0
+    +patience:u64 = 1000
+    +where_to:u64[2] = 0
+
+    // Below zero while nobody is there
+    number -> n:i64 { fd -> n }
+    here -> yes:bool { fd >= 0 -> yes }
+    close <- {
+        ? fd >= 0 {
+            // What was sent still arrives
+            +r = (48, fd, 1) -> linux.call
+            (3, fd) -> linux.call -> r
+        }
+        -1 -> fd
+        0 -> used
+    }
+    // Lets the next one in who is waiting at the host with this number, without waiting for anybody. Whether there was one.
+    let_in <- host:i64 -> yes:bool {
+        -> close
+        (288, host, 0, 0, 0x80800) -> linux.call -> fd
+        fd >= 0 -> yes
+        ? not yes {
+            -1 -> fd
+            done
+        }
+        // Small answers go at once
+        +one:u32[1] = 1
+        +r = (54, fd, 6, 1, one, 4) -> linux.call
+    }
+    // The other way around: goes to a host somewhere, like (0x7F000001, 8080) for this computer. This one waits.
+    visit <- (ip:u64, port_is:u64) {
+        -> close
+        (41, 2, 0x80001, 0) -> linux.call -> fd
+        ? fd < 0 { fail "there is no network" }
+        ((port_is >> 8 & 255) | (port_is & 255) << 8) << 16 | 2 | (ip >> 24 & 255 | (ip >> 16 & 255) << 8 | (ip >> 8 & 255) << 16 | (ip & 255) << 24) << 32 -> where_to[0]
+        +r = (42, fd, where_to, 16) -> linux.call
+        ? r < 0 {
+            -> close
+            fail "nobody answers there"
+        }
+        // From here on nothing waits any more
+        (72, fd, 4, 0x800) -> linux.call -> r
+    }
+    // Takes in what has arrived, without waiting. False when they have gone, and also when they said more than there is
+    // room for: then they are sent away.
+    hear -> yes:bool {
+        false -> yes
+        ? fd < 0 { done }
+        ? used == room {
+            -> close
+            done
+        }
+        +n = (0, fd, in[used..], room - used) -> linux.call
+        ? n == -11 or n == -4 {
+            true -> yes
+            done
+        }
+        ? n <= 0 {
+            -> close
+            done
+        }
+        used + (n -> u64) -> used
+        true -> yes
+    }
+    // Everything that was said and not dropped yet
+    said -> t:text { in[0..used] -> t }
+    // So many bytes from the front are dealt with
+    drop <- n:u64 {
+        ? n >= used {
+            0 -> used
+            done
+        }
+        in[n..used] -> in[0..]
+        used - n -> used
+    }
+    // How long an answer may wait for somebody who does not read, in milliseconds. After that they are sent away.
+    waits <- ms:u64 { ms -> patience }
+    <- text {
+        ? fd < 0 { fail "nobody is there" }
+        +at = 0
+        +until = linux.clock.ms + patience
+        * at < text.length {
+            // 0x4040: without waiting, and somebody who has gone is an answer and not the end of the program
+            +n = (44, fd, text[at..], text.length - at, 0x4040, 0, 0) -> linux.call
+            ? n > 0 {
+                at + (n -> u64) -> at
+                next
+            }
+            ? n == -4 { next }
+            ? n == -11 {
+                +now = linux.clock.ms
+                +asked:u64[1] = [(fd -> u64) | 4 << 32]
+                ? now < until and ((7, asked, 1, until - now) -> linux.call) != 0 { next }
+                -> close
+                fail "they do not read what is sent"
+            }
+            -> close
+            fail "the connection is gone"
+        }
+    }
+}
+
+test "guests" {
+    +host = Host(linux)
+    +wait = Wait[4](linux)
+    +guest = Guest[8](linux)
+    +socket = Socket(linux)
+    +got:u8[20] = 0
+    0 -> host.open
+    must host.port_is > 1023 and not (host.number -> guest.let_in) and guest.number < 0
+    (1, 0x7F000001, host.port_is) -> socket.open
+    host.number -> wait
+    2000 -> wait.within
+    -> wait.go
+    must (host.number -> wait.has) and (host.number -> guest.let_in) and guest.here
+    must guest.hear and guest.said == ""
+    "one two" -> socket.write
+    guest.number -> wait
+    -> wait.go
+    must guest.hear and guest.said == "one two"
+    4 -> guest.drop
+    must guest.said == "two"
+    "yes" -> guest
+    must 1000 -> socket.wait
+    must ((0, socket.number, got[0..], 20) -> linux.call) == 3 and got[0..3] == "yes"
+    // More than fits
+    "123456789" -> socket.write
+    guest.number -> wait
+    -> wait.go
+    must guest.hear and guest.said == "two12345" and not guest.hear and not guest.here
+    "x" -> guest ! why {
+        must why == "nobody is there"
+        done
+    }
+    must false
+}
+
+test "somebody who does not read" {
+    +host = Host(linux)
+    +guest = Guest[100](linux)
+    +socket = Socket(linux)
+    +much:u8[100000] = 'x'
+    0 -> host.open
+    (1, 0x7F000001, host.port_is) -> socket.open
+    must host.number -> guest.let_in
+    20 -> guest.waits
+    *i : 1000 {
+        much[0..] -> guest ! why {
+            must why == "they do not read what is sent" and not guest.here
+            done
+        }
+    }
+    must false
+}
+
+test "a port that is taken" {
+    +host = Host(linux)
+    +other = Host(linux)
+    0 -> host.open
+    host.port_is -> other.open ! why {
+        must why == "somebody else has this port" and other.number < 0
+        -> host.close
+        done
+    }
+    must false
+}
+
+test "both sides" {
+    +host = Host(linux)
+    +wait = Wait[2](linux)
+    +here = Guest[100](linux)
+    +there = Guest[100](linux)
+    0 -> host.open
+    (0x7F000001, host.port_is) -> there.visit
+    must there.here and (host.number -> here.let_in) and there.hear and there.said == ""
+    "hello" -> here
+    -> here.close
+    there.number -> wait
+    -> wait.go
+    must there.hear and there.said == "hello"
+    there.number -> wait
+    -> wait.go
+    must not there.hear and not there.here
+    -> host.close
+    (0x7F000001, host.port_is) -> there.visit ! why {
+        must why == "nobody answers there"
+        done
+    }
+    must false
+}
