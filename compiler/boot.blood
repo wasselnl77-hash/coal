@@ -665,7 +665,7 @@ wide:
     movw %ax, %ss
     movl $0x10400, %esi
     movl $0x100000, %edi
-    movl $((SECTORS - 2) * 128), %ecx
+    movl $KERNEL_LONGS, %ecx
     rep movsl
     movl $0x500, %esi
     movl $0x100000, %eax
@@ -682,8 +682,6 @@ mode: .word 0
 /// memory and the speed of the processor, says goodbye to the firmware, and starts the kernel.
 pub const EFI_ASM: str = r#".code64
 .globl _start
-.set BLOB_PAGES, (blob_end - blob + 4095) / 4096
-.set MAP_AT, (1 + BLOB_PAGES) * 4096
 top:
     .ascii "MZ"
     .org 60
@@ -695,18 +693,18 @@ pe: .ascii "PE\0\0"
 head:
     .word 0x20B
     .byte 2, 0
-    .long end - code, 0, 0, _start - top, code - top
+    .long CODE_SIZE, 0, 0, _start - top, code - top
     .quad 0
     .long 4096, 512
     .word 0, 0, 0, 0, 0, 0
-    .long 0, end - top, code - top, 0
+    .long 0, FILE_SIZE, code - top, 0
     .word 10, 0
     .quad 0, 0, 0, 0
     .long 0, 6
     .quad 0, 0, 0, 0, 0, 0
 head_end:
     .ascii ".text\0\0\0"
-    .long end - code, code - top, end - code, code - top, 0, 0
+    .long CODE_SIZE, code - top, CODE_SIZE, code - top, 0, 0
     .word 0, 0
     .long 0xE0000020
 .balign 4096
@@ -744,7 +742,7 @@ _start:
     movb $2, 56(%r14)
     leaq blob(%rip), %rsi
     leaq 4096(%r14), %rdi
-    movl $((blob_end - blob + 7) / 8), %ecx
+    movl $BLOB_QUADS, %ecx
     rep movsq
     leaq narrow(%rip), %rsi
     leaq 2048(%r14), %rdi
@@ -919,7 +917,7 @@ narrow:
     wrmsr
     leal 4096(%ebp), %esi
     movl $0x100000, %edi
-    movl $((blob_end - blob + 3) / 4), %ecx
+    movl $BLOB_LONGS, %ecx
     cld
     rep movsl
     movl %ebp, %esi
@@ -942,9 +940,4 @@ no_map: NO_MAP
 taken: TAKEN
 .balign 8
 blob:
-    .incbin "KERNEL"
-.balign 8
-blob_end:
-.balign 4096
-end:
 "#
