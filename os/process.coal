@@ -236,7 +236,7 @@ reason <- why:text -> n:u64 {
     close_all <- {
         *i : 16 {
             ? kinds[i] == fd_file { indexes[i] -> files.close ! { } }
-            ? kinds[i] == fd_socket { indexes[i] -> net.close ! { } }
+            ? kinds[i] == fd_socket { indexes[i] -> net.close }
             fd_none -> kinds[i]
         }
     }
@@ -667,7 +667,7 @@ reason <- why:text -> n:u64 {
         ? n == 41 {
             +f = free_fd
             ? a != 2 { fail "there is only IP version 4" }
-            b & 15 == 1 -> net.open -> indexes[f]
+            (b & 15 == 1 ? 1 ! c == 1 ? 3 ! 2) -> net.open -> indexes[f]
             fd_socket -> kinds[f]
             f -> answer
             done

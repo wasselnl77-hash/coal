@@ -1,17 +1,546 @@
-#Net {
-    +n:u64 = 0
-    open <- stream:bool -> i:u64 { ? n == 0 { fail "there is no network" }
-        0 -> i }
-    close <- i:u64 { ? i > 99 { fail "there is no network" } }
-    read <- i:u64 -> t:text { "" -> t }
-    finished <- i:u64 -> yes:bool { true -> yes }
-    took <- (i:u64, k:u64) { }
-    write <- (i:u64, text) -> k:u64 { 0 -> k }
-    can_read <- i:u64 -> yes:bool { true -> yes }
-    can_write <- i:u64 -> yes:bool { true -> yes }
-    connect <- (i:u64, ip:u64, door:u64) -> ok:bool { true -> ok }
-    aim <- (i:u64, ip:u64, door:u64) { }
-    finish <- i:u64 { }
-    there -> yes:bool { false -> yes }
-    address -> k:u64 { 0 -> k }
+// The internet: ARP, IP, ICMP, UDP and TCP, and DHCP to get an address. For programs that connect somewhere;
+// nobody can connect to us.
+<- ram { Page, Ram }
+<- card { Card, Frame }
+<- time { Time }
+
+stream = 1
+packets = 2
+echoes = 3
+
+// What a connection is doing
+closed = 0
+calling = 1
+connected = 2
+broken = 3
+
+// Bytes that may wait to be read, in pages of their own
+window = 16384
+
+#Net(machine, ram, card, time) {
+    +my_ip:u64 = 0
+    +mask:u64 = 0
+    +gateway:u64 = 0
+    +names:u64 = 0
+    // Asking for an address: 0 nobody asked, 1 asked around, 2 asked for one, 3 has it
+    +lease:u64 = 0
+    +lease_time:u64 = 0
+    +offered:u64 = 0
+    +server:u64 = 0
+    +ticket:u64 = 0
+    // Who has which hardware address
+    +known_ip:u64[8] = 0
+    +known_mac:u64[8] = 0
+    +known_next:u64 = 0
+    +asked_ip:u64 = 0
+    +asked_time:u64 = 0
+    +port_next:u64 = 0
+
+    +kinds:u64[8] = 0
+    +states:u64[8] = 0
+    +mine:u64[8] = 0
+    +theirs:u64[8] = 0
+    +ips:u64[8] = 0
+    // TCP: the next number to send, what they confirmed, and what we expect
+    +sent:u64[8] = 0
+    +confirmed:u64[8] = 0
+    +expected:u64[8] = 0
+    +ended:u8[8] = 0
+    +ending:u8[8] = 0
+    +left_alone:u8[8] = 0
+    // What waits to be read, and the piece that was sent last
+    +pages:u64[40] = 0
+    +first:u64[8] = 0
+    +waiting:u64[8] = 0
+    +piece:u64[8] = 0
+    +piece_flags:u64[8] = 0
+    +piece_time:u64[8] = 0
+    +tries:u64[8] = 0
+
+    there -> yes:bool { card.there -> yes }
+    address -> n:u64 { my_ip -> n }
+    name_server -> n:u64 { names -> n }
+
+    // ---- sending
+    mac_of <- ip:u64 -> mac:u64 {
+        *i : 8 {
+            ? known_ip[i] == ip and ip != 0 {
+                known_mac[i] -> mac
+                done
+            }
+        }
+        0 -> mac
+    }
+    put_mac <- (frame:u64, at:u64, mac:u64) {
+        +f = Frame(machine @ frame)
+        (at, mac >> 32) -> f.two
+        (at + 2, mac & 0xFFFFFFFF) -> f.four
+    }
+    ask_who <- ip:u64 {
+        ? asked_ip == ip and time.ms < asked_time + 500 { done }
+        ip -> asked_ip
+        time.ms -> asked_time
+        +at = card.room
+        +f = Frame(machine @ at)
+        (at, 0, 0xFFFFFFFFFFFF) -> put_mac
+        (at, 6, card.address) -> put_mac
+        (12, 0x0806) -> f.two
+        (14, 0x00010800) -> f.four
+        (18, 0x06040001) -> f.four
+        (at, 22, card.address) -> put_mac
+        (28, my_ip) -> f.four
+        (at, 32, 0) -> put_mac
+        (38, ip) -> f.four
+        42 -> card.send
+    }
+    // Finishes the packet in the card's room: `size` bytes behind the IP header. False if the way is not known yet.
+    ship <- (to:u64, protocol:u64, size:u64) -> ok:bool {
+        +at = card.room
+        +f = Frame(machine @ at)
+        +hop = to == 0xFFFFFFFF or to & mask == my_ip & mask ? to ! gateway
+        +mac = hop == 0xFFFFFFFF ? 0xFFFFFFFFFFFF ! (hop -> mac_of)
+        ? mac == 0 {
+            hop -> ask_who
+            false -> ok
+            done
+        }
+        (at, 0, mac) -> put_mac
+        (at, 6, card.address) -> put_mac
+        (12, 0x0800) -> f.two
+        (14, 0x4500) -> f.two
+        (16, size + 20) -> f.two
+        (18, machine.random.next & 0xFFFF) -> f.two
+        (20, 0x4000) -> f.two
+        (22, 64 << 8 | protocol) -> f.two
+        (24, 0) -> f.two
+        (26, my_ip) -> f.four
+        (30, to) -> f.four
+        (24, ((14, 20, 0) -> f.sum) ^ 0xFFFF) -> f.two
+        34 + size -> card.send
+        true -> ok
+    }
+    // The check sum of UDP and TCP also covers the addresses.
+    seal <- (to:u64, protocol:u64, size:u64, at:u64) {
+        +f = Frame(machine @ card.room)
+        (at, 0) -> f.two
+        +start = (my_ip >> 16) + (my_ip & 0xFFFF) + (to >> 16) + (to & 0xFFFF) + protocol + size
+        +sum = ((34, size, start) -> f.sum) ^ 0xFFFF
+        (at, sum == 0 ? 0xFFFF ! sum) -> f.two
+    }
+
+    // Sends the piece of connection i, again if needed. Flags: 1 end, 2 start, 8 push, 16 confirm.
+    send_piece <- i:u64 {
+        time.ms -> piece_time[i]
+        +f = Frame(machine @ card.room)
+        +flags = piece_flags[i]
+        +head = flags & 2 != 0 ? 24 ! 20
+        (34, mine[i]) -> f.two
+        (36, theirs[i]) -> f.two
+        (38, confirmed[i]) -> f.four
+        (42, flags & 16 != 0 ? expected[i] ! 0) -> f.four
+        (46, head / 4 << 12 | flags) -> f.two
+        (48, window - waiting[i]) -> f.two
+        (52, 0) -> f.two
+        ? flags & 2 != 0 { (54, 0x020405B4) -> f.four }
+        ? piece[i] > 0 {
+            +p = Page(machine @ pages[i * 5 + 4])
+            (34 + head, (0, piece[i]) -> p.part) -> f
+        }
+        (ips[i], 6, head + piece[i], 50) -> seal
+        +gone = (ips[i], 6, head + piece[i]) -> ship
+        // Without the way, try again as soon as somebody has answered
+        ? not gone { 0 -> piece_time[i] }
+    }
+    // Only says how far we are
+    confirm <- i:u64 {
+        +f = Frame(machine @ card.room)
+        (34, mine[i]) -> f.two
+        (36, theirs[i]) -> f.two
+        (38, sent[i]) -> f.four
+        (42, expected[i]) -> f.four
+        (46, 0x5010) -> f.two
+        (48, window - waiting[i]) -> f.two
+        (52, 0) -> f.two
+        (ips[i], 6, 20, 50) -> seal
+        +gone = (ips[i], 6, 20) -> ship
+    }
+
+    // ---- DHCP
+    ask_address <- request:bool {
+        time.ms -> lease_time
+        +at = card.room
+        +f = Frame(machine @ at)
+        *i : 300 { (34 + i, 0) -> f.one }
+        (34, 68 << 16 | 67) -> f.four
+        (38, 308) -> f.two
+        (40, 0) -> f.two
+        (42, 0x01010600) -> f.four
+        (46, ticket) -> f.four
+        (52, 0x8000) -> f.two
+        (at, 70, card.address) -> put_mac
+        (278, 0x63825363) -> f.four
+        (282, 0x3501) -> f.two
+        (284, request ? 3 ! 1) -> f.one
+        +n = 285
+        ? request {
+            (n, 0x3204) -> f.two
+            (n + 2, offered) -> f.four
+            (n + 6, 0x3604) -> f.two
+            (n + 8, server) -> f.four
+            n + 12 -> n
+        }
+        (n, 0x37030103) -> f.four
+        (n + 4, 0x06FF) -> f.two
+        +gone = (0xFFFFFFFF, 17, 308) -> ship
+    }
+    got_address <- (frame:u64, end:u64) {
+        +f = Frame(machine @ frame)
+        ? end < 285 or (46 -> f.get_four) != ticket or (278 -> f.get_four) != 0x63825363 { done }
+        +kind = 0
+        +n = 282
+        +new_mask = 0xFFFFFF00
+        +new_gateway = 0
+        +new_names = 0
+        * n + 1 < end and f.bytes[n] != 255 {
+            +option = f.bytes[n]
+            ? option == 0 {
+                n + 1 -> n
+                next
+            }
+            +size = f.bytes[n + 1]
+            ? n + 2 + size > end { leave }
+            ? option == 53 { f.bytes[n + 2] -> kind }
+            ? size >= 4 {
+                +value = (n + 2) -> f.get_four
+                ? option == 1 { value -> new_mask }
+                ? option == 3 { value -> new_gateway }
+                ? option == 6 { value -> new_names }
+                ? option == 54 { value -> server }
+            }
+            n + 2 + size -> n
+        }
+        ? kind == 2 and lease == 1 {
+            58 -> f.get_four -> offered
+            2 -> lease
+            true -> ask_address
+        }
+        ! ? kind == 5 and lease == 2 {
+            58 -> f.get_four -> my_ip
+            new_mask -> mask
+            new_gateway -> gateway
+            new_names == 0 ? new_gateway ! new_names -> names
+            3 -> lease
+        }
+        ! ? kind == 6 { 0 -> lease }
+    }
+
+    // ---- receiving
+    learn <- (ip:u64, mac:u64) {
+        ? ip == 0 { done }
+        *i : 8 {
+            ? known_ip[i] == ip {
+                mac -> known_mac[i]
+                done
+            }
+        }
+        ip -> known_ip[known_next]
+        mac -> known_mac[known_next]
+        (known_next + 1) % 8 -> known_next
+    }
+    // Puts bytes behind what already waits; answers how many fit
+    keep <- (i:u64, text) -> n:u64 {
+        +many = text.length > window - waiting[i] ? window - waiting[i] ! text.length
+        +done_now = 0
+        * done_now < many {
+            +at = (first[i] + waiting[i]) % window
+            +p = Page(machine @ pages[i * 5 + at / 4096])
+            +some = 4096 - at % 4096
+            ? some > many - done_now { many - done_now -> some }
+            (at % 4096, text[done_now..done_now + some]) -> p
+            waiting[i] + some -> waiting[i]
+            done_now + some -> done_now
+        }
+        many -> n
+    }
+    got_tcp <- (frame:u64, end:u64, from:u64) {
+        +f = Frame(machine @ frame)
+        ? end < 54 { done }
+        +size = end - 34
+        +start = (my_ip >> 16) + (my_ip & 0xFFFF) + (from >> 16) + (from & 0xFFFF) + 6 + size
+        ? ((34, size, start) -> f.sum) != 0xFFFF { done }
+        +their_port = 34 -> f.get_two
+        +my_port = 36 -> f.get_two
+        +number = 38 -> f.get_four
+        +ack = 42 -> f.get_four
+        +flags = f.bytes[47]
+        +head = (f.bytes[46] >> 4) * 4
+        ? 34 + head > end { done }
+        *i : 8 {
+            ? kinds[i] != stream or states[i] == closed or mine[i] != my_port or theirs[i] != their_port or ips[i] != from { next }
+            ? flags & 4 != 0 {
+                // They hung up
+                broken -> states[i]
+                1 -> ended[i]
+                0 -> piece_flags[i]
+                done
+            }
+            ? states[i] == calling {
+                ? flags & 0x12 != 0x12 or ack != sent[i] { done }
+                (number + 1) & 0xFFFFFFFF -> expected[i]
+                ack -> confirmed[i]
+                connected -> states[i]
+                0 -> piece_flags[i]
+                i -> confirm
+                done
+            }
+            ? flags & 16 != 0 and piece_flags[i] != 0 and ack == sent[i] {
+                ack -> confirmed[i]
+                0 -> piece[i]
+                0 -> piece_flags[i]
+                ? ending[i] == 2 { 3 -> ending[i] }
+            }
+            +bytes = end - 34 - head
+            ? bytes == 0 and flags & 1 == 0 { done }
+            // Only what comes next is taken, the rest will be sent again.
+            +skip = (expected[i] - number) & 0xFFFFFFFF
+            ? skip > bytes {
+                i -> confirm
+                done
+            }
+            +taken = (i, (34 + head + skip, end) -> f.part) -> keep
+            (expected[i] + taken) & 0xFFFFFFFF -> expected[i]
+            ? flags & 1 != 0 and taken == bytes - skip and ended[i] == 0 {
+                (expected[i] + 1) & 0xFFFFFFFF -> expected[i]
+                1 -> ended[i]
+            }
+            i -> confirm
+            done
+        }
+    }
+    got <- (frame:u64, size:u64) {
+        +f = Frame(machine @ frame)
+        ? size < 42 { done }
+        +type = 12 -> f.get_two
+        ? type == 0x0806 {
+            +from = 28 -> f.get_four
+            +mac = (22 -> f.get_two) << 32 | (24 -> f.get_four)
+            ? (38 -> f.get_four) != my_ip or my_ip == 0 { done }
+            (from, mac) -> learn
+            ? (20 -> f.get_two) == 1 {
+                // Somebody asks for us
+                +at = card.room
+                +a = Frame(machine @ at)
+                (at, 0, mac) -> put_mac
+                (at, 6, card.address) -> put_mac
+                (12, 0x0806) -> a.two
+                (14, 0x00010800) -> a.four
+                (18, 0x06040002) -> a.four
+                (at, 22, card.address) -> put_mac
+                (28, my_ip) -> a.four
+                (at, 32, mac) -> put_mac
+                (38, from) -> a.four
+                42 -> card.send
+            }
+            done
+        }
+        ? type != 0x0800 or f.bytes[14] != 0x45 { done }
+        +end = 14 + (16 -> f.get_two)
+        ? end > size or end < 42 or (20 -> f.get_two) & 0x3FFF != 0 { done }
+        +from = 26 -> f.get_four
+        +to = 30 -> f.get_four
+        +protocol = f.bytes[23]
+        ? protocol == 17 and (36 -> f.get_two) == 68 {
+            (frame, end) -> got_address
+            done
+        }
+        ? my_ip == 0 or to != my_ip { done }
+        ? protocol == 6 { (frame, end, from) -> got_tcp }
+        ! ? protocol == 1 {
+            ? f.bytes[34] == 8 and end < 1500 {
+                // An echo, please
+                +a = Frame(machine @ card.room)
+                (34, (34, end) -> f.part) -> a
+                (34, 0) -> a.two
+                (36, 0) -> a.two
+                (36, ((34, end - 34, 0) -> a.sum) ^ 0xFFFF) -> a.two
+                +gone = (from, 1, end - 34) -> ship
+            }
+            ! ? f.bytes[34] == 0 {
+                *i : 8 { ? kinds[i] == echoes and mine[i] == (38 -> f.get_two) and waiting[i] == 0 { +n = (i, (34, end) -> f.part) -> keep } }
+            }
+        }
+        ! ? protocol == 17 {
+            *i : 8 {
+                ? kinds[i] == packets and mine[i] == (36 -> f.get_two) and ips[i] == from and theirs[i] == (34 -> f.get_two) and waiting[i] == 0 {
+                    // One at a time, always at the start, so it lies in one piece
+                    0 -> first[i]
+                    +n = (i, (42, end) -> f.part) -> keep
+                }
+            }
+        }
+    }
+
+    // Takes what came in and repeats what got lost. To be called often.
+    poll <- {
+        ? not card.there { done }
+        *k : 32 {
+            +at = card.arrived
+            ? at == 0 { leave }
+            (at, card.size) -> got
+            -> card.next
+        }
+        ? lease == 0 or (lease < 3 and time.ms > lease_time + 3000) {
+            1 -> lease
+            machine.random.next & 0xFFFFFFFF -> ticket
+            false -> ask_address
+        }
+        *i : 8 {
+            ? kinds[i] != stream or states[i] == closed { next }
+            ? piece_flags[i] != 0 and time.ms > piece_time[i] + (300 << (tries[i] > 5 ? 5 ! tries[i])) {
+                ? piece_time[i] != 0 or time.ms & 63 == 0 { tries[i] + 1 -> tries[i] }
+                ? tries[i] > 8 {
+                    broken -> states[i]
+                    1 -> ended[i]
+                    0 -> piece_flags[i]
+                }
+                ! { i -> send_piece }
+            }
+            // We are finished: say so once everything has arrived
+            ? ending[i] == 1 and piece_flags[i] == 0 and states[i] == connected {
+                2 -> ending[i]
+                17 -> piece_flags[i]
+                0 -> piece[i]
+                0 -> tries[i]
+                (sent[i] + 1) & 0xFFFFFFFF -> sent[i]
+                i -> send_piece
+            }
+            ? left_alone[i] == 1 and (states[i] == broken or states[i] == calling or ending[i] == 3) { i -> drop }
+        }
+    }
+    drop <- i:u64 {
+        *k : 5 {
+            ? pages[i * 5 + k] != 0 { pages[i * 5 + k] -> ram.give }
+            0 -> pages[i * 5 + k]
+        }
+        0 -> kinds[i]
+        closed -> states[i]
+    }
+
+    // ---- for programs
+    open <- kind:u64 -> i:u64 {
+        ? not card.there { fail "there is no network" }
+        *k : 8 {
+            ? kinds[k] != 0 { next }
+            // Four pages wait for the reader, the fifth keeps what was sent.
+            *p : 5 { ? p == 0 or kind == stream { ram.take -> pages[k * 5 + p] } }
+            kind -> kinds[k]
+            closed -> states[k]
+            0 -> first[k]
+            0 -> waiting[k]
+            0 -> piece[k]
+            0 -> piece_flags[k]
+            0 -> ended[k]
+            0 -> ending[k]
+            0 -> left_alone[k]
+            0 -> ips[k]
+            49152 + (machine.random.next + port_next) % 16000 -> mine[k]
+            port_next + 1 -> port_next
+            k -> i
+            done
+        }
+        fail "too many files are open"
+    }
+    close <- i:u64 {
+        ? kinds[i] == stream and states[i] == connected {
+            1 -> left_alone[i]
+            ? ending[i] == 0 { 1 -> ending[i] }
+        }
+        ! { i -> drop }
+    }
+    finish <- i:u64 { ? kinds[i] == stream and ending[i] == 0 { 1 -> ending[i] } }
+    aim <- (i:u64, ip:u64, door:u64) {
+        ip -> ips[i]
+        door -> theirs[i]
+    }
+    // Answers false while it is still ringing
+    connect <- (i:u64, ip:u64, door:u64) -> ok:bool {
+        false -> ok
+        ? kinds[i] != stream {
+            (i, ip, door) -> aim
+            true -> ok
+            done
+        }
+        ? states[i] == connected {
+            true -> ok
+            done
+        }
+        ? states[i] == broken { fail "nobody answers" }
+        ? states[i] == calling or my_ip == 0 { done }
+        (i, ip, door) -> aim
+        machine.random.next & 0xFFFFFFFF -> confirmed[i]
+        (confirmed[i] + 1) & 0xFFFFFFFF -> sent[i]
+        calling -> states[i]
+        2 -> piece_flags[i]
+        0 -> tries[i]
+        i -> send_piece
+    }
+    can_read <- i:u64 -> yes:bool { waiting[i] > 0 or ended[i] == 1 -> yes }
+    can_write <- i:u64 -> yes:bool { kinds[i] != stream or (states[i] == connected and piece_flags[i] == 0) or states[i] == broken -> yes }
+    finished <- i:u64 -> yes:bool { ended[i] == 1 -> yes }
+    // What waits, as far as it lies in one piece
+    read <- i:u64 -> t:text {
+        +at = first[i]
+        +p = Page(machine @ pages[i * 5 + at / 4096])
+        +end = at % 4096 + waiting[i] > 4096 ? 4096 ! at % 4096 + waiting[i]
+        (at % 4096, end) -> p.part -> t
+    }
+    took <- (i:u64, n:u64) {
+        ? kinds[i] != stream {
+            // The rest of a packet is lost, as everywhere
+            0 -> waiting[i]
+            done
+        }
+        +tight = window - waiting[i] < 4096
+        (first[i] + n) % window -> first[i]
+        waiting[i] - n -> waiting[i]
+        ? tight and states[i] == connected and window - waiting[i] >= 4096 { i -> confirm }
+    }
+    // Answers how much it took, 0 if it has to wait
+    write <- (i:u64, text) -> n:u64 {
+        0 -> n
+        ? my_ip == 0 { done }
+        ? kinds[i] == stream {
+            ? states[i] != connected or ending[i] != 0 { fail "the connection is gone" }
+            ? piece_flags[i] != 0 { done }
+            +many = text.length > 1400 ? 1400 ! text.length
+            +p = Page(machine @ pages[i * 5 + 4])
+            (0, text[0..many]) -> p
+            many -> piece[i]
+            24 -> piece_flags[i]
+            0 -> tries[i]
+            (sent[i] + many) & 0xFFFFFFFF -> sent[i]
+            i -> send_piece
+            many -> n
+            done
+        }
+        ? text.length > 1400 { fail "this packet is too long" }
+        +f = Frame(machine @ card.room)
+        ? kinds[i] == packets {
+            (34, mine[i]) -> f.two
+            (36, theirs[i]) -> f.two
+            (38, text.length + 8) -> f.two
+            (42, text) -> f
+            (ips[i], 17, text.length + 8, 40) -> seal
+            +gone = (ips[i], 17, text.length + 8) -> ship
+            gone ? text.length ! 0 -> n
+        }
+        ! {
+            (34, text) -> f
+            (36, 0) -> f.two
+            (38, mine[i]) -> f.two
+            (36, ((34, text.length, 0) -> f.sum) ^ 0xFFFF) -> f.two
+            +gone = (ips[i], 1, text.length) -> ship
+            gone ? text.length ! 0 -> n
+        }
+    }
 }

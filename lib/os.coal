@@ -1,0 +1,482 @@
+// For programs that do more than read and write: the whole window, keys and mouse, folders, the network.
+// Works on Linux and on the Coal OS.
+
+// Special keys, as numbers no letter has
+up = 0x110001
+down = 0x110002
+left_key = 0x110003
+right_key = 0x110004
+home = 0x110005
+end_key = 0x110006
+page_up = 0x110007
+page_down = 0x110008
+delete_key = 0x110009
+clicked = 0x11000A
+nothing = 0x11FFFF
+
+// The window as a whole: "text" -> console, then -> console.show. Keys come one by one.
+#Console(linux) {
+    +out:u8[8192] = 0
+    +used:u64 = 0
+    +old:u8[64] = 0
+    +mode:u8[64] = 0
+    +box:u8[8] = 0
+    +wide:u64 = 80
+    +high:u64 = 24
+    +in:u8[64] = 0
+    +from:u64 = 0
+    +to:u64 = 0
+    +mouse_x:u64 = 0
+    +mouse_y:u64 = 0
+    +ready:u8[8] = 0
+
+    show <- {
+        +at = 0
+        * at < used {
+            +n = (1, 1, out[at..used], used - at) -> linux.call
+            ? n <= 0 { leave }
+            at + (n -> u64) -> at
+        }
+        0 -> used
+    }
+    byte <- c:u8 {
+        ? used == 8192 { -> show }
+        c -> out[used]
+        used + 1 -> used
+    }
+    <- text { *b : text { b -> byte } }
+    number <- n:u64 {
+        +digits:u8[20] = '0'
+        +rest = n
+        +first = 20
+        * {
+            first - 1 -> first
+            (rest % 10 + '0') -> u8 -> digits[first]
+            rest / 10 -> rest
+            ? rest == 0 { leave }
+        }
+        *b : digits[first..] { b -> byte }
+    }
+    // Column and row, from 0
+    go <- (x:u64, y:u64) {
+        "\x1b[" -> self_text
+        y + 1 -> number
+        ";" -> self_text
+        x + 1 -> number
+        "H" -> self_text
+    }
+    self_text <- text { *b : text { b -> byte } }
+
+    measure <- {
+        +r = (16, 1, 0x5413, box[0..]) -> linux.call
+        ? r == 0 and box[0] != 0 and box[2] != 0 {
+            box[0] + ((box[1] -> u64) << 8) -> high
+            box[2] + ((box[3] -> u64) << 8) -> wide
+        }
+    }
+    columns -> n:u64 { wide -> n }
+    rows -> n:u64 { high -> n }
+
+    // Every key at once and without an echo, clicks too, on an empty window
+    start <- {
+        +r = (16, 0, 0x5401, old[0..]) -> linux.call
+        ? r != 0 { fail "this program needs a terminal" }
+        old[0..] -> mode[0..]
+        mode[12] & 0xF4 -> mode[12]
+        mode[13] & 0x7F -> mode[13]
+        mode[1] & 0xFA -> mode[1]
+        1 -> mode[23]
+        +s = (16, 0, 0x5402, mode[0..]) -> linux.call
+        "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[2J" -> self_text
+        -> measure
+    }
+    stop <- {
+        "\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1006l\x1b[?1049l" -> self_text
+        -> show
+        +r = (16, 0, 0x5402, old[0..]) -> linux.call
+    }
+    // Whether a key comes within so many milliseconds
+    wait <- ms:u64 -> yes:bool {
+        true -> yes
+        ? from < to { done }
+        0 -> ready[0]
+        *i : 8 { 0 -> ready[i] }
+        1 -> ready[4]
+        +r = (7, ready[0..], 1, ms) -> linux.call
+        r > 0 -> yes
+    }
+    next_byte -> c:u8 {
+        ? from == to {
+            0 -> from
+            0 -> to
+            +n = (0, 0, in[0..], 64) -> linux.call
+            ? n <= 0 { fail "there are no more keys" }
+            n -> u64 -> to
+        }
+        in[from] -> c
+        from + 1 -> from
+    }
+    click_x -> n:u64 { mouse_x -> n }
+    click_y -> n:u64 { mouse_y -> n }
+
+    // Waits for a key: a letter as its Unicode number, or one of the names above
+    key -> k:u32 {
+        +c:u32 = next_byte
+        c -> k
+        ? c == 13 {
+            '\n' -> k
+            done
+        }
+        ? c == 127 {
+            '\b' -> k
+            done
+        }
+        ? c >= 0xC0 {
+            +more = c >= 0xF0 ? 3 ! c >= 0xE0 ? 2 ! 1
+            c & (more == 3 ? 7 ! more == 2 ? 15 ! 31) -> u32 -> c
+            *i : more { c << 6 | next_byte & 63 -> c }
+            c -> k
+            done
+        }
+        ? c != 0x1B { done }
+        // Only ESC, or the start of something longer?
+        ? not (20 -> wait) { done }
+        +kind = next_byte
+        nothing -> k
+        ? kind != '[' and kind != 'O' { done }
+        +n = 0
+        +parts:u64[3] = 0
+        +part = 0
+        +last:u8 = 0
+        * n < 20 {
+            next_byte -> last
+            n + 1 -> n
+            ? last >= '0' and last <= '9' { parts[part] * 10 + last - '0' -> parts[part] }
+            ! ? last == ';' { ? part < 2 { part + 1 -> part } }
+            ! ? last == '<' { }
+            ! { leave }
+        }
+        ? last == 'A' { up -> k }
+        ! ? last == 'B' { down -> k }
+        ! ? last == 'C' { right_key -> k }
+        ! ? last == 'D' { left_key -> k }
+        ! ? last == 'H' { home -> k }
+        ! ? last == 'F' { end_key -> k }
+        ! ? last == '~' {
+            parts[0] == 5 ? page_up ! parts[0] == 6 ? page_down ! parts[0] == 3 ? delete_key ! parts[0] == 1 ? home ! parts[0] == 4 ? end_key ! nothing -> k
+        }
+        ! ? last == 'M' and parts[0] == 0 and part == 2 {
+            parts[1] - 1 -> mouse_x
+            parts[2] - 1 -> mouse_y
+            clicked -> k
+        }
+        ! ? last == 'M' and parts[0] == 64 { up -> k }
+        ! ? last == 'M' and parts[0] == 65 { down -> k }
+    }
+}
+
+// What is in a folder: "/notes" -> folder.open, then * folder.next { folder.name ... }
+#Folder(linux) {
+    +path:u8[512] = 0
+    +buffer:u8[2048] = 0
+    +fd:i64 = -1
+    +at:u64 = 0
+    +filled:u64 = 0
+    +start:u64 = 0
+    +size:u64 = 0
+    +kind:u8 = 0
+
+    close <- {
+        ? fd >= 0 { +r = (3, fd) -> linux.call }
+        -1 -> fd
+    }
+    open <- text {
+        -> close
+        ? text.length > 511 { fail "this name is too long" }
+        text -> path[0..]
+        0 -> path[text.length]
+        (2, path[0..], 0x10000) -> linux.call -> fd
+        ? fd < 0 { fail "this folder cannot be opened" }
+        0 -> at
+        0 -> filled
+    }
+    // . and .. are left out
+    next -> more:bool {
+        false -> more
+        * {
+            ? at >= filled {
+                +n = (217, fd, buffer[0..], 2048) -> linux.call
+                ? n <= 0 {
+                    -> close
+                    done
+                }
+                n -> u64 -> filled
+                0 -> at
+            }
+            +line = buffer[at + 16] + ((buffer[at + 17] -> u64) << 8)
+            at + 19 -> start
+            buffer[at + 18] -> kind
+            0 -> size
+            * buffer[start + size] != 0 { size + 1 -> size }
+            at + line -> at
+            ? buffer[start..start + size] == "." or buffer[start..start + size] == ".." { next }
+            true -> more
+            done
+        }
+    }
+    name -> t:text { buffer[start..start + size] -> t }
+    is_folder -> yes:bool { kind == 4 -> yes }
+}
+
+// Changing what is in a folder
+#Paths(linux) {
+    +one:u8[512] = 0
+    +two:u8[512] = 0
+    +facts:u8[256] = 0
+
+    first <- text {
+        ? text.length > 511 { fail "this name is too long" }
+        text -> one[0..]
+        0 -> one[text.length]
+    }
+    look_at <- r:i64 {
+        ? r == -2 { fail "there is no such file" }
+        ? r == -17 { fail "it exists already" }
+        ? r == -39 { fail "this folder is not empty" }
+        ? r == -28 { fail "the disk is full" }
+        ? r == -16 { fail "somebody is using this file" }
+        ? r < 0 { fail "this is not possible" }
+    }
+    remove <- text {
+        text -> first
+        +r = (87, one[0..]) -> linux.call
+        ? r == -21 or r == -1 { (84, one[0..]) -> linux.call -> r }
+        r -> look_at
+    }
+    make_folder <- text {
+        text -> first
+        ((83, one[0..], 0x1ED) -> linux.call) -> look_at
+    }
+    rename <- (from:text, to:text) {
+        from -> first
+        ? to.length > 511 { fail "this name is too long" }
+        to -> two[0..]
+        0 -> two[to.length]
+        ((82, one[0..], two[0..]) -> linux.call) -> look_at
+    }
+    // Bytes in a file
+    size <- text -> n:u64 {
+        text -> first
+        ((4, one[0..], facts[0..]) -> linux.call) -> look_at
+        +sum = 0
+        *i : 8 { sum | (facts[48 + i] -> u64) << (i * 8) -> sum }
+        sum -> n
+    }
+    is_folder <- text -> yes:bool {
+        text -> first
+        ((4, one[0..], facts[0..]) -> linux.call) -> look_at
+        facts[25] & 0xF0 == 0x40 -> yes
+    }
+    // The folder this program was started in
+    here -> t:text {
+        +r = (79, two[0..], 512) -> linux.call
+        r -> look_at
+        two[0..(r -> u64) - 1] -> t
+    }
+    // Everything on the disk, not only on its way there
+    save <- { +r = (162, 0) -> linux.call }
+    // Starts a program in a new window. Only the Coal OS can do that.
+    window <- text {
+        text -> first
+        +r = (1000, one[0..]) -> linux.call
+        ? r < 0 { fail "this system has no windows to open" }
+    }
+}
+
+// Sleeps for some milliseconds
+#Nap(linux) {
+    +time:u8[16] = 0
+    <- ms:u64 {
+        *i : 8 { ms / 1000 >> (i * 8) & 255 -> u8 -> time[i] }
+        *i : 8 { ms % 1000 * 1000000 >> (i * 8) & 255 -> u8 -> time[8 + i] }
+        +r = (35, time[0..], 0) -> linux.call
+    }
+}
+
+// "10.0.2.2" to a number, fails for names
+ip_number <- text -> n:u64 {
+    +sum = 0
+    +part = 0
+    +dots = 0
+    +digits = 0
+    *c : text {
+        ? c == '.' {
+            ? digits == 0 { fail "this is not an address" }
+            sum << 8 | part -> sum
+            0 -> part
+            0 -> digits
+            dots + 1 -> dots
+            next
+        }
+        ? c < '0' or c > '9' { fail "this is not an address" }
+        part * 10 + c - '0' -> part
+        digits + 1 -> digits
+        ? part > 255 { fail "this is not an address" }
+    }
+    ? dots != 3 or digits == 0 { fail "this is not an address" }
+    sum << 8 | part -> n
+}
+
+// A socket: kind 1 is a connection (TCP), 2 sends packets (UDP), 3 echoes (ping)
+#Socket(linux) {
+    +fd:i64 = -1
+    +where_to:u8[16] = 0
+    +ready:u8[8] = 0
+
+    close <- {
+        ? fd >= 0 { +r = (3, fd) -> linux.call }
+        -1 -> fd
+    }
+    open <- (kind:u64, ip:u64, port_is:u64) {
+        -> close
+        (41, 2, kind == 1 ? 1 ! 2, kind == 3 ? 1 ! 0) -> linux.call -> fd
+        ? fd < 0 { fail "there is no network" }
+        2 -> where_to[0]
+        port_is >> 8 & 255 -> u8 -> where_to[2]
+        port_is & 255 -> u8 -> where_to[3]
+        *i : 4 { ip >> (24 - i * 8) & 255 -> u8 -> where_to[4 + i] }
+        +r = (42, fd, where_to[0..], 16) -> linux.call
+        ? r < 0 {
+            -> close
+            fail "nobody answers there"
+        }
+    }
+    write <- text {
+        +at = 0
+        * at < text.length {
+            +n = (1, fd, text[at..], text.length - at) -> linux.call
+            ? n <= 0 { fail "the connection is gone" }
+            at + (n -> u64) -> at
+        }
+    }
+    wait <- ms:u64 -> yes:bool {
+        *i : 8 { 0 -> ready[i] }
+        fd & 255 -> u8 -> ready[0]
+        1 -> ready[4]
+        +r = (7, ready[0..], 1, ms) -> linux.call
+        r > 0 -> yes
+    }
+    // Which file number it has, for those who read into memory of their own
+    number -> n:i64 { fd -> n }
+}
+
+// Finds the address of a name by asking the name server
+#Names(linux) {
+    +socket = Socket(linux)
+    +buffer:u8[1024] = 0
+    +path:u8[24] = 0
+
+    server -> ip:u64 {
+        "/etc/resolv.conf" -> path[0..]
+        0 -> path[16]
+        +fd = (2, path[0..], 0) -> linux.call
+        ? fd < 0 { fail "there is no network" }
+        +n = (0, fd, buffer[0..], 1000) -> linux.call
+        +r = (3, fd) -> linux.call
+        ? n <= 0 { fail "there is no network" }
+        +size = n -> u64
+        *i : size {
+            ? i + 11 < size and (i == 0 or buffer[i - 1] == '\n') and buffer[i..i + 11] == "nameserver " {
+                +to = i + 11
+                * to < size and buffer[to] > ' ' { to + 1 -> to }
+                buffer[i + 11..to] -> ip_number -> ip
+                done
+            }
+        }
+        fail "there is no name server"
+    }
+    <- host:text -> ip:u64 {
+        +known = host -> ip_number ! 0
+        ? known != 0 {
+            known -> ip
+            done
+        }
+        ? host.length == 0 or host.length > 200 { fail "this is no name" }
+        +asked = server
+        *try_is : 3 {
+            *i : 12 { 0 -> buffer[i] }
+            0xC0 -> buffer[0]
+            try_is -> u8 -> buffer[1]
+            1 -> buffer[2]
+            1 -> buffer[5]
+            // The name in pieces, each behind its length
+            +n = 12
+            +from = 0
+            *i : host.length + 1 {
+                ? i == host.length or host[i] == '.' {
+                    ? i == from or i - from > 63 { fail "this is no name" }
+                    i - from -> u8 -> buffer[n]
+                    host[from..i] -> buffer[n + 1..]
+                    n + 1 + i - from -> n
+                    i + 1 -> from
+                }
+            }
+            0 -> buffer[n]
+            0 -> buffer[n + 1]
+            1 -> buffer[n + 2]
+            0 -> buffer[n + 3]
+            1 -> buffer[n + 4]
+            n + 5 -> n
+            (2, asked, 53) -> socket.open
+            buffer[0..n] -> socket.write
+            ? not (2000 -> socket.wait) { next }
+            +got = (0, socket.number, buffer[0..], 1024) -> linux.call
+            -> socket.close
+            ? got < 12 { next }
+            +size = got -> u64
+            ? buffer[3] & 15 == 3 { fail "nobody has this name" }
+            +answers = buffer[7]
+            +p = n
+            *a : answers {
+                // The name again, or a pointer to it
+                * p < size and buffer[p] != 0 and buffer[p] < 0xC0 { p + 1 + buffer[p] -> p }
+                ? p >= size { leave }
+                p + (buffer[p] >= 0xC0 ? 2 ! 1) -> p
+                ? p + 10 > size { leave }
+                +length = ((buffer[p + 8] -> u64) << 8) + buffer[p + 9]
+                ? buffer[p + 1] == 1 and length == 4 and p + 14 <= size {
+                    ((buffer[p + 10] -> u64) << 24) + ((buffer[p + 11] -> u64) << 16) + ((buffer[p + 12] -> u64) << 8) + buffer[p + 13] -> ip
+                    done
+                }
+                p + 10 + length -> p
+            }
+            fail "nobody has this name"
+        }
+        fail "the name server does not answer"
+    }
+}
+
+test "addresses" {
+    must ("10.0.2.2" -> ip_number) == 0x0A000202
+    must ("10.0.2" -> ip_number ! 1) == 1 and ("10.0.2.256" -> ip_number ! 1) == 1 and ("a.b.c.d" -> ip_number ! 1) == 1
+}
+
+test "folders" {
+    +paths = Paths(linux)
+    "/tmp/coal-os-test/one" -> paths.remove ! { }
+    "/tmp/coal-os-test/two" -> paths.remove ! { }
+    "/tmp/coal-os-test" -> paths.remove ! { }
+    "/tmp/coal-os-test" -> paths.make_folder
+    "/tmp/coal-os-test/one" -> paths.make_folder
+    ("/tmp/coal-os-test/one", "/tmp/coal-os-test/two") -> paths.rename
+    +folder = Folder(linux)
+    "/tmp/coal-os-test" -> folder.open
+    must folder.next and folder.name == "two" and folder.is_folder
+    must not folder.next
+    must "/tmp/coal-os-test" -> paths.is_folder
+    +full = false
+    "/tmp/coal-os-test" -> paths.remove ! { true -> full }
+    must full
+    "/tmp/coal-os-test/two" -> paths.remove
+    "/tmp/coal-os-test" -> paths.remove
+}

@@ -10,6 +10,7 @@
 <- screen { Screen }
 <- terminals { Terminals }
 <- wish { Wish }
+<- card { Card }
 <- net { Net }
 <- programs { Programs }
 <- shell { Shell, word }
@@ -137,6 +138,31 @@
         "\x04" -> input.say
     }
 
+    // Programs look for the name server where Linux has it.
+    tell_names <- ip:u64 {
+        ("/etc", time.stamp) -> fat.create_folder ! { }
+        +f = ("/etc/resolv.conf", true, true) -> files.open
+        +line:u8[64] = 0
+        "nameserver " -> line[0..11]
+        +n = 11
+        *i : 4 {
+            +b = ip >> (24 - i * 8) & 255
+            ? b >= 100 {
+                b / 100 + '0' -> u8 -> line[n]
+                n + 1 -> n
+            }
+            ? b >= 10 {
+                b / 10 % 10 + '0' -> u8 -> line[n]
+                n + 1 -> n
+            }
+            b % 10 + '0' -> u8 -> line[n]
+            i < 3 ? '.' ! '\n' -> line[n + 1]
+            n + 2 -> n
+        }
+        +w = (f, 0, line[0..n]) -> files.write
+        f -> files.close
+    }
+
     // Everything that was typed and moved
     events <- {
         *i : 256 {
@@ -213,7 +239,8 @@
     +screen = Screen(machine)
     +terminals = Terminals(machine, ram)
     +wish = Wish()
-    +net = Net()
+    +card = Card(machine, ram, pci)
+    +net = Net(machine, ram, card, time)
     +programs = Programs(machine, ram, files, fat, time, terminals, wish, net)
     +desk = Desk(machine, screen, terminals, programs, fat, time, ram)
     +power = Power(machine)
@@ -226,6 +253,7 @@
     }
     -> time.set
     -> pci.scan
+    -> card.start ! { }
     -> system.middle
     +problem:text = ""
     -> disk.find ! { "No Coal disk was found, so there are no files and programs.\n" -> problem }
@@ -233,11 +261,17 @@
     -> system.open_shell ! { }
     ? problem != "" { problem -> system.complain }
 
+    +known_names = 0
     +next_save = 0
     +next_paint = 0
     +dirty = true
     * {
         +busy = programs.turn
+        -> net.poll
+        ? net.name_server != known_names {
+            net.name_server -> known_names
+            known_names -> system.tell_names ! { }
+        }
         ? input.ready { -> system.events ! why { why -> system.complain } }
         -> system.look_after ! why { why -> system.complain }
         ? time.ms >= next_paint {
@@ -249,6 +283,6 @@
             -> disk.settle ! { }
             time.ms + 2000 -> next_save
         }
-        ? not busy { ?? input.ready or time.ms >= next_paint }
+        ? not busy { ?? input.ready or time.ms >= next_paint or card.arrived != 0 }
     }
 }

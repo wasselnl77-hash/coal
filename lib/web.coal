@@ -1,0 +1,166 @@
+// Asks a web server for something: "http://host/path" -> web.open, then * web.next { web.piece ... }
+<- os { Names, Socket }
+<- num { number }
+
+same_letters <- (a:text, b:text) -> yes:bool {
+    a.length == b.length -> yes
+    ? a.length != b.length { done }
+    *i : a.length { ? (a[i] | 32) != (b[i] | 32) { false -> yes } }
+}
+
+#Web(linux) {
+    +names = Names(linux)
+    +socket = Socket(linux)
+    +buffer:u8[4096] = 0
+    +from:u64 = 0
+    +to:u64 = 0
+    +answer:u64 = 0
+    // How much is still to come, if the server said so
+    +counted = false
+    +rest:u64 = 0
+    // Where a redirect leads
+    +place:u8[512] = 0
+    +place_size:u64 = 0
+    // Pieces with their sizes in between (chunked)
+    +chunks = false
+    +chunk:u64 = 0
+    +first_chunk = true
+    +over = false
+
+    status -> n:u64 { answer -> n }
+    leads_to -> t:text { place[0..place_size] -> t }
+
+    fill <- {
+        ? from == to {
+            0 -> from
+            0 -> to
+        }
+        ? to == 4096 { fail "the server sends something strange" }
+        ? not (15000 -> socket.wait) { fail "the server does not answer" }
+        +n = (0, socket.number, buffer[to..], 4096 - to) -> linux.call
+        ? n < 0 { fail "the connection is gone" }
+        ? n == 0 { true -> over }
+        to + (n -> u64) -> to
+    }
+    // One line without its end. Good until the next one.
+    line -> t:text {
+        * {
+            *i : from..to {
+                ? buffer[i] == '\n' {
+                    +start = from
+                    i + 1 -> from
+                    +end = i > start and buffer[i - 1] == 13 ? i - 1 ! i
+                    buffer[start..end] -> t
+                    done
+                }
+            }
+            ? over { fail "the server stopped in the middle" }
+            ? from > 0 {
+                buffer[from..to] -> buffer[0..]
+                to - from -> to
+                0 -> from
+            }
+            -> fill
+        }
+    }
+
+    open <- url:text {
+        ? url.length > 8 and url[0..8] == "https://" { fail "https needs encryption, and that is not built yet" }
+        +begin = url.length > 7 and url[0..7] == "http://" ? 7 ! 0
+        +slash = begin
+        * slash < url.length and url[slash] != '/' { slash + 1 -> slash }
+        +colon = begin
+        * colon < slash and url[colon] != ':' { colon + 1 -> colon }
+        +where_to = 80
+        ? colon < slash { url[colon + 1..slash] -> number -> where_to }
+        +ip = url[begin..colon] -> names
+        (1, ip, where_to) -> socket.open
+        // The request in one piece
+        0 -> to
+        "GET " -> add
+        ? slash < url.length { url[slash..] -> add } ! { "/" -> add }
+        " HTTP/1.1\x0d\nHost: " -> add
+        url[begin..slash] -> add
+        "\x0d\nUser-Agent: coal\x0d\nAccept: text/html, text/plain, */*\x0d\nConnection: close\x0d\n\x0d\n" -> add
+        buffer[0..to] -> socket.write
+        0 -> from
+        0 -> to
+        false -> over
+        false -> counted
+        false -> chunks
+        true -> first_chunk
+        0 -> chunk
+        0 -> place_size
+        +top = line
+        ? top.length < 12 or top[0..5] != "HTTP/" { fail "this is not a web server" }
+        top[9..12] -> number -> answer
+        * {
+            +l = line
+            ? l == "" { leave }
+            +cut = 0
+            * cut < l.length and l[cut] != ':' { cut + 1 -> cut }
+            ? cut == l.length { next }
+            +value = cut + 1
+            * value < l.length and l[value] == ' ' { value + 1 -> value }
+            ? (l[0..cut], "content-length") -> same_letters {
+                l[value..] -> number -> rest
+                true -> counted
+            }
+            ! ? (l[0..cut], "transfer-encoding") -> same_letters { true -> chunks }
+            ! ? (l[0..cut], "location") -> same_letters {
+                ? l.length - value <= 512 {
+                    l[value..] -> place[0..]
+                    l.length - value -> place_size
+                }
+            }
+        }
+    }
+    add <- text {
+        ? to + text.length > 4096 { fail "this address is too long" }
+        text -> buffer[to..]
+        to + text.length -> to
+    }
+
+    +piece_from:u64 = 0
+    +piece_to:u64 = 0
+    // Answers false at the end
+    next -> more:bool {
+        false -> more
+        ? counted and rest == 0 { done }
+        ? chunks and chunk == 0 {
+            ? not first_chunk { +skip = line }
+            false -> first_chunk
+            +l = line
+            +size = 0
+            *c : l {
+                +d = c >= '0' and c <= '9' ? c - '0' ! (c | 32) >= 'a' and (c | 32) <= 'f' ? (c | 32) - 'a' + 10 ! 99
+                ? d == 99 { leave }
+                size * 16 + d -> size
+            }
+            size -> chunk
+            ? chunk == 0 {
+                true -> counted
+                0 -> rest
+                done
+            }
+        }
+        ? from == to {
+            ? not over { -> fill }
+            ? from == to {
+                ? counted or chunks { fail "the server stopped in the middle" }
+                done
+            }
+        }
+        +n = to - from
+        ? counted and n > rest { rest -> n }
+        ? chunks and n > chunk { chunk -> n }
+        from -> piece_from
+        from + n -> piece_to
+        from + n -> from
+        ? counted { rest - n -> rest }
+        ? chunks { chunk - n -> chunk }
+        true -> more
+    }
+    piece -> t:text { buffer[piece_from..piece_to] -> t }
+    close <- { -> socket.close }
+}

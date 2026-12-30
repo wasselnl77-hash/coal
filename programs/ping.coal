@@ -1,0 +1,57 @@
+// Asks another computer whether it is there: ping NAME
+<- io { Out }
+<- os { Names, Socket, Nap }
+
+#Ping(linux) {
+    +socket = Socket(linux)
+    +packet:u8[64] = 'c'
+    open <- ip:u64 { (3, ip, 0) -> socket.open }
+    // Answers how many milliseconds it took
+    <- number_is:u64 -> ms:u64 {
+        8 -> packet[0]
+        0 -> packet[1]
+        0 -> packet[6]
+        number_is -> u8 -> packet[7]
+        +began = linux.clock.ms
+        packet[0..] -> socket.write
+        ? not (2000 -> socket.wait) { fail "no answer" }
+        +n = (0, socket.number, packet[0..], 64) -> linux.call
+        ? n < 8 { fail "no answer" }
+        linux.clock.ms - began -> ms
+    }
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    ? linux.count != 1 {
+        "ping NAME\n" -> out
+        !! 2
+    }
+    +names = Names(linux)
+    +ip = linux.args[0] -> names ! why {
+        why -> out
+        "\n" -> out
+        !! 1
+    }
+    +ping = Ping(linux)
+    ip -> ping.open ! why {
+        why -> out
+        "\n" -> out
+        !! 1
+    }
+    +nap = Nap(linux)
+    *i : 4 {
+        ? i > 0 { 500 -> nap }
+        *k : 4 {
+            ip >> (24 - k * 8) & 255 -> out.number
+            k < 3 ? "." ! ": " -> out
+        }
+        +ms = i + 1 -> ping ! why {
+            why -> out
+            "\n" -> out
+            next
+        }
+        ms -> out.number
+        " ms\n" -> out
+    }
+}

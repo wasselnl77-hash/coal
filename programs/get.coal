@@ -1,0 +1,39 @@
+// Fetches a file from the web: get http://example.com/file.txt [NAME]. Without a name it shows what it got.
+<- io { Out }
+<- web { Web }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +errors = Out(linux @ 2)
+    ? linux.count < 1 or linux.count > 2 {
+        "get ADDRESS [FILE]\n" -> errors
+        !! 2
+    }
+    +web = Web(linux)
+    linux.args[0] -> web.open ! why {
+        why -> errors
+        "\n" -> errors
+        !! 1
+    }
+    ? web.status != 200 {
+        "the server says " -> errors
+        web.status -> errors.number
+        "\n" -> errors
+        !! 1
+    }
+    ? linux.count == 1 {
+        * web.next { web.piece ~> out }
+        <~ out
+        !!
+    }
+    +file = Out(linux @ linux.args[1])
+    +sum = 0
+    * web.next {
+        sum + web.piece.length -> sum
+        web.piece -> file
+    }
+    sum -> out.number
+    " bytes in " -> out
+    linux.args[1] -> out
+    "\n" -> out
+}

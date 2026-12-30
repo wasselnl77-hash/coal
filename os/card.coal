@@ -1,0 +1,142 @@
+// Network cards by Intel: 82540 (the usual one in virtual machines) and 82574.
+<- ram { Ram }
+<- pci { Pci }
+
+#Intel(memory) {
+    get:u32[32768] <- @0
+    set:u32[32768] -> @0
+}
+
+// Room for one packet, and numbers in it with the big end first
+#Frame(memory) {
+    bytes:u8[2048] <- @0
+    fill:u8[2048]  -> @0
+
+    part <- (from:u64, to:u64) -> t:text { bytes[from..to] -> t }
+    <- (at:u64, text) { text -> fill[at..at + text.length] }
+    one <- (at:u64, n:u64) { n & 255 -> u8 -> fill[at] }
+    two <- (at:u64, n:u64) {
+        n >> 8 & 255 -> u8 -> fill[at]
+        n & 255 -> u8 -> fill[at + 1]
+    }
+    four <- (at:u64, n:u64) {
+        (at, n >> 16 & 0xFFFF) -> two
+        (at + 2, n & 0xFFFF) -> two
+    }
+    get_two <- at:u64 -> n:u64 { (bytes[at] -> u64) << 8 | bytes[at + 1] -> n }
+    get_four <- at:u64 -> n:u64 { (at -> get_two) << 16 | ((at + 2) -> get_two) -> n }
+    // The sum all of these protocols protect themselves with
+    sum <- (from:u64, size:u64, start:u64) -> n:u64 {
+        +s = start
+        *i : size / 2 { s + ((from + i * 2) -> get_two) -> s }
+        ? size % 2 == 1 { s + ((bytes[from + size - 1] -> u64) << 8) -> s }
+        * s > 0xFFFF { (s & 0xFFFF) + (s >> 16) -> s }
+        s -> n
+    }
+}
+
+#Ring(memory) {
+    get:u64[512] <- @0
+    put:u64[512] -> @0
+}
+
+arrivals = 16
+departures = 8
+
+#Card(machine, ram, pci) {
+    +base:u64 = 0
+    +mac:u64 = 0
+    +in_ring:u64 = 0
+    +out_ring:u64 = 0
+    +in_pages:u64[8] = 0
+    +out_pages:u64[4] = 0
+    +next_in:u64 = 0
+    +next_out:u64 = 0
+
+    there -> yes:bool { base != 0 -> yes }
+    // The address of the card, 48 bits
+    address -> n:u64 { mac -> n }
+
+    start <- {
+        *i : pci.count {
+            ? (i -> pci.kind) >> 8 != 0x0200 { next }
+            +d = i -> pci.device
+            +id = (d, 0) -> pci.read
+            ? id != 0x100E8086 and id != 0x100F8086 and id != 0x10D38086 { next }
+            (d, 0) -> pci.open -> base
+            leave
+        }
+        ? base == 0 { done }
+        +card = Intel(machine @ base)
+        // A clean start, no interrupts
+        0xFFFFFFFF -> card.set[0xD8 / 4]
+        card.get[0] | 0x04000000 -> card.set[0]
+        +until = machine.clock.ms + 20
+        ?? machine.clock.ms > until
+        0xFFFFFFFF -> card.set[0xD8 / 4]
+        card.get[0] | 0x40 -> card.set[0]
+        +low = card.get[0x5400 / 4]
+        +high = card.get[0x5404 / 4]
+        // Turned around, so the first byte is the highest
+        *i : 6 { mac << 8 | (i < 4 ? low >> (i * 8) & 255 ! high >> ((i - 4) * 8) & 255) -> mac }
+        *i : 128 { 0 -> card.set[0x5200 / 4 + i] }
+
+        ram.take -> in_ring
+        ram.take -> out_ring
+        *i : 8 { ram.take -> in_pages[i] }
+        *i : 4 { ram.take -> out_pages[i] }
+        +ring = Ring(machine @ in_ring)
+        *i : arrivals {
+            in_pages[i / 2] + i % 2 * 2048 -> ring.put[i * 2]
+            0 -> ring.put[i * 2 + 1]
+        }
+        in_ring -> u32 -> card.set[0x2800 / 4]
+        0 -> card.set[0x2804 / 4]
+        256 -> card.set[0x2808 / 4]
+        0 -> card.set[0x2810 / 4]
+        arrivals - 1 -> card.set[0x2818 / 4]
+        0x04008002 -> card.set[0x100 / 4]
+        out_ring -> u32 -> card.set[0x3800 / 4]
+        0 -> card.set[0x3804 / 4]
+        128 -> card.set[0x3808 / 4]
+        0 -> card.set[0x3810 / 4]
+        0 -> card.set[0x3818 / 4]
+        0x0060200A -> card.set[0x410 / 4]
+        0x010400FA -> card.set[0x400 / 4]
+    }
+
+    // A packet that came in: where it lies, 0 if there is none. Good until `next`.
+    arrived -> at:u64 {
+        0 -> at
+        ? base == 0 { done }
+        +ring = Ring(machine @ in_ring)
+        ? ring.get[next_in * 2 + 1] >> 32 & 1 == 0 { done }
+        in_pages[next_in / 2] + next_in % 2 * 2048 -> at
+    }
+    size -> n:u64 {
+        +ring = Ring(machine @ in_ring)
+        ring.get[next_in * 2 + 1] & 0xFFFF -> n
+    }
+    next <- {
+        +card = Intel(machine @ base)
+        +ring = Ring(machine @ in_ring)
+        0 -> ring.put[next_in * 2 + 1]
+        next_in -> u32 -> card.set[0x2818 / 4]
+        (next_in + 1) % arrivals -> next_in
+    }
+
+    // Where the next packet to send can be put together
+    room -> at:u64 { out_pages[next_out / 2] + next_out % 2 * 2048 -> at }
+    send <- size_is:u64 {
+        +card = Intel(machine @ base)
+        +ring = Ring(machine @ out_ring)
+        out_pages[next_out / 2] + next_out % 2 * 2048 -> ring.put[next_out * 2]
+        // End of packet, add the check bytes, tell when it is gone
+        (size_is < 60 ? 60 ! size_is) | 0x0B000000 -> ring.put[next_out * 2 + 1]
+        +mine = next_out
+        (next_out + 1) % departures -> next_out
+        next_out -> u32 -> card.set[0x3818 / 4]
+        +until = machine.clock.ms + 20
+        ?? ring.get[mine * 2 + 1] >> 32 & 1 == 1 or machine.clock.ms > until
+    }
+}
