@@ -1328,9 +1328,21 @@ fn Cg.settler(mut g: Cg, b: u64) -> str fails { Bad } {
     func
 }
 
+/// Whether `n` leaves something on the way with `~>`. What it sends to places it creates itself has to arrive before it ends.
 fn Ast.has_soon(a: Ast, n: u64) -> bool {
-    if a.nodes[n].kind is .Send && a.nodes[n].num == 1 { return true }
-    for k in a.nodes[n].kids { if a.has_soon(k) { return true } }
+    let own: Vec<str> = []
+    a.made_in(n, mut own)
+    a.sends_soon(n, own)
+}
+
+fn Ast.made_in(a: Ast, n: u64, mut own: Vec<str>) {
+    if a.nodes[n].kind is .Create && a.nodes[a.nodes[n].kids[0]].kind is .Make { own.push(a.nodes[n].text.clone()) }
+    for k in a.nodes[n].kids { a.made_in(k, mut own) }
+}
+
+fn Ast.sends_soon(a: Ast, n: u64, own: Vec<str>) -> bool {
+    if a.nodes[n].kind is .Send && a.nodes[n].num == 1 && !own.contains(a.nodes[a.nodes[n].kids[1]].text) { return true }
+    for k in a.nodes[n].kids { if a.sends_soon(k, own) { return true } }
     false
 }
 
@@ -1371,10 +1383,10 @@ fn Cg.door_leaks(mut g: Cg, b: u64, d: u64, deep: u64) -> bool fails { Bad } {
     if !g.leaks_of(b)? { return false }
     if deep > 16 { return true }
     let todo: Vec<u64> = [g.ast.blueprints[b].doors[d].body]
+    if g.ast.has_soon(todo[0]) { return true }
     while todo.len() > 0 {
         let n = todo.pop() ?? 0
         for k in g.ast.nodes[n].kids { todo.push(k) }
-        if g.ast.nodes[n].kind is .Send && g.ast.nodes[n].num == 1 { return true }
         if g.ast.nodes[n].kind is .Make | .Create {
             if g.find_blueprint(g.ast.nodes[n].full) is .Some(other) { if g.leaks_of(other)? { return true } }
         }
@@ -2052,7 +2064,7 @@ fn Cg.wants_machine(mut g: Cg, b: u64, deep: u64 = 0) -> bool fails { Bad } {
 }
 
 /// Checks a joined program and writes its IR.
-pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false) -> Program fails { Bad } {
+pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false, only_look: bool = false) -> Program fails { Bad } {
     let g = Cg { ast: move ast, sources: sources.clone(), funcs: Map.new(), tables: Map.new() }
     let count = g.ast.blueprints.len()
     for _ in 0..count { g.room() }
@@ -2060,9 +2072,11 @@ pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false) -> Pro
     let kernel = g.find_blueprint("Kernel")
     let main = g.find_blueprint("Main")
     if kernel.is_some() && main.is_some() { bad<()>(0, "a program is a #Kernel or a #Main, not both")? }
-    g.linux = main.is_some() || tests
+    // A module has nothing that starts, but it can still be looked through.
+    let module = only_look && main.is_none() && kernel.is_none()
+    g.linux = main.is_some() || tests || module
     let root = if main.is_some() { main } else { kernel }
-    if root.is_none() && !tests { bad<()>(0, "nothing starts here, a program needs #Kernel(machine) { } or #Main(linux) { }")? }
+    if root.is_none() && !tests && !module { bad<()>(0, "nothing starts here, a program needs #Kernel(machine) { } or #Main(linux) { }")? }
     if tests && g.ast.tests.len() == 0 { bad<()>(0, "there are no tests in here, write one like this: test \"adds up\" { must 1 + 1 == 2 }")? }
     g.lay_out()?
     // Everything is compiled, also what nobody uses: a mistake is a mistake.

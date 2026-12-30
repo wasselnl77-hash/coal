@@ -187,7 +187,7 @@ fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Bad
     }
 }
 
-/// Reads the program at `path` and every module it imports: next to the file first, then in `lib`.
+/// Reads the program at `path` and every module it imports: from the folder of the file first, then from `lib`.
 fn read_all(path: str, lib: str, mut sources: Vec<Source>)
     needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
     sources.push(Source { module: "", path: path.clone(), text: read_file(path)?, base: 0 })
@@ -197,18 +197,20 @@ fn read_all(path: str, lib: str, mut sources: Vec<Source>)
         let found = parse(sources[i].text, sources[i].base)?
         i += 1
         for imp in found.imports {
-            let have = false
-            for s in sources { if s.module == imp.module { have = true } }
-            if have { continue }
-            let near = std.path.join(here, "${imp.module}.coal")
+            let near = straight(std.path.join(here, "${imp.module}.coal"))
             let shared = std.path.join(lib, "${imp.module}.coal")
             // A program called json.coal that imports json means the one in the library.
             let own = sources[i - 1].path == "${imp.module}.coal" || sources[i - 1].path.ends_with("/${imp.module}.coal")
             let from = if !own && std.sys.Fs.exists(near)? { near } else { shared }
+            let have = false
+            for s in sources { if s.path == from && s.module != "" { have = true } }
+            let name = if from == shared { imp.module.clone() } else { module_name(std.path.parent(straight(path)) ?? ".", from, std.sys.Fs.exists(shared)?) }
+            sources[i - 1].uses.push((imp.module.clone(), name.clone()))
+            if have { continue }
             if !std.sys.Fs.exists(from)? { fail Bad { pos: imp.pos, msg: "there is no module called ${imp.module}, neither here nor in the library" } }
             let last = sources.len() - 1
             let base = sources[last].base + sources[last].text.len() + 1
-            sources.push(Source { module: imp.module.clone(), path: from.clone(), text: read_file(from)?, base })
+            sources.push(Source { module: name, path: from.clone(), text: read_file(from)?, base })
         }
         // Whoever calculates with decimal numbers can also show them, and that is written in Coal itself.
         if i == sources.len() {
@@ -280,7 +282,7 @@ fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
         return tidy(files)?
     }
     read_all(file, std.path.join(home()?, "lib"), mut sources)?
-    let p = compile_all(sources, verb == "test")?
+    let p = compile_all(sources, verb == "test", verb == "check")?
     if verb == "ir" {
         std.sys.Stdio.write_out(p.ir)?
         return 0

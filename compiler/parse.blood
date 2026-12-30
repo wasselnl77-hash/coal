@@ -892,7 +892,14 @@ fn parse_at(src: str, base: u64) -> Ast fails { Bad } {
             }
             a.blueprints.push(move b)
         } else if p.take("<-") {
-            let module = p.name("of the module")?
+            // parts/bar or ../shared/bar: the way from the folder of this file
+            let module = ""
+            while p.take("..") {
+                p.need("/", "behind ..")?
+                module.push("../")
+            }
+            module.push(p.name("of the module")?)
+            while p.take("/") { module.push("/${p.name("of the module")?}") }
             if p.sym("@") { return p.no("Coal does not load code from the internet, put the file next to yours")? }
             let names: Vec<(str, u64)> = []
             p.need("{", "and the names you want from it")?

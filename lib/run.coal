@@ -47,22 +47,18 @@
             ? end -> can_run { done }
             fail "there is no such program"
         }
-        *i : linux.env_count {
-            +v = linux.env[i]
-            ? v.length < 5 { next }
-            ? v[0..5] != "PATH=" { next }
-            +a = 5
-            * a < v.length {
-                +b = a
-                * b < v.length and v[b] != ':' { b + 1 -> b }
-                ? b > a and b - a + end < 1000 {
-                    v[a..b] -> path[0..]
-                    '/' -> path[b - a]
-                    bytes[0..end] -> path[b - a + 1..]
-                    ? (b - a + 1 + end) -> can_run { done }
-                }
-                b + 1 -> a
+        +v = linux.env["PATH"] ! "/usr/bin:/bin"
+        +a = 0
+        * a < v.length {
+            +b = a
+            * b < v.length and v[b] != ':' { b + 1 -> b }
+            ? b > a and b - a + end < 1000 {
+                v[a..b] -> path[0..]
+                '/' -> path[b - a]
+                bytes[0..end] -> path[b - a + 1..]
+                ? (b - a + 1 + end) -> can_run { done }
             }
+            b + 1 -> a
         }
         fail "there is no such program"
     }

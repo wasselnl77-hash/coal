@@ -1,0 +1,85 @@
+// What a program remembers until next time, in ~/.config/NAME/settings, one "name = value" per line.
+// "drunk" -> settings.open, then settings["wide"] ! "1280", "1920" -> settings["wide"], -> settings.save.
+<- data { Book }
+<- io { Lines, Out }
+<- os { Paths }
+<- text { trim, find }
+
+#Settings(linux) {
+    +book = Book[128, 32, note[200]]()
+    +path:note[400] = ""
+    +paths = Paths(linux)
+
+    // Reads what was saved. Nothing there yet is fine, then it starts empty.
+    open <- program:text {
+        -> book.clear
+        +home:text = linux.env["XDG_CONFIG_HOME"] ! ""
+        ? home.length > 0 { home -> path }
+        ! {
+            linux.env["HOME"] ! "" -> home
+            ? home.length == 0 or home.length > 300 { fail "nobody knows where the settings are, HOME is missing" }
+            "\(home)/.config" -> path
+        }
+        path -> paths.make_folder ! { }
+        ? path.length + program.length > 380 { fail "this name is too long" }
+        "\(path)/\(program)" -> path
+        path -> paths.make_folder ! { }
+        "\(path)/settings" -> path
+        -> read
+    }
+    // The same for a file of your own
+    open_file <- file:text {
+        -> book.clear
+        file -> path
+        -> read
+    }
+    read <- {
+        +in = Lines[1024](linux @ path) ! { done }
+        * in.next {
+            +line = in.line -> trim
+            ? line.length == 0 { next }
+            ? line[0] == '#' { next }
+            +sign = (line, "=") -> find ! { next }
+            +name = line[0..sign] -> trim
+            +value = line[sign + 1..] -> trim
+            ? name.length > 32 or value.length > 200 { next }
+            (name, value) -> book
+        }
+    }
+    at <- name:text -> value:text { book[name] -> value }
+    set <- (name:text, value:text) {
+        ? name.length == 0 or name.length > 32 or value.length > 200 { fail "a setting has up to 32 bytes for its name and 200 for its value" }
+        *c : name { ? c < 33 or c == '=' or c == '#' { fail "a name of a setting is one word" } }
+        *c : value { ? c == '\n' { fail "a setting is one line" } }
+        (name, value) -> book
+    }
+    count -> n:u64 { book.count -> n }
+    // First next to the old ones, so they are never half gone
+    save <- {
+        ? path.length == 0 { fail "open them first" }
+        +fresh:note[410] = "\(path).new"
+        +out = Out(linux @ fresh)
+        *i : book.count { "\(i -> book.name_of) = \(i -> book.nth)\n" ~> out }
+        <~ out
+        -out
+        (fresh, path) -> paths.rename
+    }
+}
+
+test "settings" {
+    +paths = Paths(linux)
+    "/tmp/coal-settings-test" -> paths.remove ! { }
+    +s = Settings(linux)
+    "/tmp/coal-settings-test" -> s.open_file
+    must s.count == 0 and (s["wide"] ! "no") == "no"
+    "1280" -> s["wide"]
+    "1920" -> s["wide"]
+    "a longer = one" -> s["title"]
+    -> s.save
+    "/tmp/coal-settings-test" -> s.open_file
+    must s.count == 2 and s["wide"] == "1920" and s["title"] == "a longer = one"
+    +bad = false
+    "x" -> s["two words"] ! { true -> bad }
+    must bad
+    "/tmp/coal-settings-test" -> paths.remove
+}
