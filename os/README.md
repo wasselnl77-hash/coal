@@ -3,6 +3,8 @@
 A small system with windows, written in Coal from the first instruction after the firmware to the browser. No Linux inside,
 no C, no library from anywhere else.
 
+![Three windows, 884 KB of memory](screenshot.png)
+
 ```
 os/build.sh --open        # in a window (QEMU)
 os/build.sh stick.img     # an image for a USB stick or a disk
