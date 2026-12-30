@@ -1,0 +1,514 @@
+// A terminal like the ones on Linux: letters, a cursor, and the usual escape sequences, so that programs written
+// for it look right. Its letters lie in pages it only has while it is open.
+<- ram { Page, Ram }
+<- keys { key_up, key_down, key_left, key_right, key_home, key_end, key_page_up, key_page_down, key_delete, key_insert, key_f }
+
+#Cells(memory) {
+    get:u16[2048] <- @0
+    put:u16[2048] -> @0
+}
+
+// Unicode to the letters our font has
+glyph <- u:u32 -> c:u8 {
+    '?' -> c
+    ? u < 0x80 { u -> u8 -> c }
+    ! ? u == 0xE4 { 0x84 -> c }
+    ! ? u == 0xF6 { 0x94 -> c }
+    ! ? u == 0xFC { 0x81 -> c }
+    ! ? u == 0xC4 { 0x8E -> c }
+    ! ? u == 0xD6 { 0x99 -> c }
+    ! ? u == 0xDC { 0x9A -> c }
+    ! ? u == 0xDF { 0xE1 -> c }
+    ! ? u == 0xE9 { 0x82 -> c }
+    ! ? u == 0xE0 { 0x85 -> c }
+    ! ? u == 0xE8 { 0x8A -> c }
+    ! ? u == 0xB0 { 0xF8 -> c }
+    ! ? u == 0xB5 { 0xE6 -> c }
+    ! ? u == 0xA7 { 0x15 -> c }
+    ! ? u == 0xB2 { 0xFD -> c }
+    ! ? u == 0xD7 { 0x9E -> c }
+    ! ? u == 0xF7 { 0xF6 -> c }
+    ! ? u == 0xB1 { 0xF1 -> c }
+    ! ? u == 0x20AC { 0xEE -> c }
+    ! ? u == 0x2022 { 0x07 -> c }
+    ! ? u == 0x2500 { 0xC4 -> c }
+    ! ? u == 0x2502 { 0xB3 -> c }
+    ! ? u == 0x250C { 0xDA -> c }
+    ! ? u == 0x2510 { 0xBF -> c }
+    ! ? u == 0x2514 { 0xC0 -> c }
+    ! ? u == 0x2518 { 0xD9 -> c }
+    ! ? u == 0x251C { 0xC3 -> c }
+    ! ? u == 0x2524 { 0xB4 -> c }
+    ! ? u == 0x252C { 0xC2 -> c }
+    ! ? u == 0x2534 { 0xC1 -> c }
+    ! ? u == 0x253C { 0xC5 -> c }
+    ! ? u == 0x2588 { 0xDB -> c }
+    ! ? u == 0x2580 { 0xDF -> c }
+    ! ? u == 0x2584 { 0xDC -> c }
+    ! ? u == 0x2591 { 0xB0 -> c }
+    ! ? u == 0x2592 { 0xB1 -> c }
+    ! ? u == 0x2593 { 0xB2 -> c }
+    ! ? u == 0x25A0 { 0xFE -> c }
+    ! ? u == 0x25B6 { 0x10 -> c }
+    ! ? u == 0x25C0 { 0x11 -> c }
+    ! ? u == 0x25B2 { 0x1E -> c }
+    ! ? u == 0x25BC { 0x1F -> c }
+    ! ? u == 0x2190 { 0x1B -> c }
+    ! ? u == 0x2191 { 0x18 -> c }
+    ! ? u == 0x2192 { 0x1A -> c }
+    ! ? u == 0x2193 { 0x19 -> c }
+    ! ? u == 0x2713 { 0xFB -> c }
+}
+
+#Terminal(machine, ram) {
+    +pages:u64[8] = 0
+    +is_open = false
+    +wide:u64 = 80
+    +high:u64 = 24
+    +x:u64 = 0
+    +y:u64 = 0
+    +kept_x:u64 = 0
+    +kept_y:u64 = 0
+    +look:u64 = 0
+    +cursor = true
+    +fresh = false
+    // Reading escape sequences
+    +mode:u64 = 0
+    +numbers:u64[8] = 0
+    +many:u64 = 0
+    +special:u8 = 0
+    +rune:u32 = 0
+    +rest:u64 = 0
+    // Keys that nobody has read yet
+    +keys:u8[1024] = 0
+    +first:u64 = 0
+    +waiting:u64 = 0
+    // How a program wants its keys: line by line with an echo, or each at once
+    +raw = false
+    +echo = true
+    +line:u8[256] = 0
+    +line_size:u64 = 0
+    +ended = false
+    +clicks = false
+
+    open <- (columns:u64, rows:u64) {
+        *i : 8 { ? pages[i] == 0 { ram.take -> pages[i] } }
+        true -> is_open
+        columns -> wide
+        rows -> high
+        0 -> look
+        0 -> mode
+        0 -> waiting
+        0 -> line_size
+        0 -> rest
+        -> calm
+        -> clear
+    }
+    close <- {
+        false -> is_open
+        *i : 8 {
+            ? pages[i] != 0 { pages[i] -> ram.give }
+            0 -> pages[i]
+        }
+    }
+    // Back to normal after a program
+    calm <- {
+        false -> raw
+        true -> echo
+        true -> cursor
+        false -> clicks
+        false -> ended
+        0 -> look
+    }
+    opened -> yes:bool { is_open -> yes }
+    columns_now -> n:u64 { wide -> n }
+    rows_now -> n:u64 { high -> n }
+    is_raw -> yes:bool { raw -> yes }
+    echoes -> yes:bool { echo -> yes }
+    wants_clicks -> yes:bool { clicks -> yes }
+    set_mode <- (as_raw:bool, with_echo:bool) {
+        as_raw -> raw
+        with_echo -> echo
+    }
+    // Whether something changed since the last time somebody asked
+    changed -> yes:bool {
+        fresh -> yes
+        false -> fresh
+    }
+
+    get <- (cx:u64, cy:u64) -> c:u16 {
+        +i = cy * wide + cx
+        +cells = Cells(machine @ (pages[i / 2048]))
+        cells.get[i % 2048] -> c
+    }
+    set <- (cx:u64, cy:u64, c:u16) {
+        +i = cy * wide + cx
+        +cells = Cells(machine @ (pages[i / 2048]))
+        c -> cells.put[i % 2048]
+    }
+    cursor_at -> n:u64 { cursor ? y * wide + (x >= wide ? wide - 1 ! x) ! 0xFFFF -> n }
+
+    // Empties cells from one place to another
+    blank <- (from:u64, to:u64) { *i : from..to { (i % wide, i / wide, 32) -> set } }
+    clear <- {
+        (0, wide * high) -> blank
+        0 -> x
+        0 -> y
+        true -> fresh
+    }
+    // Moves the lines from `at` on up or down by n
+    lines_up <- (at:u64, n:u64) {
+        ? at >= high { done }
+        *cy : at..high {
+            *cx : wide { (cx, cy, cy + n < high ? ((cx, cy + n) -> get) ! 32) -> set }
+        }
+    }
+    lines_down <- (at:u64, n:u64) {
+        ? at >= high { done }
+        *k : high - at {
+            +cy = high - 1 - k
+            *cx : wide { (cx, cy, cy >= at + n ? ((cx, cy - n) -> get) ! 32) -> set }
+        }
+    }
+    resize <- (columns:u64, rows:u64) {
+        ? columns == wide and rows == high { done }
+        // Growing goes from the end, shrinking from the start, so nothing is run over.
+        +skip = y >= rows ? y - rows + 1 ! 0
+        ? skip > 0 {
+            (0, skip) -> lines_up
+            y - skip -> y
+        }
+        +old_wide = wide
+        +old_high = high
+        *k : columns * rows {
+            +i = columns > old_wide ? columns * rows - 1 - k ! k
+            +cx = i % columns
+            +cy = i / columns
+            +c:u16 = 32
+            ? cx < old_wide and cy < old_high { (cx, cy) -> get -> c }
+            columns -> wide
+            (cx, cy, c) -> set
+            old_wide -> wide
+        }
+        columns -> wide
+        rows -> high
+        ? x > wide { wide -> x }
+        ? y >= high { high - 1 -> y }
+        true -> fresh
+    }
+
+    down <- {
+        ? y + 1 < high { y + 1 -> y }
+        ! { (0, 1) -> lines_up }
+    }
+    show_letter <- u:u32 {
+        ? x >= wide {
+            0 -> x
+            -> down
+        }
+        (x, y, look << 8 | (u -> glyph) -> u16) -> set
+        x + 1 -> x
+    }
+    number_or <- (i:u64, other:u64) -> n:u64 { i < many and numbers[i] != 0 ? numbers[i] ! other -> n }
+
+    style <- {
+        ? many == 0 { 0 -> look }
+        *i : many {
+            +n = numbers[i]
+            ? n == 0 { 0 -> look }
+            ! ? n == 1 { look | 4 -> look }
+            ! ? n == 2 or n == 90 { look & 3 | 2 -> look }
+            ! ? n == 7 { look | 1 -> look }
+            ! ? n == 22 or n == 39 { look & 1 -> look }
+            ! ? n == 27 { look & 6 -> look }
+        }
+    }
+    // The last letter of ESC [ 1 ; 2 X
+    obey <- c:u8 {
+        +n = (0, 1) -> number_or
+        ? c == 'm' { -> style }
+        ! ? c == 'H' or c == 'f' {
+            (((0, 1) -> number_or) > high ? high ! ((0, 1) -> number_or)) - 1 -> y
+            (((1, 1) -> number_or) > wide ? wide ! ((1, 1) -> number_or)) - 1 -> x
+        }
+        ! ? c == 'A' { n > y ? 0 ! y - n -> y }
+        ! ? c == 'B' { y + n >= high ? high - 1 ! y + n -> y }
+        ! ? c == 'C' { x + n >= wide ? wide - 1 ! x + n -> x }
+        ! ? c == 'D' { n > x ? 0 ! x - n -> x }
+        ! ? c == 'G' { n > wide ? wide - 1 ! n - 1 -> x }
+        ! ? c == 'd' { n > high ? high - 1 ! n - 1 -> y }
+        ! ? c == 'J' {
+            +what = (0, 0) -> number_or
+            +here = y * wide + (x >= wide ? wide - 1 ! x)
+            ? what == 0 { (here, wide * high) -> blank }
+            ! ? what == 1 { (0, here + 1) -> blank }
+            ! { (0, wide * high) -> blank }
+        }
+        ! ? c == 'K' {
+            +what = (0, 0) -> number_or
+            +here = x >= wide ? wide - 1 ! x
+            ? what == 0 { (y * wide + here, (y + 1) * wide) -> blank }
+            ! ? what == 1 { (y * wide, y * wide + here + 1) -> blank }
+            ! { (y * wide, (y + 1) * wide) -> blank }
+        }
+        ! ? c == 'L' { (y, n) -> lines_down }
+        ! ? c == 'M' { (y, n) -> lines_up }
+        ! ? c == 'X' { (y * wide + x, x + n > wide ? (y + 1) * wide ! y * wide + x + n) -> blank }
+        ! ? c == 'P' {
+            *cx : x..wide { (cx, y, cx + n < wide ? ((cx + n, y) -> get) ! 32) -> set }
+        }
+        ! ? c == '@' {
+            *k : wide - (x >= wide ? wide ! x) {
+                +cx = wide - 1 - k
+                (cx, y, cx >= x + n ? ((cx - n, y) -> get) ! 32) -> set
+            }
+        }
+        ! ? c == 's' {
+            x -> kept_x
+            y -> kept_y
+        }
+        ! ? c == 'u' {
+            kept_x -> x
+            kept_y -> y
+        }
+        ! ? c == 'n' and n == 6 { -> say_where }
+        ! ? (c == 'h' or c == 'l') and special == '?' {
+            +on = c == 'h'
+            ? numbers[0] == 25 { on -> cursor }
+            ! ? numbers[0] == 1000 or numbers[0] == 1006 { on -> clicks }
+            ! ? numbers[0] == 1049 { -> clear }
+        }
+    }
+    // A program asks where the cursor is, and gets it like typed keys
+    say_where <- {
+        "\x1b[" -> push
+        y + 1 -> push_number
+        ";" -> push
+        (x >= wide ? wide ! x + 1) -> push_number
+        "R" -> push
+    }
+
+    byte <- c:u8 {
+        ? mode == 1 {
+            0 -> mode
+            ? c == '[' {
+                2 -> mode
+                0 -> many
+                0 -> special
+                *i : 8 { 0 -> numbers[i] }
+            }
+            ! ? c == ']' { 3 -> mode }
+            ! ? c == '(' or c == ')' { 4 -> mode }
+            ! ? c == '7' {
+                x -> kept_x
+                y -> kept_y
+            }
+            ! ? c == '8' {
+                kept_x -> x
+                kept_y -> y
+            }
+            ! ? c == 'M' {
+                ? y > 0 { y - 1 -> y } ! { (0, 1) -> lines_down }
+            }
+            done
+        }
+        ? mode == 2 {
+            ? c >= '0' and c <= '9' {
+                ? many == 0 { 1 -> many }
+                ? many <= 8 and numbers[many - 1] < 10000 { numbers[many - 1] * 10 + c - '0' -> numbers[many - 1] }
+            }
+            ! ? c == ';' {
+                ? many == 0 { 1 -> many }
+                ? many < 8 { many + 1 -> many }
+            }
+            ! ? c >= '<' and c <= '?' { c -> special }
+            ! ? c >= '@' and c <= '~' {
+                0 -> mode
+                c -> obey
+            }
+            done
+        }
+        // Titles end with a bell or ESC \
+        ? mode == 3 {
+            ? c == 7 { 0 -> mode }
+            ! ? c == 0x1B { 4 -> mode }
+            done
+        }
+        ? mode == 4 {
+            0 -> mode
+            done
+        }
+        ? rest > 0 {
+            ? c & 0xC0 == 0x80 {
+                rune << 6 | c & 63 -> rune
+                rest - 1 -> rest
+                ? rest == 0 { rune -> show_letter }
+                done
+            }
+            0 -> rest
+        }
+        ? c == 0x1B { 1 -> mode }
+        ! ? c == '\n' {
+            0 -> x
+            -> down
+        }
+        ! ? c == 13 { 0 -> x }
+        ! ? c == '\b' { ? x > 0 { x - 1 -> x } }
+        ! ? c == '\t' {
+            * {
+                ' ' -> u32 -> show_letter
+                ? x % 8 == 0 or x >= wide { leave }
+            }
+        }
+        ! ? c == '\f' { -> clear }
+        ! ? c < 32 { }
+        ! ? c < 0x80 { c -> u32 -> show_letter }
+        ! ? c & 0xE0 == 0xC0 {
+            c & 31 -> rune
+            1 -> rest
+        }
+        ! ? c & 0xF0 == 0xE0 {
+            c & 15 -> rune
+            2 -> rest
+        }
+        ! ? c & 0xF8 == 0xF0 {
+            c & 7 -> rune
+            3 -> rest
+        }
+        ! { '?' -> u32 -> show_letter }
+    }
+    <- text {
+        ? not is_open { done }
+        *b : text { b -> byte }
+        true -> fresh
+    }
+    number <- n:u64 {
+        +digits:u8[20] = '0'
+        +left = n
+        +from = 20
+        * {
+            from - 1 -> from
+            (left % 10 + '0') -> u8 -> digits[from]
+            left / 10 -> left
+            ? left == 0 { leave }
+        }
+        *b : digits[from..] { b -> byte }
+        true -> fresh
+    }
+
+    // ---- keys
+    push_byte <- c:u8 {
+        ? waiting < 1024 {
+            c -> keys[(first + waiting) % 1024]
+            waiting + 1 -> waiting
+        }
+    }
+    push <- text { *b : text { b -> push_byte } }
+    push_number <- n:u64 {
+        ? n >= 100 { n / 100 % 10 + '0' -> u8 -> push_byte }
+        ? n >= 10 { n / 10 % 10 + '0' -> u8 -> push_byte }
+        n % 10 + '0' -> u8 -> push_byte
+    }
+    push_rune <- u:u16 {
+        ? u < 0x80 { u -> u8 -> push_byte }
+        ! ? u < 0x800 {
+            0xC0 | u >> 6 -> u8 -> push_byte
+            0x80 | u & 63 -> u8 -> push_byte
+        }
+        ! {
+            0xE0 | u >> 12 -> u8 -> push_byte
+            0x80 | u >> 6 & 63 -> u8 -> push_byte
+            0x80 | u & 63 -> u8 -> push_byte
+        }
+    }
+    // Takes back one letter of the line that is being typed
+    unline <- {
+        * line_size > 0 {
+            line_size - 1 -> line_size
+            ? line[line_size] & 0xC0 != 0x80 { leave }
+        }
+    }
+    key <- k:u16 {
+        ? raw {
+            ? k == key_up { "\x1b[A" -> push }
+            ! ? k == key_down { "\x1b[B" -> push }
+            ! ? k == key_right { "\x1b[C" -> push }
+            ! ? k == key_left { "\x1b[D" -> push }
+            ! ? k == key_home { "\x1b[H" -> push }
+            ! ? k == key_end { "\x1b[F" -> push }
+            ! ? k == key_page_up { "\x1b[5~" -> push }
+            ! ? k == key_page_down { "\x1b[6~" -> push }
+            ! ? k == key_delete { "\x1b[3~" -> push }
+            ! ? k == key_insert { "\x1b[2~" -> push }
+            ! ? k > key_f and k < key_f + 5 {
+                "\x1bO" -> push
+                k - key_f - 1 + 'P' -> u8 -> push_byte
+            }
+            ! ? k == '\b' { 127 -> push_byte }
+            ! ? k == '\n' { 13 -> push_byte }
+            ! ? k < 256 or k == 0x20AC { k -> push_rune }
+            done
+        }
+        ? k == '\n' {
+            ? waiting + line_size < 1024 {
+                line[0..line_size] -> push
+                '\n' -> push_byte
+            }
+            0 -> line_size
+            ? echo {
+                '\n' -> byte
+                true -> fresh
+            }
+        }
+        ! ? k == '\b' {
+            ? line_size > 0 {
+                -> unline
+                ? echo {
+                    '\b' -> byte
+                    ' ' -> byte
+                    '\b' -> byte
+                    true -> fresh
+                }
+            }
+        }
+        ! ? k == 4 { ? line_size == 0 { true -> ended } }
+        ! ? k >= 32 and (k < 256 or k == 0x20AC) and line_size < 250 {
+            +from = (first + waiting) % 1024
+            +before = waiting
+            k -> push_rune
+            // Into the line instead of to the reader
+            *i : waiting - before {
+                +c = keys[(from + i) % 1024]
+                c -> line[line_size]
+                line_size + 1 -> line_size
+                ? echo { c -> byte }
+            }
+            before -> waiting
+            true -> fresh
+        }
+    }
+    // A click for a program that asked for it: 0 pressed, 3 let go
+    click <- (cx:u64, cy:u64, pressed:bool) {
+        ? not clicks { done }
+        "\x1b[<0;" -> push
+        cx + 1 -> push_number
+        ";" -> push
+        cy + 1 -> push_number
+        (pressed ? "M" ! "m") -> push
+    }
+    ready -> n:u64 { waiting -> n }
+    at_end -> yes:bool {
+        ended -> yes
+        false -> ended
+    }
+    next -> c:u8 {
+        ? waiting == 0 { fail "no key is waiting" }
+        keys[first] -> c
+        (first + 1) % 1024 -> first
+        waiting - 1 -> waiting
+    }
+    forget <- {
+        0 -> waiting
+        0 -> line_size
+    }
+}

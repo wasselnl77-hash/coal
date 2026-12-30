@@ -1,0 +1,136 @@
+// Keys to letters. German and English layouts, with shift and AltGr. Letters are their Unicode number, everything
+// without a letter is a number from 256 on.
+
+key_up = 256
+key_down = 257
+key_left = 258
+key_right = 259
+key_home = 260
+key_end = 261
+key_page_up = 262
+key_page_down = 263
+key_delete = 264
+key_insert = 265
+key_f = 272
+key_menu = 288
+
+german:u8 = [
+    0, 27, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 223, 39, 8, 9,
+    113, 119, 101, 114, 116, 122, 117, 105, 111, 112, 252, 43, 10, 0, 97, 115,
+    100, 102, 103, 104, 106, 107, 108, 246, 228, 94, 0, 35, 121, 120, 99, 118,
+    98, 110, 109, 44, 46, 45, 0, 42, 0, 32, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 45, 0, 0, 0, 43, 0,
+    0, 0, 0, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+german_shift:u8 = [
+    0, 27, 33, 34, 167, 36, 37, 38, 47, 40, 41, 61, 63, 96, 8, 9,
+    81, 87, 69, 82, 84, 90, 85, 73, 79, 80, 220, 42, 10, 0, 65, 83,
+    68, 70, 71, 72, 74, 75, 76, 214, 196, 176, 0, 39, 89, 88, 67, 86,
+    66, 78, 77, 59, 58, 95, 0, 42, 0, 32, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 45, 0, 0, 0, 43, 0,
+    0, 0, 0, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+german_more:u8 = [
+    0, 0, 0, 178, 179, 0, 0, 0, 123, 91, 93, 125, 92, 0, 0, 0,
+    64, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 126, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 181, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 124, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+english:u8 = [
+    0, 27, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 45, 61, 8, 9,
+    113, 119, 101, 114, 116, 121, 117, 105, 111, 112, 91, 93, 10, 0, 97, 115,
+    100, 102, 103, 104, 106, 107, 108, 59, 39, 96, 0, 92, 122, 120, 99, 118,
+    98, 110, 109, 44, 46, 47, 0, 42, 0, 32, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 45, 0, 0, 0, 43, 0,
+    0, 0, 0, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+english_shift:u8 = [
+    0, 27, 33, 64, 35, 36, 37, 94, 38, 42, 40, 41, 95, 43, 8, 9,
+    81, 87, 69, 82, 84, 89, 85, 73, 79, 80, 123, 125, 10, 0, 65, 83,
+    68, 70, 71, 72, 74, 75, 76, 58, 34, 126, 0, 124, 90, 88, 67, 86,
+    66, 78, 77, 60, 62, 63, 0, 42, 0, 32, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 45, 0, 0, 0, 43, 0,
+    0, 0, 0, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+#Keys {
+    +shift = false
+    +control = false
+    +alt = false
+    +more = false
+    +far = false
+    +us = false
+    +caps = false
+
+    held_alt -> yes:bool { alt -> yes }
+    held_shift -> yes:bool { shift -> yes }
+    held_control -> yes:bool { control -> yes }
+    is_us -> yes:bool { us -> yes }
+    set_us <- yes:bool { yes -> us }
+
+    // What the keyboard says, to what it means. 0 is nothing yet.
+    <- code:u8 -> key:u16 {
+        0 -> key
+        +was_far = far
+        code == 0xE0 -> far
+        ? code == 0xE0 { done }
+        +down = code < 0x80
+        +k = code & 0x7F
+        ? k == 0x2A or k == 0x36 {
+            ? not was_far { down -> shift }
+            done
+        }
+        ? k == 0x1D {
+            down -> control
+            done
+        }
+        ? k == 0x38 {
+            ? was_far { down -> more } ! { down -> alt }
+            done
+        }
+        ? not down { done }
+        ? k == 0x3A {
+            not caps -> caps
+            done
+        }
+        ? k == 0x5B or k == 0x5C {
+            key_menu -> key
+            done
+        }
+        ? k >= 0x3B and k <= 0x44 {
+            key_f + 1 + k - 0x3B -> u16 -> key
+            done
+        }
+        ? k == 0x57 or k == 0x58 {
+            key_f + 11 + k - 0x57 -> u16 -> key
+            done
+        }
+        ? was_far or (k >= 0x47 and k <= 0x53 and k != 0x4A and k != 0x4E) {
+            ? k == 0x48 { key_up -> key }
+            ! ? k == 0x50 { key_down -> key }
+            ! ? k == 0x4B { key_left -> key }
+            ! ? k == 0x4D { key_right -> key }
+            ! ? k == 0x47 { key_home -> key }
+            ! ? k == 0x4F { key_end -> key }
+            ! ? k == 0x49 { key_page_up -> key }
+            ! ? k == 0x51 { key_page_down -> key }
+            ! ? k == 0x53 { key_delete -> key }
+            ! ? k == 0x52 { key_insert -> key }
+            ! ? k == 0x1C { '\n' -> key }
+            ! ? k == 0x35 { '/' -> key }
+            done
+        }
+        ? k >= 96 { done }
+        +c:u8 = 0
+        ? more and not us { german_more[k] -> c }
+        ! ? us { shift ? english_shift[k] ! english[k] -> c }
+        ! { shift ? german_shift[k] ! german[k] -> c }
+        ? caps and ((c >= 'a' and c <= 'z') or c == 0xE4 or c == 0xF6 or c == 0xFC) { c - 32 -> c }
+        ! ? caps and ((c >= 'A' and c <= 'Z') or c == 0xC4 or c == 0xD6 or c == 0xDC) { c + 32 -> c }
+        ? control and c >= 'a' and c <= 'z' { c - 96 -> c }
+        ! ? control and c >= 'A' and c <= 'Z' { c - 64 -> c }
+        c == 0x80 ? 0x20AC ! c -> key
+    }
+}

@@ -1,0 +1,15 @@
+#Net {
+    +n:u64 = 0
+    open <- stream:bool -> i:u64 { ? n == 0 { fail "there is no network" }
+        0 -> i }
+    close <- i:u64 { ? i > 99 { fail "there is no network" } }
+    read <- i:u64 -> t:text { "" -> t }
+    finished <- i:u64 -> yes:bool { true -> yes }
+    took <- (i:u64, k:u64) { }
+    write <- (i:u64, text) -> k:u64 { 0 -> k }
+    can_read <- i:u64 -> yes:bool { true -> yes }
+    can_write <- i:u64 -> yes:bool { true -> yes }
+    connect <- (i:u64, ip:u64, door:u64) -> ok:bool { true -> ok }
+    aim <- (i:u64, ip:u64, door:u64) { }
+    finish <- i:u64 { }
+}

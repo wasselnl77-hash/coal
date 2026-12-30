@@ -1,0 +1,220 @@
+// The memory of one program. It sees only its own pages; the kernel is not in there, except for the two
+// pages that lead back into it, and those it cannot touch.
+<- ram { Page, Ram }
+
+bit_there = 1
+bit_write = 2
+bit_user = 4
+bit_static = 0x8000000000000000
+
+// Programs may use addresses from 2 MB up to here.
+space_low = 0x200000
+space_high = 0x7F0000000000
+
+#Space(machine, ram) {
+    +root:u64 = 0
+    // Ranges that may be used, but only get a page when somebody looks
+    +from:u64[24] = 0
+    +to:u64[24] = 0
+    +kind:u64[24] = 0
+    +areas:u64 = 0
+    +holds:u64 = 0
+    +line:u8[256] = 0
+
+    table_at <- (table:u64, i:u64, make:bool) -> at:u64 {
+        +page = Page(machine @ table)
+        +old = page.get[i]
+        ? old & bit_there != 0 {
+            old & 0xFFFFFFFFFF000 -> at
+            done
+        }
+        ? not make { fail "nothing is at this address" }
+        +new = ram.take
+        holds + 1 -> holds
+        new | 7 -> page.put[i]
+        new -> at
+    }
+    // The table with the entry of an address, by the way of three others
+    last_table <- (address:u64, make:bool) -> at:u64 {
+        +a = (root, address >> 39 & 511, make) -> table_at
+        +b = (a, address >> 30 & 511, make) -> table_at
+        (b, address >> 21 & 511, make) -> table_at -> at
+    }
+    put <- (address:u64, page_at:u64, bits:u64) {
+        +table = (address, true) -> last_table
+        +page = Page(machine @ table)
+        page_at | bits -> page.put[address >> 12 & 511]
+    }
+
+    start <- {
+        ram.take -> root
+        1 -> holds
+        0 -> areas
+        *i : 2 { (0x100000 + i * 4096, 0x100000 + i * 4096, bit_there | bit_write) -> put }
+    }
+    root_at -> n:u64 { root -> n }
+    pages -> n:u64 { holds -> n }
+
+    allow <- (low:u64, high:u64, bits:u64) {
+        ? high <= low { done }
+        ? low < space_low or high > space_high { fail "a program cannot have this address" }
+        // The one before may just go on
+        ? areas > 0 and to[areas - 1] == low and kind[areas - 1] == bits {
+            high -> to[areas - 1]
+            done
+        }
+        ? areas == 24 { fail "this program uses too many separate pieces of memory" }
+        low -> from[areas]
+        high -> to[areas]
+        bits -> kind[areas]
+        areas + 1 -> areas
+    }
+    stretch <- (low:u64, high:u64) {
+        *i : areas {
+            ? from[i] == low {
+                high -> to[i]
+                done
+            }
+        }
+        (low, high, bit_there | bit_write | bit_user | bit_static) -> allow
+    }
+
+    // Where a byte of the program really is. Gives it a page if it may have one.
+    real <- (address:u64, writing:bool) -> at:u64 {
+        ? address < space_low or address >= space_high { fail "this is not the program's memory" }
+        +entry = 0
+        +table = (address, false) -> last_table ! 0
+        ? table != 0 {
+            +page = Page(machine @ table)
+            page.get[address >> 12 & 511] -> entry
+        }
+        ? entry & bit_there != 0 {
+            ? entry & bit_user == 0 or (writing and entry & bit_write == 0) { fail "this is not the program's memory" }
+            (entry & 0xFFFFFFFFFF000) + (address & 4095) -> at
+            done
+        }
+        *i : areas {
+            ? address >= from[i] / 4096 * 4096 and address < to[i] {
+                ? writing and kind[i] & bit_write == 0 { fail "this is not the program's memory" }
+                +new = ram.take
+                holds + 1 -> holds
+                (address / 4096 * 4096, new, kind[i]) -> put
+                new + (address & 4095) -> at
+                done
+            }
+        }
+        fail "this is not the program's memory"
+    }
+    // As long as the page goes
+    read <- (address:u64, most:u64) -> t:text {
+        +at = (address, false) -> real
+        +page = Page(machine @ (at / 4096 * 4096))
+        +end = (at & 4095) + most > 4096 ? 4096 ! (at & 4095) + most
+        (at & 4095, end) -> page.part -> t
+    }
+    // For the loader, which also fills what the program may only read
+    fill <- (address:u64, text, bits:u64) {
+        +done_now = 0
+        * done_now < text.length {
+            +here = address + done_now
+            +at = 0
+            +table = (here, true) -> last_table
+            +tables = Page(machine @ table)
+            tables.get[here >> 12 & 511] & 0xFFFFFFFFFF000 -> at
+            ? at == 0 {
+                ram.take -> at
+                holds + 1 -> holds
+            }
+            at | bits | tables.get[here >> 12 & 511] & 2 -> tables.put[here >> 12 & 511]
+            +page = Page(machine @ at)
+            +many = 4096 - (here & 4095)
+            ? many > text.length - done_now { text.length - done_now -> many }
+            (here & 4095, text[done_now..done_now + many]) -> page
+            done_now + many -> done_now
+        }
+    }
+    write <- (address:u64, text) {
+        +done_now = 0
+        * done_now < text.length {
+            +at = (address + done_now, true) -> real
+            +page = Page(machine @ (at / 4096 * 4096))
+            +many = 4096 - (at & 4095)
+            ? many > text.length - done_now { text.length - done_now -> many }
+            (at & 4095, text[done_now..done_now + many]) -> page
+            done_now + many -> done_now
+        }
+    }
+    write_number <- (address:u64, n:u64, size:u64) {
+        +b:u8[8] = 0
+        *i : size { n >> (i * 8) & 255 -> u8 -> b[i] }
+        (address, b[0..size]) -> write
+    }
+    number <- address:u64 -> n:u64 {
+        +sum = 0
+        *i : 8 {
+            +b = (address + i, 1) -> read
+            sum | (b[0] -> u64) << (i * 8) -> sum
+        }
+        sum -> n
+    }
+    // A name that ends with a zero, at most 255 letters
+    name_at <- address:u64 -> t:text {
+        *i : 255 {
+            +b = (address + i, 1) -> read
+            ? b[0] == 0 {
+                line[0..i] -> t
+                done
+            }
+            b[0] -> line[i]
+        }
+        fail "this name is too long"
+    }
+
+    give_back <- (low:u64, high:u64) {
+        +a = low / 4096 * 4096
+        * a < high {
+            +table = (a, false) -> last_table ! 0
+            ? table != 0 {
+                +page = Page(machine @ table)
+                +entry = page.get[a >> 12 & 511]
+                ? entry & bit_there != 0 and entry & bit_user != 0 {
+                    entry & 0xFFFFFFFFFF000 -> ram.give
+                    holds - 1 -> holds
+                    0 -> page.put[a >> 12 & 511]
+                }
+            }
+            a + 4096 -> a
+        }
+    }
+    // Everything back, the tables last
+    stop <- {
+        ? root == 0 { done }
+        +top = Page(machine @ root)
+        *i : 256 {
+            +a = top.get[i]
+            ? a & 1 == 0 { next }
+            +second = Page(machine @ (a & 0xFFFFFFFFFF000))
+            *j : 512 {
+                +b = second.get[j]
+                ? b & 1 == 0 { next }
+                +third = Page(machine @ (b & 0xFFFFFFFFFF000))
+                *k : 512 {
+                    +c = third.get[k]
+                    ? c & 1 == 0 { next }
+                    +fourth = Page(machine @ (c & 0xFFFFFFFFFF000))
+                    *l : 512 {
+                        +d = fourth.get[l]
+                        ? d & 1 != 0 and d & bit_user != 0 { d & 0xFFFFFFFFFF000 -> ram.give }
+                    }
+                    c & 0xFFFFFFFFFF000 -> ram.give
+                }
+                b & 0xFFFFFFFFFF000 -> ram.give
+            }
+            a & 0xFFFFFFFFFF000 -> ram.give
+        }
+        root -> ram.give
+        0 -> root
+        0 -> holds
+        0 -> areas
+    }
+}

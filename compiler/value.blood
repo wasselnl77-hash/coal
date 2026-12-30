@@ -372,7 +372,12 @@ fn Cg.local_value(g: Cg, mut f: Fx, i: u64, pos: u64) -> Val fails { Bad } {
             f.load(ty, from)
         },
         .Array => bad(pos, "$text is ${f.scope[i].count} items, pick one like $text[0] or some like $text[0..2]")?,
-        .Answer => bad(pos, "$text is the answer, it can only be sent to")?,
+        .Answer => {
+            if !f.answered { bad<()>(pos, "$text is the answer, and not every way to here has sent one yet")? }
+            let ty = f.scope[i].ty
+            let from = f.scope[i].a.clone()
+            f.load(ty, from)
+        },
         .Place => bad(pos, "$text is a place, not a value: you can only send things to it")?,
         .Group => bad(pos, "$text is a group, pick one like $text[0]")?,
         .Machine => bad(pos, "take a part of it, like machine @ 0x3F8 or linux @ 1")?,

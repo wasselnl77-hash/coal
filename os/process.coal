@@ -1,0 +1,819 @@
+// A program: a file in the format of Linux, in memory of its own, that asks for things the way it would ask Linux.
+// It runs until it asks, does something wrong, or its few milliseconds are over.
+<- ram { Page, Ram }
+<- space { Space, bit_there, bit_write, bit_user, bit_static }
+<- files { Files }
+<- fat { Fat }
+<- time { Time }
+<- path { Path }
+<- terminals { Terminals }
+<- wish { Wish }
+<- net { Net }
+
+// The gate, machine @ machine.guest
+#Guest(memory) {
+    get:u64[96] <- @0
+    put:u64[96] -> @0
+}
+
+nobody = 0
+running = 1
+waits = 2
+over = 3
+
+fd_none = 0
+fd_terminal = 1
+fd_file = 2
+fd_folder = 3
+fd_socket = 4
+
+stack_top = 0x3FFF0000
+map_start = 0x40000000
+
+// Linux says what went wrong with numbers below zero.
+reason <- why:text -> n:u64 {
+    5 -> n
+    ? why == "there is no such file" { 2 -> n }
+    ! ? why == "a part of this path is not a folder" { 20 -> n }
+    ! ? why == "this is a folder" { 21 -> n }
+    ! ? why == "it exists already" { 17 -> n }
+    ! ? why == "this folder is not empty" { 39 -> n }
+    ! ? why == "the disk is full" { 28 -> n }
+    ! ? why == "there is no memory left" { 12 -> n }
+    ! ? why == "this is not the program's memory" { 14 -> n }
+    ! ? why == "too many files are open" { 24 -> n }
+    ! ? why == "somebody is using this file" { 16 -> n }
+    ! ? why == "this name is too long" or why == "this path is too long" { 36 -> n }
+}
+
+#Process(machine, ram, files, fat, time, terminals, wish, net) {
+    +space = Space(machine, ram)
+    +path = Path()
+    +other = Path()
+    +state:u64 = nobody
+    +terminal:u64 = 0
+    +regs:u64[96] = 0
+    +name:u8[32] = 0
+    +name_size:u64 = 0
+    +folder:u8[512] = '/'
+    +folder_size:u64 = 1
+    +status:u64 = 0
+    +heap_start:u64 = 0
+    +heap_end:u64 = 0
+    +next_map:u64 = map_start
+    // When a sleep ends, 0 if it has not begun
+    +until:u64 = 0
+    +at_once = false
+    +slices:u64 = 0
+    +kinds:u64[16] = 0
+    +indexes:u64[16] = 0
+    +places:u64[16] = 0
+    +modes:u64[16] = 0
+    +block:u8[1024] = 0
+
+    // ---- starting
+    push_number <- n:u64 {
+        regs[7] - 8 -> regs[7]
+        (regs[7], n, 8) -> space.write_number
+    }
+    // The strings of a command line, a word each, "two words" in quotes. Answers how many and leaves their addresses.
+    words <- line:text -> many:u64 {
+        +count = 0
+        +i = 0
+        * i < line.length {
+            ? line[i] == ' ' {
+                i + 1 -> i
+                next
+            }
+            +quoted = line[i] == '"'
+            ? quoted { i + 1 -> i }
+            +from = i
+            * i < line.length and line[i] != (quoted ? '"' ! ' ') { i + 1 -> i }
+            +word = line[from..i]
+            ? count == 24 { fail "these are too many words" }
+            regs[7] - word.length - 1 -> regs[7]
+            (regs[7], word) -> space.write
+            regs[7] -> places[count % 16]
+            regs[7] -> regs[64 + count]
+            count + 1 -> count
+            i + 1 -> i
+        }
+        count -> many
+    }
+
+    load <- (file:u64, line:text) {
+        +head = (file, 0) -> files.read
+        ? head.length < 120 or head[0] != 0x7F or head[1] != 'E' or head[2] != 'L' or head[3] != 'F' { fail "this is not a program" }
+        ? head[4] != 2 or head[18] != 62 { fail "this program is for another kind of computer" }
+        head -> block[0..]
+        +size = head.length
+        ? size == 512 {
+            +tail = (file, 512) -> files.read
+            tail -> block[512..]
+            512 + tail.length -> size
+        }
+        +kind = block[16]
+        ? kind != 2 and kind != 3 { fail "this is not a program" }
+        +base = kind == 3 ? 0x400000 ! 0
+        +parts = block[56]
+        ? parts > 16 or block[32] != 64 { fail "this program is built in a strange way" }
+        +end = 0
+        +table = 0
+        *p : parts {
+            +h = 64 + p * 56
+            ? h + 56 > size { fail "this program is built in a strange way" }
+            +type = block[h] + ((block[h + 1] -> u64) << 8)
+            ? type == 3 { fail "this program needs libraries, only static ones can run" }
+            ? type != 1 { next }
+            +flags = block[h + 4]
+            +offset = 0
+            +start_is = 0
+            +in_file = 0
+            +in_memory = 0
+            *k : 8 {
+                offset | (block[h + 8 + k] -> u64) << (k * 8) -> offset
+                start_is | (block[h + 16 + k] -> u64) << (k * 8) -> start_is
+                in_file | (block[h + 32 + k] -> u64) << (k * 8) -> in_file
+                in_memory | (block[h + 40 + k] -> u64) << (k * 8) -> in_memory
+            }
+            start_is + base -> start_is
+            ? start_is < 0x200000 or start_is > 0x30000000 or in_memory > 0x10000000 or in_file > in_memory { fail "this program wants addresses that do not exist here" }
+            ? offset == 0 { start_is + 64 -> table }
+            +bits = bit_there | bit_user | (flags & 2 != 0 ? bit_write ! 0) | (flags & 1 == 0 ? bit_static ! 0)
+            +done_now = 0
+            * done_now < in_file {
+                +piece = (file, offset + done_now) -> files.read
+                +many = piece.length > in_file - done_now ? in_file - done_now ! piece.length
+                ? many == 0 { fail "this program is cut off" }
+                (start_is + done_now, piece[0..many], bits) -> space.fill
+                done_now + many -> done_now
+            }
+            (start_is + in_file, start_is + in_memory, bits) -> space.allow
+            ? start_is + in_memory > end { start_is + in_memory -> end }
+        }
+        ? end == 0 { fail "this program is empty" }
+        (end + 4095) / 4096 * 4096 -> heap_start
+        heap_start -> heap_end
+        map_start -> next_map
+        (stack_top - 0x800000, stack_top, bit_there | bit_user | bit_write | bit_static) -> space.allow
+        stack_top -> regs[7]
+        +entry = base
+        *k : 8 { entry + ((block[24 + k] -> u64) << (k * 8)) -> entry }
+
+        // What a program finds on its stack: words, surroundings, and some facts
+        +many = line -> words
+        regs[7] - 16 -> regs[7]
+        +luck = regs[7]
+        (luck, machine.random.next, 8) -> space.write_number
+        (luck + 8, machine.random.next, 8) -> space.write_number
+        +around:u64[3] = 0
+        regs[7] - 11 -> regs[7]
+        (regs[7], "TERM=xterm\0") -> space.write
+        regs[7] -> around[0]
+        regs[7] - 7 -> regs[7]
+        (regs[7], "HOME=/\0") -> space.write
+        regs[7] -> around[1]
+        regs[7] - 15 -> regs[7]
+        (regs[7], "PATH=/programs\0") -> space.write
+        regs[7] -> around[2]
+        regs[7] / 16 * 16 -> regs[7]
+        ? (many + 4 + 1 + 12) % 2 == 1 { 0 -> push_number }
+        *k : 2 { 0 -> push_number }
+        luck -> push_number
+        25 -> push_number
+        entry -> push_number
+        9 -> push_number
+        4096 -> push_number
+        6 -> push_number
+        parts -> push_number
+        5 -> push_number
+        56 -> push_number
+        4 -> push_number
+        table -> push_number
+        3 -> push_number
+        0 -> push_number
+        *k : 3 { around[2 - k] -> push_number }
+        0 -> push_number
+        *k : many { regs[64 + many - 1 - k] -> push_number }
+        many -> push_number
+
+        +stack = regs[7]
+        *k : 96 { 0 -> regs[k] }
+        stack -> regs[7]
+        entry -> regs[16]
+        0x202 -> regs[17]
+        space.root_at -> regs[19]
+        0x37F -> regs[32]
+        0x1F80 -> regs[35]
+    }
+
+    start <- (file_path:text, line:text, in_folder:text, on:u64) {
+        +file = (file_path, false, false) -> files.open
+        *k : 96 { 0 -> regs[k] }
+        -> space.start
+        (file, line) -> load ! why {
+            -> space.stop
+            file -> files.close
+            fail why
+        }
+        file -> files.close
+        +cut = 0
+        *i : file_path.length { ? file_path[i] == '/' { i + 1 -> cut } }
+        +short = file_path[cut..]
+        short.length > 32 ? 32 ! short.length -> name_size
+        short[0..name_size] -> name[0..]
+        in_folder -> folder[0..]
+        in_folder.length -> folder_size
+        *i : 16 { fd_none -> kinds[i] }
+        *i : 3 { fd_terminal -> kinds[i] }
+        on -> terminal
+        0 -> until
+        0 -> status
+        0 -> slices
+        running -> state
+    }
+
+    close_all <- {
+        *i : 16 {
+            ? kinds[i] == fd_file { indexes[i] -> files.close ! { } }
+            ? kinds[i] == fd_socket { indexes[i] -> net.close ! { } }
+            fd_none -> kinds[i]
+        }
+    }
+    stop <- n:u64 {
+        ? state == nobody or state == over { done }
+        -> close_all
+        -> space.stop
+        n -> status
+        over -> state
+    }
+    // Nobody wants to know the status any more
+    free <- { nobody -> state }
+
+    state_now -> n:u64 { state -> n }
+    status_now -> n:u64 { status -> n }
+    terminal_now -> n:u64 { terminal -> n }
+    title -> t:text { name[0..name_size] -> t }
+    pages -> n:u64 { space.pages -> n }
+    time_used -> n:u64 { slices * 4 -> n }
+
+    // ---- what it asks for
+    answer <- n:u64 { n -> regs[0] }
+    no <- error:u64 { 0 - error -> regs[0] }
+
+    // A file number of the program, checked
+    fd <- n:u64 -> i:u64 {
+        ? n >= 16 or kinds[n % 16] == fd_none { fail "this file is not open" }
+        n -> i
+    }
+    free_fd -> i:u64 {
+        *k : 16 {
+            ? kinds[k] == fd_none {
+                k -> i
+                done
+            }
+        }
+        fail "too many files are open"
+    }
+
+    // From the program's memory into `path`, seen from its folder
+    find_path <- address:u64 { (folder[0..folder_size], (address -> space.name_at)) -> path }
+
+    open_path <- (address:u64, flags:u64) {
+        address -> find_path
+        +f = free_fd
+        +there = true
+        +as_folder = false
+        path.all -> fat.look ! { false -> there }
+        ? there { fat.found_folder -> as_folder }
+        ? as_folder {
+            ? flags & 3 != 0 { fail "this is a folder" }
+            fat.found_first -> indexes[f]
+            fd_folder -> kinds[f]
+        }
+        ! {
+            ? flags & 0x10000 != 0 { fail "a part of this path is not a folder" }
+            (path.all, flags & 0x40 != 0, flags & 0x200 != 0 and flags & 3 != 0) -> files.open -> indexes[f]
+            fd_file -> kinds[f]
+        }
+        0 -> places[f]
+        flags -> modes[f]
+        f -> answer
+    }
+
+    // Answers false if there is nothing yet, then it is asked again later.
+    read_terminal <- (to:u64, most:u64) -> ok:bool {
+        true -> ok
+        ? (terminal -> terminals.ready) > 0 { }
+        ! ? (terminal -> terminals.is_raw) and at_once {
+            0 -> answer
+            done
+        }
+        ! ? (terminal -> terminals.at_end) {
+            0 -> answer
+            done
+        }
+        ! {
+            false -> ok
+            done
+        }
+        +raw = terminal -> terminals.is_raw
+        +n = 0
+        * n < most and n < 512 and (terminal -> terminals.ready) > 0 {
+            +c = terminal -> terminals.next
+            c -> block[n]
+            n + 1 -> n
+            ? not raw and c == '\n' { leave }
+        }
+        (to, block[0..n]) -> space.write
+        n -> answer
+    }
+    read_some <- (f:u64, to:u64, most:u64) -> ok:bool {
+        true -> ok
+        ? kinds[f] == fd_terminal {
+            (to, most) -> read_terminal -> ok
+            done
+        }
+        ? kinds[f] == fd_socket {
+            // As long as it is open and empty, wait.
+            +got = indexes[f] -> net.read
+            ? got.length == 0 and not (indexes[f] -> net.finished) {
+                false -> ok
+                done
+            }
+            +n = got.length > most ? most ! got.length
+            (to, got[0..n]) -> space.write
+            (indexes[f], n) -> net.took
+            n -> answer
+            done
+        }
+        ? kinds[f] != fd_file { fail "this is a folder" }
+        +n = 0
+        * n < most and n < 65536 {
+            +piece = (indexes[f], places[f] + n) -> files.read
+            ? piece.length == 0 { leave }
+            +many = piece.length > most - n ? most - n ! piece.length
+            (to + n, piece[0..many]) -> space.write
+            n + many -> n
+        }
+        places[f] + n -> places[f]
+        n -> answer
+    }
+    write_some <- (f:u64, from:u64, size:u64) -> ok:bool {
+        true -> ok
+        ? kinds[f] == fd_folder { fail "this is a folder" }
+        +n = 0
+        ? modes[f] & 0x400 != 0 and kinds[f] == fd_file { indexes[f] -> files.size -> places[f] }
+        * n < size and n < 65536 {
+            +piece = (from + n, size - n) -> space.read
+            ? kinds[f] == fd_terminal { (terminal, piece) -> terminals.print }
+            ! ? kinds[f] == fd_socket {
+                +sent = (indexes[f], piece) -> net.write
+                ? sent == 0 {
+                    ? n == 0 { false -> ok } ! { n -> answer }
+                    done
+                }
+                n + sent -> n
+                next
+            }
+            ! {
+                +done_now = 0
+                * done_now < piece.length {
+                    +w = (indexes[f], places[f], piece[done_now..]) -> files.write
+                    places[f] + w -> places[f]
+                    done_now + w -> done_now
+                }
+            }
+            n + piece.length -> n
+        }
+        n -> answer
+    }
+
+    // The 144 bytes of a stat
+    show_file <- (to:u64, mode:u64, size:u64, number:u64, unix:u64) {
+        *i : 144 { 0 -> block[i] }
+        (to, block[0..144]) -> space.write
+        (to + 8, number, 8) -> space.write_number
+        (to + 16, 1, 8) -> space.write_number
+        (to + 24, mode, 4) -> space.write_number
+        (to + 48, size, 8) -> space.write_number
+        (to + 56, 4096, 8) -> space.write_number
+        (to + 64, (size + 511) / 512, 8) -> space.write_number
+        (to + 72, unix, 8) -> space.write_number
+        (to + 88, unix, 8) -> space.write_number
+        (to + 104, unix, 8) -> space.write_number
+        0 -> answer
+    }
+    show_path <- (address:u64, to:u64) {
+        address -> find_path
+        path.all -> fat.look
+        (to, fat.found_folder ? 0x41FF ! 0x81FF, fat.found_size, fat.found_line + 1, (fat.found_date -> time.from_stamp)) -> show_file
+    }
+    show_fd <- (f:u64, to:u64) {
+        ? kinds[f] == fd_file { (to, 0x81FF, (indexes[f] -> files.size), indexes[f] + 1, time.unix) -> show_file }
+        ! ? kinds[f] == fd_folder { (to, 0x41FF, 0, indexes[f], time.unix) -> show_file }
+        ! { (to, 0x2190, 0, 1, time.unix) -> show_file }
+    }
+
+    // The names in a folder, as Linux packs them
+    list <- (f:u64, to:u64, room:u64) {
+        ? kinds[f] != fd_folder { fail "a part of this path is not a folder" }
+        indexes[f] -> fat.enter
+        +skip = places[f]
+        +used = 0
+        * fat.next_file {
+            ? skip > 0 {
+                skip - 1 -> skip
+                next
+            }
+            +n = fat.found_name
+            +size = (19 + n.length + 1 + 7) / 8 * 8
+            ? used + size > room {
+                ? used == 0 { fail "there is no room for this name" }
+                leave
+            }
+            n -> block[19..]
+            +length = n.length
+            *i : 19 + length..size { 0 -> block[i] }
+            *i : 8 { (fat.found_line + 1) >> (i * 8) & 255 -> u8 -> block[i] }
+            *i : 8 { (places[f] + 1) >> (i * 8) & 255 -> u8 -> block[8 + i] }
+            size -> u8 -> block[16]
+            size >> 8 -> u8 -> block[17]
+            fat.found_folder ? 4 ! 8 -> block[18]
+            (to + used, block[0..size]) -> space.write
+            used + size -> used
+            places[f] + 1 -> places[f]
+        }
+        used -> answer
+    }
+
+    control <- (f:u64, what:u64, address:u64) {
+        ? kinds[f] != fd_terminal {
+            25 -> no
+            done
+        }
+        0 -> answer
+        ? what == 0x5401 {
+            +raw = terminal -> terminals.is_raw
+            *i : 60 { 0 -> block[i] }
+            raw ? 0 ! 0x100 >> 8 -> u8 -> block[1]
+            raw ? 0 ! 5 -> block[4]
+            0xBF -> block[8]
+            (raw ? 0 ! 3) | ((terminal -> terminals.echoes) ? 8 ! 0) -> u8 -> block[12]
+            3 -> block[17]
+            127 -> block[19]
+            4 -> block[21]
+            at_once ? 0 ! 1 -> block[23]
+            (address, block[0..36]) -> space.write
+        }
+        ! ? what >= 0x5402 and what <= 0x5404 {
+            +flags = address + 12 -> space.number
+            +more = address + 16 -> space.number
+            more >> 56 == 0 and flags & 2 == 0 -> at_once
+            (terminal, flags & 2 == 0, flags & 8 != 0) -> terminals.set_mode
+        }
+        ! ? what == 0x5413 {
+            (address, (terminal -> terminals.rows), 2) -> space.write_number
+            (address + 2, (terminal -> terminals.columns), 2) -> space.write_number
+            (address + 4, 0, 4) -> space.write_number
+        }
+        ! { 25 -> no }
+    }
+
+    // Sleeps until a time. Answers false while it is not over.
+    sleep <- ms:u64 -> ok:bool {
+        ? until == 0 { time.ms + ms + 1 -> until }
+        time.ms >= until -> ok
+    }
+    poll <- (address:u64, many:u64, timeout:u64) -> ok:bool {
+        +ready = 0
+        *i : many {
+            ? i >= 16 { leave }
+            +it = address + i * 8 -> space.number
+            +f = it & 0xFFFFFFFF
+            +events = it >> 32 & 0xFFFF
+            +got = 0
+            ? f >= 16 { }
+            ! ? kinds[f] == fd_terminal { events & 4 | ((terminal -> terminals.ready) > 0 ? events & 1 ! 0) -> got }
+            ! ? kinds[f] == fd_socket { ((indexes[f] -> net.can_read) ? events & 1 ! 0) | ((indexes[f] -> net.can_write) ? events & 4 ! 0) -> got }
+            ! ? kinds[f] == fd_none { 32 -> got }
+            ! { events & 5 -> got }
+            (address + i * 8 + 6, got, 2) -> space.write_number
+            ? got != 0 { ready + 1 -> ready }
+        }
+        true -> ok
+        ? ready == 0 and timeout != 0 {
+            ? timeout >= 0x7FFFFFFF { false -> ok }
+            ! { timeout -> sleep -> ok }
+        }
+        ? ok {
+            0 -> until
+            ready -> answer
+        }
+    }
+
+    sys_time <- (which:u64, to:u64) {
+        +ms = time.ms
+        (to, which == 0 or which == 5 ? time.unix ! ms / 1000, 8) -> space.write_number
+        (to + 8, ms % 1000 * 1000000, 8) -> space.write_number
+        0 -> answer
+    }
+
+    sys_name <- to:u64 {
+        *i : 390 { 0 -> block[i] }
+        "Coal" -> block[0..4]
+        "coal" -> block[65..69]
+        "6.0" -> block[130..133]
+        "Coal OS" -> block[195..202]
+        "x86_64" -> block[260..266]
+        (to, block[0..390]) -> space.write
+        0 -> answer
+    }
+
+    sys_info <- to:u64 {
+        *i : 112 { 0 -> block[i] }
+        (to, block[0..112]) -> space.write
+        (to, time.ms / 1000, 8) -> space.write_number
+        (to + 32, (ram.all + machine.size / 4096) * 4096, 8) -> space.write_number
+        (to + 40, (ram.all - ram.used) * 4096, 8) -> space.write_number
+        (to + 80, 1, 2) -> space.write_number
+        (to + 104, 1, 4) -> space.write_number
+        0 -> answer
+    }
+
+    // What there is about files. Answers false if it has to be asked again.
+    call_files <- (n:u64, a:u64, b:u64, c:u64, e:u64) -> ok:bool {
+        true -> ok
+        ? n == 0 { ((a -> fd), b, c) -> read_some -> ok }
+        ! ? n == 1 { ((a -> fd), b, c) -> write_some -> ok }
+        ! ? n == 19 or n == 20 {
+            // Several pieces: one after another, the first that is short ends it
+            +sum = 0
+            *i : c {
+                +from = b + i * 16 -> space.number
+                +size = b + i * 16 + 8 -> space.number
+                ? size == 0 { next }
+                +fine = n == 19 ? (((a -> fd), from, size) -> read_some) ! (((a -> fd), from, size) -> write_some)
+                ? not fine {
+                    ? sum > 0 { leave }
+                    n -> regs[0]
+                    false -> ok
+                    done
+                }
+                sum + regs[0] -> sum
+                ? regs[0] < size { leave }
+            }
+            sum -> answer
+        }
+        ! ? n == 2 { (a, b) -> open_path }
+        ! ? n == 257 { (b, c) -> open_path }
+        ! ? n == 3 {
+            +f = a -> fd
+            ? kinds[f] == fd_file { indexes[f] -> files.close }
+            ? kinds[f] == fd_socket { indexes[f] -> net.close }
+            fd_none -> kinds[f]
+            0 -> answer
+        }
+        ! ? n == 4 or n == 6 { (a, b) -> show_path }
+        ! ? n == 262 {
+            ? e & 0x1000 != 0 { ((a -> fd), c) -> show_fd } ! { (b, c) -> show_path }
+        }
+        ! ? n == 5 { ((a -> fd), b) -> show_fd }
+        ! ? n == 8 {
+            +f = a -> fd
+            ? kinds[f] == fd_file or kinds[f] == fd_folder {
+                +size = kinds[f] == fd_file ? (indexes[f] -> files.size) ! 0
+                +to = c == 0 ? b ! c == 1 ? places[f] + b ! size + b
+                ? to > size and kinds[f] == fd_file and to >> 63 == 1 { 22 -> no }
+                ! {
+                    to -> places[f]
+                    to -> answer
+                }
+            }
+            ! { 29 -> no }
+        }
+        ! ? n == 17 or n == 18 {
+            +f = a -> fd
+            +kept = places[f]
+            e -> places[f]
+            ? n == 17 { (f, b, c) -> read_some -> ok } ! { (f, b, c) -> write_some -> ok }
+            kept -> places[f]
+        }
+        ! ? n == 16 { ((a -> fd), b, c) -> control }
+        ! ? n == 21 {
+            a -> find_path
+            path.all -> fat.look
+            0 -> answer
+        }
+        ! ? n == 32 or n == 33 {
+            +f = a -> fd
+            +to = n == 32 ? free_fd ! b
+            ? to >= 16 { fail "this file is not open" }
+            ? kinds[f] != fd_terminal { fail "only the terminal can be doubled" }
+            fd_terminal -> kinds[to]
+            to -> answer
+        }
+        ! ? n == 72 {
+            +f = a -> fd
+            ? b == 3 { modes[f] & 3 | 0 -> answer } ! { 0 -> answer }
+        }
+        ! ? n == 74 or n == 75 or n == 162 {
+            -> wish.save
+            0 -> answer
+        }
+        ! ? n == 77 {
+            ? b != 0 { fail "files can only be emptied as a whole" }
+            +f = a -> fd
+            indexes[f] -> files.empty
+            0 -> answer
+        }
+        ! ? n == 79 {
+            ? folder_size + 1 > b { fail "there is no room for this name" }
+            (a, folder[0..folder_size]) -> space.write
+            (a + folder_size, 0, 1) -> space.write_number
+            folder_size + 1 -> answer
+        }
+        ! ? n == 80 {
+            a -> find_path
+            path.all -> fat.look
+            ? not fat.found_folder { fail "a part of this path is not a folder" }
+            path.all -> folder[0..]
+            path.all.length -> folder_size
+            0 -> answer
+        }
+        ! ? n == 82 {
+            a -> find_path
+            (folder[0..folder_size], (b -> space.name_at)) -> other
+            (path.all, other.all) -> files.rename
+            0 -> answer
+        }
+        ! ? n == 83 {
+            a -> find_path
+            (path.all, time.stamp) -> fat.create_folder
+            0 -> answer
+        }
+        ! ? n == 84 or n == 87 {
+            a -> find_path
+            path.all -> files.remove
+            0 -> answer
+        }
+        ! ? n == 217 { ((a -> fd), b, c) -> list }
+        ! { 38 -> no }
+    }
+
+    // The network. An address is 16 bytes: kind, port and IP with the big end first.
+    call_net <- (n:u64, a:u64, b:u64, c:u64, e:u64) -> ok:bool {
+        true -> ok
+        ? n == 41 {
+            +f = free_fd
+            ? a != 2 { fail "there is only IP version 4" }
+            b & 15 == 1 -> net.open -> indexes[f]
+            fd_socket -> kinds[f]
+            f -> answer
+            done
+        }
+        +f = a -> fd
+        ? kinds[f] != fd_socket { fail "this is not a connection" }
+        ? n == 42 {
+            +to = b -> space.number
+            +where_to = ((to >> 16 & 255) << 8 | to >> 24 & 255)
+            +ip = (to >> 32 & 255) << 24 | (to >> 40 & 255) << 16 | (to >> 48 & 255) << 8 | to >> 56
+            (indexes[f], ip, where_to) -> net.connect -> ok
+            ? ok { 0 -> answer }
+        }
+        ! ? n == 44 {
+            ? e != 0 {
+                +to = regs[8] -> space.number
+                (indexes[f], (to >> 32 & 255) << 24 | (to >> 40 & 255) << 16 | (to >> 48 & 255) << 8 | to >> 56, (to >> 16 & 255) << 8 | to >> 24 & 255) -> net.aim
+            }
+            (f, b, c) -> write_some -> ok
+        }
+        ! ? n == 45 { (f, b, c) -> read_some -> ok }
+        ! ? n == 48 {
+            indexes[f] -> net.finish
+            0 -> answer
+        }
+        ! { 0 -> answer }
+    }
+
+    call_memory <- (n:u64, a:u64, b:u64, c:u64) {
+        ? n == 12 {
+            ? a >= heap_start and a < 0x38000000 {
+                ? a < heap_end { (((a + 4095) / 4096 * 4096), heap_end) -> space.give_back }
+                (heap_start, a) -> space.stretch
+                a -> heap_end
+            }
+            heap_end -> answer
+        }
+        ! ? n == 9 {
+            // Only plain memory, no files
+            ? regs[10] & 0x20 == 0 or b == 0 { fail "files cannot be mapped" }
+            +size = (b + 4095) / 4096 * 4096
+            ? size > 0x40000000 { fail "there is no memory left" }
+            (next_map, next_map + size, bit_there | bit_user | bit_write | bit_static) -> space.allow
+            next_map -> answer
+            next_map + size -> next_map
+        }
+        ! ? n == 11 {
+            ? b < 0x40000000 { (a, a + b) -> space.give_back }
+            0 -> answer
+        }
+        ! { 0 -> answer }
+    }
+
+    // Answers false if it has to be asked again.
+    call -> ok:bool {
+        +n = regs[0]
+        +a = regs[5]
+        +b = regs[4]
+        +c = regs[3]
+        +e = regs[10]
+        true -> ok
+        ? n == 60 or n == 231 { a & 255 -> stop }
+        ! ? n <= 8 and n != 7 or (n >= 16 and n <= 21) or n == 32 or n == 33 or n == 72 or (n >= 74 and n <= 87) or n == 162 or n == 217 or n == 257 or n == 262 { (n, a, b, c, e) -> call_files -> ok }
+        ! ? n == 7 { (a, b, c & 0xFFFFFFFF) -> poll -> ok }
+        ! ? n >= 9 and n <= 12 { (n, a, b, c) -> call_memory }
+        ! ? n >= 41 and n <= 55 { (n, a, b, c, regs[8]) -> call_net -> ok }
+        ! ? n == 35 or n == 230 {
+            +at = n == 35 ? a ! c
+            +ms = (at -> space.number) * 1000 + ((at + 8) -> space.number) / 1000000
+            ms -> sleep -> ok
+            ? ok {
+                0 -> until
+                0 -> answer
+            }
+        }
+        ! ? n == 39 or n == 186 { terminal + 1 -> answer }
+        ! ? n == 63 { a -> sys_name }
+        ! ? n == 96 {
+            (a, time.unix, 8) -> space.write_number
+            (a + 8, time.ms % 1000 * 1000, 8) -> space.write_number
+            0 -> answer
+        }
+        ! ? n == 99 { a -> sys_info }
+        ! ? n == 158 {
+            ? a == 0x1002 and b < 0x800000000000 {
+                b -> regs[18]
+                0 -> answer
+            }
+            ! { 22 -> no }
+        }
+        ! ? n == 201 { time.unix -> answer }
+        ! ? n == 218 { terminal + 1 -> answer }
+        ! ? n == 228 { (a, b) -> sys_time }
+        ! ? n == 318 {
+            *i : b { ? i < 4096 { (a + i, machine.random.next >> 32 & 255, 1) -> space.write_number } }
+            b > 4096 ? 4096 ! b -> answer
+        }
+        // Handlers, threads and limits: nobody ever sends a signal here, so it is fine to say yes.
+        ! ? n == 13 or n == 14 or n == 24 or (n >= 102 and n <= 108) or n == 202 or n == 273 { 0 -> answer }
+        // Our own: opens a program in a new window
+        ! ? n == 1000 {
+            (folder[0..folder_size], (a -> space.name_at)) -> wish
+            0 -> answer
+        }
+        ! { 38 -> no }
+    }
+
+    ask <- {
+        +fine = call ! why {
+            ? why == "this file is not open" { 9 -> no } ! { why -> reason -> no }
+            0 -> until
+            running -> state
+            done
+        }
+        ? state == over { done }
+        fine ? running ! waits -> state
+    }
+
+    complain <- what:text {
+        (terminal, "\n") -> terminals.print
+        (terminal, name[0..name_size]) -> terminals.print
+        (terminal, what) -> terminals.print
+        (terminal, "\n") -> terminals.print
+        139 -> stop
+    }
+
+    // Runs it for a moment. Answers whether it wants to go on right away.
+    <- go:bool -> busy:bool {
+        false -> busy
+        ? state == waits { -> ask }
+        ? state != running { done }
+        +guest = Guest(machine @ machine.guest)
+        *i : 96 { regs[i] -> guest.put[i] }
+        +why = machine.enter
+        *i : 96 { guest.get[i] -> regs[i] }
+        ? why == 256 { -> ask }
+        ! ? why >= 32 { slices + 1 -> slices }
+        ! ? why == 14 {
+            +fine = true
+            +at = (regs[22], regs[21] & 2 != 0) -> space.real ! 0
+            ? at == 0 or regs[21] & 1 == 1 {
+                " was stopped: it used memory that is not its own" -> complain
+            }
+        }
+        ! ? why == 0 { " was stopped: it divided by zero" -> complain }
+        ! { " was stopped: it did something programs may not do" -> complain }
+        state == running -> busy
+    }
+}

@@ -1,0 +1,67 @@
+<- dev { Serial }
+<- ram { Ram }
+<- pci { Pci }
+<- disk { Disk }
+<- fat { Fat }
+<- files { Files }
+<- time { Time }
+<- terminals { Terminals }
+<- wish { Wish }
+<- net { Net }
+<- process { Process }
+<- screen { Screen }
+
+#Kernel(machine) {
+    +serial = Serial(machine @ 0x3F8)
+    +ram = Ram(machine)
+    +pci = Pci(machine)
+    +disk = Disk(machine, ram, pci)
+    +fat = Fat(disk)
+    +time = Time(machine)
+    +files = Files(disk, fat, time)
+    +terminals = Terminals(machine, ram)
+    +wish = Wish()
+    +net = Net()
+    +screen = Screen(machine)
+    -> time.set
+    -> screen.start ! why { why -> serial }
+    -> pci.scan
+    -> disk.find ! why { why -> serial }
+    -> fat.start ! why { why -> serial }
+    (0, screen.columns, screen.rows) -> terminals.open ! why { why -> serial }
+    +p = Process(machine, ram, files, fat, time, terminals, wish, net)
+    +names:text[] = ["/hello", "/numbers", "/words", "/guess", "/missing", "/bundle"]
+    *n : names {
+        (0, n) -> terminals.print
+        (0, "\n") -> terminals.print
+        +ok = true
+        (n, n, "/", 0) -> p.start ! why {
+            (0, why) -> terminals.print
+            (0, "\n") -> terminals.print
+            false -> ok
+        }
+        ? n == "/guess" { *b : "50\nabc\n25\n" { (0, b) -> terminals.key } }
+        +guard = 0
+        * ok and p.state_now != 3 and guard < 20000 {
+            +busy = true -> p
+            guard + 1 -> guard
+        }
+        ? p.state_now != 0 { 1 -> p.stop }
+        -> p.free
+        (0, "pages ") -> terminals.print
+        (0, ram.used) -> terminals.number
+        (0, "\n") -> terminals.print
+    }
+    *y : screen.rows {
+        *x : screen.columns { (x, y, (0, x, y) -> terminals.get) -> screen.put }
+    }
+    -> screen.flush
+    *y : screen.rows {
+        +line:u8[241] = ' '
+        *x : screen.columns { (x, y) -> screen.cell_at -> line[x] }
+        +end = screen.columns
+        * end > 0 and line[end - 1] == ' ' { end - 1 -> end }
+        line[0..end] -> serial
+        "\n" -> serial
+    }
+}

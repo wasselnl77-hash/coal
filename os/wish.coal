@@ -1,0 +1,27 @@
+// What programs want from the desk, picked up when there is time: open a window, save everything.
+#Wish {
+    +line:u8[300] = 0
+    +size:u64 = 0
+    +folder:u8[512] = 0
+    +folder_size:u64 = 0
+    +open = false
+    +save_now = false
+
+    <- (from:text, what:text) {
+        ? open { fail "one after another" }
+        what -> line[0..]
+        what.length -> size
+        from -> folder[0..]
+        from.length -> folder_size
+        true -> open
+    }
+    save <- { true -> save_now }
+    wants_window -> yes:bool { open -> yes }
+    wants_save -> yes:bool {
+        save_now -> yes
+        false -> save_now
+    }
+    what -> t:text { line[0..size] -> t }
+    where -> t:text { folder[0..folder_size] -> t }
+    fulfilled <- { false -> open }
+}

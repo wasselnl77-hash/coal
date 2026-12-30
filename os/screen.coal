@@ -1,0 +1,158 @@
+// The screen in letters: whoever wants to show something puts cells, and flush draws those that changed.
+// A cell is style * 256 + letter.
+<- ram { Info }
+<- font { font }
+
+plain_cell = 0
+inverse = 1
+dim = 2
+bold = 4
+wall = 8
+
+ink:u32 = [0xE4E4E4, 0x000000, 0x787878, 0x000000, 0xFFFFFF, 0x000000, 0xA0A0A0, 0x000000]
+paper:u32 = [0x000000, 0xE4E4E4, 0x000000, 0x787878, 0x000000, 0xFFFFFF, 0x000000, 0xA0A0A0]
+
+#Dots(memory) {
+    dot:u32[8388608] -> @0
+}
+
+// The arrow, 12 x 16: outline and inside
+arrow_edge:u16 = [0x800, 0xC00, 0xA00, 0x900, 0x880, 0x840, 0x820, 0x810, 0x808, 0x804, 0x83E, 0x920, 0xA90, 0xC90, 0x048, 0x030]
+arrow_fill:u16 = [0, 0, 0x400, 0x600, 0x700, 0x780, 0x7C0, 0x7E0, 0x7F0, 0x7F8, 0x7C0, 0x6C0, 0x460, 0x060, 0x030, 0]
+
+#Screen(machine) {
+    +info = Info(machine @ machine.info)
+    +cells:u16[16384] = 0
+    +shown:u16[16384] = 0xFFFF
+    +wide:u64 = 80
+    +high:u64 = 25
+    +zoom:u64 = 1
+    +line:u64 = 0
+    +left:u64 = 0
+    +top:u64 = 0
+    +mouse_x:u64 = 0
+    +mouse_y:u64 = 0
+    +mouse_on = false
+    +drawn_x:u64 = 0
+    +drawn_y:u64 = 0
+    +drawn = false
+
+    // Letters of 8 x 16 dots, or twice that where they would be tiny
+    set_zoom <- z:u64 {
+        z -> zoom
+        info.width / (8 * z) -> wide
+        info.height / (16 * z) -> high
+        ? wide > 240 { 240 -> wide }
+        ? high > 68 { 68 -> high }
+        (info.width - wide * 8 * z) / 2 -> left
+        (info.height - high * 16 * z) / 2 -> top
+        info.pitch / 4 -> line
+        *i : 16384 { 0xFFFF -> shown[i] }
+        +dots = Dots(machine @ info.screen)
+        *i : info.height * line { ? i < 8388608 { 0 -> dots.dot[i] } }
+    }
+    start <- {
+        ? info.screen == 0 or info.pitch * info.height > 33554432 { fail "there is no screen to draw on" }
+        info.width >= 1600 ? 2 ! 1 -> set_zoom
+    }
+    columns -> n:u64 { wide -> n }
+    rows -> n:u64 { high -> n }
+    size_of_letter -> n:u64 { zoom -> n }
+    width -> n:u64 { info.width -> n }
+    height -> n:u64 { info.height -> n }
+
+    put <- (x:u64, y:u64, cell:u16) { ? x < wide and y < high { cell -> cells[y * wide + x] } }
+    text <- (x:u64, y:u64, style:u64, text) { *i : text.length { (x + i, y, style << 8 | text[i] -> u16) -> put } }
+
+    // The mouse, in dots
+    point <- (x:u64, y:u64) {
+        x -> mouse_x
+        y -> mouse_y
+        true -> mouse_on
+    }
+    column_at <- x:u64 -> n:u64 { x < left ? 0 ! (x - left) / (8 * zoom) >= wide ? wide - 1 ! (x - left) / (8 * zoom) -> n }
+    row_at <- y:u64 -> n:u64 { y < top ? 0 ! (y - top) / (16 * zoom) >= high ? high - 1 ! (y - top) / (16 * zoom) -> n }
+
+    // The empty desk: the arrow that is cut into the C, as big as it fits, in dark grey
+    wall_dot <- (dx:u64, dy:u64) -> on:bool {
+        false -> on
+        +side = info.height * 9 / 20
+        +from_x = (info.width - side) / 2
+        +from_y = (info.height - side) / 2
+        ? dx < from_x or dy < from_y { done }
+        +u = (dx - from_x) * 24 / side
+        +v = (dy - from_y) * 24 / side
+        ? u >= 24 or v >= 24 { done }
+        // The slab, open to the right by a shaft of 4, with a head of 45 degrees
+        +off = v < 12 ? 11 - v ! v - 12
+        +shaft = off < 2 and u >= 8
+        +head = u >= 5 + off and u < 13 and off < 8 and u < 7 + off * 2 + 6
+        not (shaft or (head and u < 6 + off + 5)) -> on
+    }
+
+    draw <- i:u64 {
+        +dots = Dots(machine @ info.screen)
+        +cell = cells[i]
+        +style = cell >> 8
+        +base = (top + i / wide * 16 * zoom) * line + left + i % wide * 8 * zoom
+        ? style & wall != 0 {
+            *y : 16 * zoom {
+                *x : 8 * zoom {
+                    +there = (left + i % wide * 8 * zoom + x, top + i / wide * 16 * zoom + y) -> wall_dot
+                    there ? 0x161616 ! 0 -> dots.dot[base + y * line + x]
+                }
+            }
+            done
+        }
+        +on = ink[style & 7]
+        +off = paper[style & 7]
+        *y : 16 {
+            +bits = font[(cell & 255) * 16 + y]
+            ? zoom == 1 {
+                *x : 8 { bits >> (7 - x) & 1 == 1 ? on ! off -> dots.dot[base + y * line + x] }
+                next
+            }
+            *again : zoom {
+                *x : 8 * zoom { bits >> (7 - x / zoom) & 1 == 1 ? on ! off -> dots.dot[base + (y * zoom + again) * line + x] }
+            }
+        }
+    }
+    // Cells under the arrow have to be drawn again when it moves
+    lift <- {
+        *y : 2 {
+            *x : 3 {
+                +cx = (drawn_x -> column_at) + x
+                +cy = (drawn_y -> row_at) + y
+                ? cx < wide and cy < high { 0xFFFF -> shown[cy * wide + cx] }
+            }
+        }
+        false -> drawn
+    }
+    flush <- {
+        +under = false
+        ? drawn and (drawn_x != mouse_x or drawn_y != mouse_y) { -> lift }
+        *i : wide * high {
+            ? cells[i] != shown[i] {
+                i -> draw
+                cells[i] -> shown[i]
+                true -> under
+            }
+        }
+        ? mouse_on and (not drawn or under) {
+            +dots = Dots(machine @ info.screen)
+            *y : 16 * zoom {
+                *x : 12 * zoom {
+                    ? mouse_x + x >= info.width or mouse_y + y >= info.height { next }
+                    +at = (mouse_y + y) * line + mouse_x + x
+                    ? arrow_edge[y / zoom] >> (11 - x / zoom) & 1 == 1 { 0 -> dots.dot[at] }
+                    ! ? arrow_fill[y / zoom] >> (11 - x / zoom) & 1 == 1 { 0xFFFFFF -> dots.dot[at] }
+                }
+            }
+            mouse_x -> drawn_x
+            mouse_y -> drawn_y
+            true -> drawn
+        }
+    }
+    // For tests and pictures: what is on the screen, as text
+    cell_at <- (x:u64, y:u64) -> c:u8 { cells[y * wide + x] & 255 -> u8 -> c }
+}

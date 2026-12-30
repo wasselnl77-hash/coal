@@ -1,0 +1,65 @@
+// The open files of all programs. Two that open the same one share it.
+<- disk { Disk }
+<- fat { Fat, Open }
+<- time { Time }
+
+#Files(disk, fat, time) {
+    +all:Open[24]
+    +users:u64[24] = 0
+    *i : 24 { Open(disk, fat) -> all ! { } }
+
+    // Shares what fat found last
+    share -> i:u64 {
+        *k : 24 {
+            ? users[k] > 0 and all[k].whose == fat.found_line {
+                users[k] + 1 -> users[k]
+                k -> i
+                done
+            }
+        }
+        *k : 24 {
+            ? users[k] == 0 {
+                -> all[k].take
+                1 -> users[k]
+                k -> i
+                done
+            }
+        }
+        fail "too many files are open"
+    }
+    open <- (path:text, make:bool, empty:bool) -> i:u64 {
+        +there = true
+        path -> fat.look ! why {
+            ? not make or why != "there is no such file" { fail why }
+            false -> there
+        }
+        ? not there { (path, time.stamp) -> fat.create }
+        ? fat.found_folder { fail "this is a folder" }
+        +k = share
+        ? empty { -> all[k].empty }
+        k -> i
+    }
+    close <- i:u64 {
+        ? users[i] == 0 { done }
+        users[i] - 1 -> users[i]
+        ? users[i] == 0 { time.stamp -> all[i].close }
+    }
+    size <- i:u64 -> n:u64 { all[i].size -> n }
+    read <- (i:u64, pos:u64) -> t:text { pos -> all[i].read -> t }
+    write <- (i:u64, pos:u64, text) -> n:u64 { (pos, text) -> all[i].write -> n }
+    empty <- i:u64 { -> all[i].empty }
+    // Nobody may take away what somebody else is using.
+    remove <- path:text {
+        path -> fat.look
+        *k : 24 { ? users[k] > 0 and all[k].whose == fat.found_line { fail "somebody is using this file" } }
+        path -> fat.remove
+    }
+    rename <- (from:text, to:text) {
+        from -> fat.look
+        *k : 24 { ? users[k] > 0 and all[k].whose == fat.found_line { fail "somebody is using this file" } }
+        +there = true
+        to -> fat.look ! { false -> there }
+        ? there { *k : 24 { ? users[k] > 0 and all[k].whose == fat.found_line { fail "somebody is using this file" } } }
+        (from, to) -> fat.rename
+    }
+}

@@ -1,0 +1,66 @@
+// What time it is. The clock chip is asked once at the start, from then on the milliseconds are counted.
+<- dev { Calendar }
+
+// Days since 1970
+days <- (year:u64, month:u64, day:u64) -> n:u64 {
+    +y = month <= 2 ? year - 1 ! year
+    +era = y / 400
+    +in_era = y - era * 400
+    +m = month > 2 ? month - 3 ! month + 9
+    era * 146097 + in_era * 365 + in_era / 4 - in_era / 100 + (153 * m + 2) / 5 + day - 1 - 719468 -> n
+}
+
+#Time(machine) {
+    +calendar = Calendar(machine @ 0x70)
+    +base:u64 = 0
+    // Of the last question
+    +y:u64 = 0
+    +mo:u64 = 0
+    +d:u64 = 0
+
+    set <- {
+        // The chip counts on while it is read, so it is read until two answers are the same.
+        +a = 0
+        * {
+            +b = a
+            (2000 + (9 -> calendar), (8 -> calendar), (7 -> calendar)) -> days -> a
+            a * 86400 + (4 -> calendar) * 3600 + (2 -> calendar) * 60 + (0 -> calendar) -> a
+            ? a == b { leave }
+        }
+        a - machine.clock.ms / 1000 -> base
+    }
+    shift <- hours:i64 { base + (hours * 3600 -> u64) -> base }
+    unix -> n:u64 { base + machine.clock.ms / 1000 -> n }
+    ms -> n:u64 { machine.clock.ms -> n }
+
+    split <- unix:u64 {
+        +z = unix / 86400 + 719468
+        +era = z / 146097
+        +doe = z - era * 146097
+        +yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+        +doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        +m = (5 * doy + 2) / 153
+        doy - (153 * m + 2) / 5 + 1 -> d
+        m < 10 ? m + 3 ! m - 9 -> mo
+        yoe + era * 400 + (mo <= 2 ? 1 ! 0) -> y
+    }
+    year -> n:u64 { y -> n }
+    month -> n:u64 { mo -> n }
+    day -> n:u64 { d -> n }
+
+    // How FAT writes a time, and back
+    stamp -> n:u64 {
+        +t = base + machine.clock.ms / 1000
+        t -> split
+        +s = t % 86400
+        ((y - 1980) << 9 | mo << 5 | d) << 16 | s / 3600 << 11 | s / 60 % 60 << 5 | s % 60 / 2 -> n
+    }
+    from_stamp <- n:u64 -> unix:u64 {
+        +date = n >> 16
+        ? date == 0 {
+            0 -> unix
+            done
+        }
+        ((1980 + (date >> 9), date >> 5 & 15, date & 31) -> days) * 86400 + (n >> 11 & 31) * 3600 + (n >> 5 & 63) * 60 + (n & 31) * 2 -> unix
+    }
+}

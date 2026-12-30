@@ -1,0 +1,31 @@
+// All terminals there can be, by number.
+<- ram { Ram }
+<- terminal { Terminal }
+
+#Terminals(machine, ram) {
+    +all:Terminal[8]
+    *i : 8 { Terminal(machine, ram) -> all ! { } }
+
+    print <- (t:u64, text) { text -> all[t] }
+    number <- (t:u64, n:u64) { n -> all[t].number }
+    open <- (t:u64, columns:u64, rows:u64) { (columns, rows) -> all[t].open }
+    close <- t:u64 { -> all[t].close }
+    calm <- t:u64 { -> all[t].calm }
+    forget <- t:u64 { -> all[t].forget }
+    is_open <- t:u64 -> yes:bool { all[t].opened -> yes }
+    columns <- t:u64 -> n:u64 { all[t].columns_now -> n }
+    rows <- t:u64 -> n:u64 { all[t].rows_now -> n }
+    resize <- (t:u64, columns:u64, rows:u64) { (columns, rows) -> all[t].resize }
+    get <- (t:u64, x:u64, y:u64) -> c:u16 { (x, y) -> all[t].get -> c }
+    cursor <- t:u64 -> n:u64 { all[t].cursor_at -> n }
+    changed <- t:u64 -> yes:bool { all[t].changed -> yes }
+    key <- (t:u64, k:u16) { k -> all[t].key }
+    click <- (t:u64, x:u64, y:u64, pressed:bool) { (x, y, pressed) -> all[t].click }
+    wants_clicks <- t:u64 -> yes:bool { all[t].wants_clicks -> yes }
+    ready <- t:u64 -> n:u64 { all[t].ready -> n }
+    at_end <- t:u64 -> yes:bool { all[t].at_end -> yes }
+    next <- t:u64 -> c:u8 { all[t].next -> c }
+    is_raw <- t:u64 -> yes:bool { all[t].is_raw -> yes }
+    echoes <- t:u64 -> yes:bool { all[t].echoes -> yes }
+    set_mode <- (t:u64, raw:bool, echo:bool) { (raw, echo) -> all[t].set_mode }
+}

@@ -1,0 +1,40 @@
+// Puts a folder and a name together and cleans the result up: ("/notes", "../a/./b") is /a/b.
+#Path {
+    +line:u8[512] = 0
+    +used:u64 = 1
+
+    piece <- part:text {
+        ? part == "" or part == "." { done }
+        ? part == ".." {
+            * used > 1 {
+                used - 1 -> used
+                ? line[used] == '/' { leave }
+            }
+            ? used == 0 { 1 -> used }
+            done
+        }
+        ? used + part.length + 1 > 500 { fail "this path is too long" }
+        ? used > 1 {
+            '/' -> line[used]
+            used + 1 -> used
+        }
+        part -> line[used..]
+        used + part.length -> used
+    }
+    pieces <- all:text {
+        +from = 0
+        *i : all.length + 1 {
+            ? i == all.length or all[i] == '/' {
+                all[from..i] -> piece
+                i + 1 -> from
+            }
+        }
+    }
+    <- (folder:text, name:text) {
+        '/' -> line[0]
+        1 -> used
+        ? name.length == 0 or name[0] != '/' { folder -> pieces }
+        name -> pieces
+    }
+    all -> t:text { line[0..used] -> t }
+}
