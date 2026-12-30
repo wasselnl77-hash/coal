@@ -21,7 +21,8 @@ coal run hello/main.coal
 | `coal fmt FILE` | tidies up the indentation |
 
 `run`, `test` and `open` make the machine code themselves and are done at once. `build` and `image` let Clang do it when it
-is installed, which takes longer and gives faster programs. `--own` and `--clang` choose.
+is installed, which takes longer and gives faster programs. `--own` and `--clang` choose. What `run` and `test` make lies in
+`~/.cache/coal`, so your folder stays clean and may belong to somebody else.
 
 ## Sending
 
@@ -511,10 +512,103 @@ it answered 0
 Wednesday, 2026-12-30 14:05:09
 ```
 
+## Several things at once
+
+A program that waits for one thing misses all the others. `wait` waits for as many as you like: in every round you say what
+matters now, and get back what is there. Everything that can be waited for has a `number`, and 0 is what is typed.
+
+```coal
+<- io { Out }
+<- run { Run }
+<- wait { Wait }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +wait = Wait[2](linux)
+    +slow = Run(linux)
+    +fast = Run(linux)
+    "sh" -> slow
+    "-c" -> slow
+    "sleep 0.3; echo slow" -> slow
+    "echo" -> fast
+    "fast" -> fast
+    -> slow.start
+    -> fast.start
+
+    * slow.running or fast.running {
+        slow.number -> wait
+        fast.number -> wait
+        // Not longer than this, then wait.quiet is true
+        2000 -> wait.within
+        -> wait.go
+        ? slow.number -> wait.has { ? slow.next { slow.piece -> out } ! { "status \(slow.wait)\n" -> out } }
+        ? fast.number -> wait.has { ? fast.next { fast.piece -> out } ! { "status \(fast.wait)\n" -> out } }
+    }
+}
+```
+```text
+fast
+status 0
+slow
+status 0
+```
+
+What a `Run` can do besides:
+
+| | |
+|---|---|
+| `"C" -> run["LC_ALL"]` | a variable it finds in its environment |
+| `-> run.quiet` | it gets nothing to read, and nobody sees its complaints |
+| `-> run.bound` | it ends when this program ends, however that happens |
+| `-> run.talk`, `"hi" -> run.say`, `-> run.said_all` | gives it something to read |
+| `-> run.quit`, `-> run.stop` | asks it to end, ends it now |
+| `-> run.launch` | starts something that goes on by itself |
+
+`Ending` from `wait` is Ctrl-C and the system asking the program to end: wait for `ending.number`, and when `ending.asked`
+says yes, tidy up and go.
+
+## Being a server
+
+A `Host` has a place in the network, and every `Guest` is one connection, with room for what was said and is not dealt with
+yet. Nothing here waits by itself, that is what `wait` is for.
+
+```coal
+<- io { Out }
+<- serve { Host, Guest }
+<- wait { Wait }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +wait = Wait[2](linux)
+    +host = Host(linux)
+    +here = Guest[1000](linux)
+    +there = Guest[1000](linux)
+
+    // 0 takes any port that is free
+    0 -> host.open
+    (0x7F000001, host.port_is) -> there.visit
+    "hello\n" -> there
+
+    host.number -> wait
+    -> wait.go
+    ? host.number -> here.let_in { "somebody is here\n" -> out }
+    here.number -> wait
+    -> wait.go
+    ? here.hear { "they say: \(here.said)" -> out }
+}
+```
+```text
+somebody is here
+they say: hello
+```
+
+`host.open` lets in programs on this computer, and only `host.open_to_all` everybody who can reach it. `examples/server.coal` is a web
+server for sixteen at once in 70 lines. Whoever says more than fits or doesn't read the answer is sent away.
+
 ## A window
 
 `coal new mine window` starts with one. It needs no toolkit: `window` talks to the desktop (Wayland) and draws every dot
-itself, `ui` has buttons, choices, sliders, checks and text fields. In every round you say what is there, and get back
+itself, `ui` has buttons, choices, lists, menus, sliders, checks and text fields. In every round you say what is there, and get back
 what it is now.
 
 ```coal
@@ -540,7 +634,8 @@ what it is now.
 ```
 
 For games, take `w.wait_up_to` instead of `ui`: it answers an `Event` with keys and mouse, or nothing after some
-milliseconds. `examples/window.coal` shows everything `ui` has. The window needs about 1 MB of memory.
+milliseconds. `examples/window.coal` shows everything `ui` has. The window needs about 1 MB of memory, and 3 MB when everything is
+twice as big.
 
 A window keeps its size until you allow others. `Window[1920, 1080](linux)` is the biggest it can get, `(600, 400) -> w.resizable`
 before `open` is how it starts, and `(300, 200) -> w.smallest` how small it may become. `w.wide_now` and `w.high_now` say what it is right now,
@@ -549,6 +644,24 @@ draws no title bar, like GNOME, the window brings its own.
 
 `text -> w.copy` puts something on the clipboard, and `w.paste` answers what is there, up to 64 KB. Text fields already
 do that with ctrl+C, X and V, and marking works with shift, ctrl+A, the mouse and a double click.
+
+On a screen where everything is shown one and a half times or twice as big, a window draws itself that much bigger, and
+stays sharp. You don't have to do anything for it: all places and sizes stay the same numbers.
+
+`(x, y, w, "Red|Green|Blue", color) -> ui.pick` is a list that opens, `(x, y, w, h, "Copy|Paste|-|Delete") -> ui.menu` what a click with the
+right button offers, and `(x, y, w, word, 64) -> ui.secret` a field for passwords: it shows dots, and nothing can be copied out of it.
+For something of your own that reaches over the edge of the window, take `w.popup`, `w.to_popup` and `w.to_window`.
+
+To wait for something else besides the window, say `run.number -> w.also` in every round before `ui.next`.
+
+A window doesn't have to be a window. Before `open`:
+
+- `top_edge -> w.panel` makes a bar at an edge of the screen, and other windows stay off it.
+- `(top_edge | right_edge, 8) -> w.floats` puts it above all others, there and 8 away from the edges. When somebody clicks anywhere else,
+  the event `unfocused` comes, which is a good moment to leave.
+
+`examples/desktop/panel.coal` shows both. GNOME has no room for bars of programs: `open` fails there for a bar, and what should
+float is a normal window. `unfocused` also comes for those.
 
 ## The web
 
@@ -636,7 +749,9 @@ hello from the serial port
 | `io` | `Out`, `Lines`, `Pieces`, `Whole`: writing, reading line by line, in big pieces or all at once |
 | `args` | `Args`: options and words behind the name of the program |
 | `json` | `Json` reads and finds, `Quote` writes texts |
-| `run` | `Run`: starts other programs and reads what they say |
+| `run` | `Run`: starts other programs, reads what they say, talks to them and ends them |
+| `wait` | `Wait`: for several things at once, `Ending`: Ctrl-C and being asked to end |
+| `serve` | `Host` and `Guest`: being the one others connect to |
 | `color` | `Colors` for the terminal, empty where nobody sees them |
 | `time` | `Date`, `Zone` with summer time, `days`, names of days and months |
 | `math` | `pi`, `sin cos tan atan angle exp ln log10 pow round down up`, and `Row` for many decimal numbers |
@@ -644,12 +759,12 @@ hello from the serial port
 | `num` | `max min abs between gcd power root ones is_prime`, `number signed hex` from text, `Decimal Hex` to text |
 | `text` | `trim word after_word part find contains starts ends compare upper lower`, and `Line` to build a text |
 | `data` | `List Queue Map Book` for things of any type, `Texts Bits`, all with a fixed size |
-| `window` | `Window`: dots, lines, text, mouse, keys and the clipboard on a Linux desktop |
-| `ui` | `Ui`: buttons, choices, sliders, checks and text fields for it |
-| `letters` | the font, in the sizes `small`, `normal` and `big` |
+| `window` | `Window`: dots, lines, text, mouse, keys, popups and the clipboard on a Linux desktop, also as a bar or floating |
+| `ui` | `Ui`: buttons, choices, lists, menus, sliders, checks, text fields and passwords for it |
+| `letters`, `sharp`, `shapes` | the font, in the sizes `small`, `normal` and `big`, and for screens where everything is bigger |
 | `settings` | `Settings`: what a program remembers until next time |
 | `hash` | `Quick`, `Crc32`, `Sha256`, `Sha512`, and `Signed` with a key (HMAC) |
-| `os` | `Console` for whole windows with keys and mouse, `Folder Paths Nap`, `Socket Names` for the network |
+| `os` | `Console` for whole windows with keys and mouse, `Folder Paths Nap`, `Socket Names` for the network. `paths.secret` writes a file only you can read |
 | `web` | `Web`: asks a web server for something, http or https, and `Address` to follow links |
 | `tls` | `Tls`: talks with a server so that nobody else can read it |
 | `cert` | `Trust`: whether a server is who it says it is, `Signatures`, `read_cert` |

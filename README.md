@@ -19,7 +19,9 @@ place has to be created before anything can be sent to it. So you can see what e
 - Failures have to be noticed. A kernel that ignores one doesn't compile.
 - Values go right into text: `"\(name) is \(age)\n" -> out`.
 - Records, lists of anything, and text that is either looked at or kept: `Score = (points:u64, name:note[12])`.
-- Windows with buttons and text fields, drawn by a library in Coal: about 1 MB of memory.
+- Windows with buttons, menus and text fields, sharp at every scale, bars and panels for a desktop: all drawn by a library
+  in Coal.
+- One place waits for programs, connections, keys and time at once. A web server for sixteen guests uses 68 KB of memory.
 - https from the first bit to the last in Coal, without a library from anywhere else.
 - Coal makes its machine code itself, in a few hundredths of a second. Clang can do it too, slower and more thorough.
 - Linux programs contain no C library. Hello is a file of 3 KB and uses 16 KB of memory.
@@ -88,5 +90,5 @@ long, because Clang calculates several of them at once.
 ## License
 
 MIT, see `LICENSE`. The compiler contains parts of Blood's own library, also MIT. `lib/math.coal` follows Sun's fdlibm, its
-notice is in that file. `lib/letters.coal` was made from Adwaita Sans, which is under the SIL Open Font License, see
+notice is in that file. `lib/letters.coal` and `lib/shapes.coal` were made from Adwaita Sans, which is under the SIL Open Font License, see
 `lib/font/LICENSE.txt`.

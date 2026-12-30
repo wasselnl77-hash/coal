@@ -66,6 +66,7 @@ Comments start with `//`.
 - `note[40]` is text that is kept: a copy with room for 40 bytes. Reading it gives a `text` that looks at it, and sending
   text to it copies. Too much doesn't compile where it is known, and stops the program everywhere else. What comes in
   through a door or is answered travels as `text`.
+- In a text, `\n` is a new line, and there are `\t \r \b \f \0 \" \\` and `\x1B` for any byte up to `\x7F`.
 - `"x = \(x)\n"` has a value inside, any number, `bool` or text. Files and doors with `text..` get it in pieces, one after
   the other, however long it is. Everywhere else it is built first, and texts in it can have 1024 bytes together. `\(x:8)` is 8 wide, `\(x:-8)` starts at the left, `\(x:08)` fills with zeros,
   `\(x:hex)`, `\(x:letter)`, `\(x:.2)` has two digits behind the point, `\(x:8.2)` and `\(x:hex, 8)` do both. The width can be
@@ -226,7 +227,10 @@ All of them together can be 1 GB. A program that could need more than 7 MB of st
 
 - One processor core, x86-64 only, and no protection between places except the one the compiler checks.
 - No heap, no recursion, no arrays in records, no decimal numbers in kernels.
-- Windows need a Wayland desktop, and the font has Latin letters only. The clipboard only takes text.
+- Windows need a Wayland desktop, and the font has Latin letters only. The clipboard only takes text. Bars and what floats
+  need `wlr-layer-shell`, which GNOME does not have. A window is drawn at most three times as big, and twice when it can
+  have more than a million dots; the desktop does the rest, and that is less sharp.
+- `serve` speaks IPv4 without encryption.
 - `web` speaks HTTP/1.1 over IPv4. Its https knows TLS 1.3 and 1.2 and nothing older, RSA keys up to 4096 bits, and doesn't
   ask whether a certificate was called back. No expert has checked it.
 - Without Clang, long calculations take longer, see the README. Both ways follow the same rules, and random programs are

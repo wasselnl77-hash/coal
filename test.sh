@@ -2,6 +2,8 @@
 # Builds the compiler, runs its tests, boots the examples in QEMU and compares what they print.
 cd "$(dirname "$0")" && . toolchain/env.sh || exit 1
 bad=0
+# What is only run goes here, and not to where the user's own programs are
+XDG_CACHE_HOME=$(mktemp -d); export XDG_CACHE_HOME
 (cd compiler && blood check && blood test && blood build coal.main -o coal) || exit 1
 expect() { # name, expected text, actual text
     if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1"; printf 'expected:\n%s\ngot:\n%s\n' "$2" "$3"; bad=1; fi
@@ -24,13 +26,16 @@ python3 compiler/blobs.py --check || bad=1
 # Everything twice: with Clang, and with the machine code Coal makes itself
 for COAL_OWN in 0 1; do
     export COAL_OWN; with=$([ $COAL_OWN = 1 ] && echo "Coal's own machine code" || echo Clang)
-    for f in tests/language tests/records lib/settings lib/keymap lib/num lib/text lib/data lib/io lib/hash lib/seal lib/aes lib/mod lib/cert lib/web lib/os lib/float lib/json lib/math lib/time programs/calc examples/small-os/shell; do
+    for f in tests/language tests/records lib/settings lib/keymap lib/num lib/text lib/data lib/io lib/hash lib/seal lib/aes lib/mod lib/cert lib/web lib/os lib/run lib/wait lib/serve lib/float lib/json lib/math lib/time programs/calc examples/small-os/shell; do
         if out=$(compiler/coal test $f.coal 2>&1); then echo "ok   $f: $(echo "$out" | grep -c '^ok') tests with $with"; else echo "FAIL $f with $with"; echo "$out" | grep -v '^ok'; bad=1; fi
     done
     expect "values with $with" "$(cat tests/values.txt)" "$(compiler/coal run tests/values.coal 2>/dev/null)"
     compiler/coal build examples/small-os/main.coal 2>/dev/null && python3 examples/small-os/test.py || bad=1
     compiler/coal image examples/small-os/main.coal 2>/dev/null && out=$(python3 examples/small-os/test.py "$PWD/examples/small-os/main.img") && echo "ok   the same from a bare disk" || { echo "FAIL disk image"; echo "$out"; bad=1; }
-    w=$(mktemp -d); compiler/coal build examples/window.coal -o "$w/window" 2>/dev/null && python3 tests/window.py "$w/window" || bad=1; rm -r "$w"
+    w=$(mktemp -d); compiler/coal build examples/window.coal -o "$w/window" 2>/dev/null && python3 tests/window.py "$w/window" || bad=1
+    compiler/coal build examples/desktop/panel.coal -o "$w/panel" 2>/dev/null && compiler/coal build tests/beside.coal -o "$w/beside" 2>/dev/null && python3 tests/panel.py "$w/panel" "$w/window" "$w/beside" || bad=1
+    compiler/coal build examples/server.coal -o "$w/server" 2>/dev/null && timeout 60 python3 tests/server.py "$w/server" || { echo "FAIL server"; bad=1; }; rm -r "$w"
+    python3 tests/sharp.py compiler/coal 2>/dev/null && echo "ok   letters in other sizes with $with" || bad=1
     python3 tests/certs.py compiler/coal && echo "ok   certificates and signatures with $with" || bad=1
     python3 tests/https.py compiler/coal && echo "ok   https with $with" || bad=1
 done
@@ -50,7 +55,9 @@ expect "files in folders" "20 2 5" "$(cd "$w" && "$OLDPWD/compiler/coal" run app
 python3 tests/fuzz.py 400 $RANDOM && echo "ok   damaged programs" || bad=1
 t=$(mktemp -d); for p in calc json stats look cal; do compiler/coal build programs/$p.coal -o "$t/$p" 2>/dev/null || bad=1; done
 expect "tools" $'0.3\n"b"\ncount  4\nlib/run.coal\nFebruary 2024' "$("$t/calc" 0.1+0.2; echo '{"a":["x","b"]}' | "$t/json" - 'a[1]'; printf '1\n2.5\nx\n3\n4\n' | "$t/stats" | head -1; "$t/look" -l 'Looks for the program' lib; "$t/cal" 2 2024 | head -1)"
-rm -r "$t"; t=$(mktemp -d); trap 'rm -r "$t"' EXIT
+rm -r "$t"; t=$(mktemp -d); trap 'rm -r "$t" "$XDG_CACHE_HOME"' EXIT
+mkdir "$t/locked"; cp examples/shout.coal lib/mod.coal "$t/locked"; chmod 555 "$t/locked"
+{ [ "$(echo hi | compiler/coal run "$t/locked/shout.coal")" = HI ] && compiler/coal test "$t/locked/mod.coal" > /dev/null; } && echo "ok   running in a folder nobody may write to" || { echo "FAIL locked folder"; bad=1; }; chmod 755 "$t/locked"
 sed 's/\$stack:128/$stack:4/' examples/hello.coal > "$t/tight.coal"
 case "$(compiler/coal build "$t/tight.coal" 2>&1)" in *"limit is 4"*) echo "ok   stack limit refused";; *) echo "FAIL stack limit"; bad=1;; esac
 [ -e "$t/tight.elf" ] && { echo "FAIL a refused kernel was written"; bad=1; }
@@ -66,5 +73,5 @@ expect "reading what is typed" $'HALLO\nDU' "$(printf 'hallo\ndu\n' | compiler/c
 out=$(yes 0 | head -3 | cat - <(seq 1 100) | compiler/coal run examples/guess.coal 2>/dev/null) && case "$out" in *"Correct!"*) echo "ok   guessing game";; *) false;; esac || { echo "FAIL guessing game"; bad=1; }
 ./install.sh --prefix "$t/prefix" > /dev/null && (cd "$t" && env -i PATH=/usr/bin:/bin prefix/bin/coal new three 2>/dev/null && [ "$(env -i PATH=/usr/bin:/bin prefix/bin/coal run three/main.coal)" = $'hello from three\ntwice 21 is 42' ]) &&
     ./install.sh --prefix "$t/prefix" --remove > /dev/null && [ ! -e "$t/prefix/share/coal" ] && echo "ok   installing and removing" || { echo "FAIL installer"; bad=1; }
-for f in lib/*.coal os/*.coal programs/*.coal examples/*.coal examples/small-os/*.coal tests/*.coal; do cp "$f" "$t/fmt.coal"; coal fmt "$t/fmt.coal" 2>/dev/null; cmp -s "$f" "$t/fmt.coal" || { echo "FAIL $f is not tidy"; bad=1; }; done
+for f in lib/*.coal os/*.coal programs/*.coal examples/*.coal examples/small-os/*.coal examples/desktop/*.coal tests/*.coal; do cp "$f" "$t/fmt.coal"; coal fmt "$t/fmt.coal" 2>/dev/null; cmp -s "$f" "$t/fmt.coal" || { echo "FAIL $f is not tidy"; bad=1; }; done
 exit $bad

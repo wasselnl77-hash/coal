@@ -27,3 +27,5 @@ programs/json
 programs/get
 programs/browse
 examples/window
+examples/server
+examples/desktop/panel
