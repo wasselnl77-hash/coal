@@ -1,0 +1,53 @@
+// What is plugged in. A device is a number: bus, slot and function put together.
+
+#Config(port) {
+    pick:u32  -> @0
+    value:u32 <- @4
+    set:u32   -> @4
+}
+
+#Pci(machine) {
+    +config = Config(machine @ 0xCF8)
+    +devices:u32[64] = 0
+    +kinds:u32[64] = 0
+    +used:u64 = 0
+
+    read <- (d:u32, field:u32) -> n:u32 {
+        0x80000000 | d | field & 0xFC -> config.pick
+        config.value -> n
+    }
+    write <- (d:u32, field:u32, n:u32) {
+        0x80000000 | d | field & 0xFC -> config.pick
+        n -> config.set
+    }
+
+    // Looks everywhere, once
+    scan <- {
+        *i : 65536 {
+            +d = i << 8 -> u32
+            // Functions behind the first one only exist if the first one says so.
+            ? i & 7 != 0 and (((d & 0xFFFFF800, 12) -> read) >> 16 & 0x80) == 0 { next }
+            ? ((d, 0) -> read) == 0xFFFFFFFF { next }
+            ? used == 64 { leave }
+            d -> devices[used]
+            ((d, 8) -> read) >> 8 -> kinds[used]
+            used + 1 -> used
+        }
+    }
+    count -> n:u64 { used -> n }
+    device <- i:u64 -> d:u32 { devices[i] -> d }
+    // Class, kind and interface, like 0x010802 for an NVMe disk
+    kind <- i:u64 -> k:u32 { kinds[i] -> k }
+
+    // Where the registers of a device are. Also lets it use memory on its own.
+    open <- (d:u32, which:u32) -> at:u64 {
+        (d, 4, ((d, 4) -> read) | 6) -> write
+        +low = (d, 16 + which * 4) -> read
+        ? low & 1 == 1 {
+            low & 0xFFFFFFFC -> at
+            done
+        }
+        low & 0xFFFFFFF0 -> at
+        ? low & 6 == 4 { ((((d, 20 + which * 4) -> read) -> u64) << 32) + (low & 0xFFFFFFF0) -> at }
+    }
+}

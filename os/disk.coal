@@ -1,0 +1,405 @@
+// Disks: NVMe, SATA (AHCI) and the old IDE. Only a disk made by `coal image` is ever used: it is recognised by
+// its first sectors, and nothing is written to any other one.
+<- ram { Page, Ram }
+<- pci { Pci }
+
+// ---- NVMe
+#Nvme(memory) {
+    able:u64     <- @0
+    config:u32   -> @0x14
+    state:u32    <- @0x1C
+    sizes:u32    -> @0x24
+    asks:u64     -> @0x28
+    answers:u64  -> @0x30
+    bell:u32[1024] -> @0x1000
+}
+
+// One queue of 32 requests and its answers, each in a page
+#Pair(machine, ram, nvme, which:u64, step:u64) {
+    +asks_at:u64 = 0
+    +answers_at:u64 = 0
+    +next_ask:u64 = 0
+    +next_answer:u64 = 0
+    +turn:u64 = 1
+
+    start <- {
+        ram.take -> asks_at
+        ram.take -> answers_at
+    }
+    asks -> at:u64 { asks_at -> at }
+    answers -> at:u64 { answers_at -> at }
+    // Sends one request and waits for its answer
+    <- (op:u64, space:u64, data:u64, a:u64, b:u64, c:u64) {
+        +ask = Page(machine @ asks_at)
+        +answer = Page(machine @ answers_at)
+        +i = next_ask * 8
+        op | next_ask << 16 | space << 32 -> ask.put[i]
+        0 -> ask.put[i + 1]
+        0 -> ask.put[i + 2]
+        data -> ask.put[i + 3]
+        0 -> ask.put[i + 4]
+        a -> ask.put[i + 5]
+        b -> ask.put[i + 6]
+        c -> ask.put[i + 7]
+        (next_ask + 1) % 32 -> next_ask
+        next_ask -> u32 -> nvme.bell[which * 2 * step]
+        +until = machine.clock.ms + 3000
+        ?? answer.get[next_answer * 2 + 1] >> 48 & 1 == turn or machine.clock.ms > until
+        +got = answer.get[next_answer * 2 + 1] >> 48
+        ? got & 1 != turn { fail "the disk does not answer" }
+        (next_answer + 1) % 32 -> next_answer
+        ? next_answer == 0 { 1 - turn -> turn }
+        next_answer -> u32 -> nvme.bell[(which * 2 + 1) * step]
+        ? got >> 1 != 0 { fail "the disk reports a mistake" }
+    }
+}
+
+// ---- SATA
+#Ahci(memory) {
+    get:u32[1088] <- @0
+    set:u32[1088] -> @0
+}
+
+// ---- IDE
+#Ide(port) {
+    data:u16   <- @0
+    give:u16   -> @0
+    count      -> @2
+    low        -> @3
+    middle     -> @4
+    high       -> @5
+    drive      -> @6
+    command    -> @7
+    state      <- @7
+    middle_is  <- @4
+}
+
+none = 0
+nvme_disk = 1
+sata_disk = 2
+ide_disk = 3
+
+slots = 16
+
+#Disk(machine, ram, pci) {
+    +kind:u64 = none
+    +base:u64 = 0
+    +unit:u64 = 0
+    +start:u64 = 0
+    +size:u64 = 0
+    +buffer:u64 = 0
+    +queue_asks:u64 = 0
+    +queue_answers:u64 = 0
+    // What was read lately, 8 sectors per page
+    +pages:u64[16] = 0
+    +holds:u64[16] = 0xFFFFFFFFFFFFFFFF
+    +ages:u64[16] = 0
+    // One bit for every sector in it that the disk does not have yet
+    +dirty:u8[16] = 0
+    +now:u64 = 0
+    // Counters of the NVMe queue
+    +ask:u64 = 0
+    +answer:u64 = 0
+    +turn:u64 = 1
+    +step:u64 = 1
+
+    // One request to an NVMe disk
+    nvme_ask <- (op:u64, data:u64, lba:u64, sectors:u64) {
+        +nvme = Nvme(machine @ base)
+        +asks = Page(machine @ queue_asks)
+        +answers = Page(machine @ queue_answers)
+        +i = ask * 8
+        op | ask << 16 | (1 -> u64) << 32 -> asks.put[i]
+        0 -> asks.put[i + 1]
+        0 -> asks.put[i + 2]
+        data -> asks.put[i + 3]
+        0 -> asks.put[i + 4]
+        lba -> asks.put[i + 5]
+        sectors - 1 -> asks.put[i + 6]
+        0 -> asks.put[i + 7]
+        (ask + 1) % 32 -> ask
+        ask -> u32 -> nvme.bell[2 * step]
+        +until = machine.clock.ms + 3000
+        ?? answers.get[answer * 2 + 1] >> 48 & 1 == turn or machine.clock.ms > until
+        +got = answers.get[answer * 2 + 1] >> 48
+        ? got & 1 != turn { fail "the disk does not answer" }
+        (answer + 1) % 32 -> answer
+        ? answer == 0 { 1 - turn -> turn }
+        answer -> u32 -> nvme.bell[3 * step]
+        ? got >> 1 != 0 { fail "the disk reports a mistake" }
+    }
+    nvme_start <- {
+        +nvme = Nvme(machine @ base)
+        (1 -> u64) << (nvme.able >> 32 & 15) -> step
+        0 -> nvme.config
+        +until = machine.clock.ms + 3000
+        ?? nvme.state & 1 == 0 or machine.clock.ms > until
+        +admin = Pair(machine, ram, nvme, 0, step)
+        -> admin.start
+        0x001F001F -> nvme.sizes
+        admin.asks -> nvme.asks
+        admin.answers -> nvme.answers
+        0x00460001 -> nvme.config
+        ?? nvme.state & 1 == 1 or machine.clock.ms > until
+        ? nvme.state & 1 == 0 { fail "the NVMe disk does not start" }
+        // How big are its sectors, and how many has it
+        +page = Page(machine @ buffer)
+        (6, 1, buffer, 0, 0, 0) -> admin
+        page.get[0] -> size
+        +format = page.bytes[26] & 15
+        ? ((128 + format * 4 + 2) -> page.two) & 255 != 9 { fail "this NVMe disk has no sectors of 512 bytes" }
+        ? queue_asks == 0 {
+            ram.take -> queue_asks
+            ram.take -> queue_answers
+        }
+        0 -> ask
+        0 -> answer
+        1 -> turn
+        +a = Page(machine @ queue_answers)
+        -> a.clear
+        (5, 0, queue_answers, 0x1001F0001, 0, 0) -> admin
+        (1, 0, queue_asks, 0x10001001F0001, 0, 0) -> admin
+        nvme_disk -> kind
+    }
+
+    // One request to a SATA disk
+    sata_ask <- (op:u64, data:u64, lba:u64, sectors:u64) {
+        +ahci = Ahci(machine @ base)
+        +page = Page(machine @ queue_asks)
+        +p = 64 + unit * 32
+        *i : 256 { ? i < 4 or i >= 256 { 0 -> page.put[i] } }
+        *i : 32 { 0 -> page.put[256 + i] }
+        (0, 5 | (op == 0x35 ? 64 ! 0) | (sectors > 0 ? 65536 ! 0)) -> page.put_four
+        (8, queue_asks + 2048) -> page.put_four
+        (2048, 0x8027 | op << 16) -> page.put_four
+        (2052, lba & 0xFFFFFF | 0x40000000) -> page.put_four
+        (2056, lba >> 24) -> page.put_four
+        (2060, sectors) -> page.put_four
+        ? sectors > 0 {
+            (2176, data & 0xFFFFFFFF) -> page.put_four
+            (2180, data >> 32) -> page.put_four
+            (2188, sectors * 512 - 1) -> page.put_four
+        }
+        +until = machine.clock.ms + 5000
+        ?? ahci.get[p + 8] & 0x88 == 0 or machine.clock.ms > until
+        0xFFFFFFFF -> ahci.set[p + 4]
+        1 -> ahci.set[p + 14]
+        ?? ahci.get[p + 14] & 1 == 0 or ahci.get[p + 8] & 1 == 1 or machine.clock.ms > until
+        ? ahci.get[p + 14] & 1 == 1 or ahci.get[p + 8] & 1 == 1 { fail "the disk reports a mistake" }
+    }
+    sata_start <- {
+        +ahci = Ahci(machine @ base)
+        +p = 64 + unit * 32
+        ahci.get[1] | 0x80000000 -> ahci.set[1]
+        ahci.get[p + 6] & 0xFFFFFFFE -> ahci.set[p + 6]
+        +until = machine.clock.ms + 1000
+        ?? ahci.get[p + 6] & 0x8000 == 0 or machine.clock.ms > until
+        ahci.get[p + 6] & 0xFFFFFFEF -> ahci.set[p + 6]
+        ?? ahci.get[p + 6] & 0x4000 == 0 or machine.clock.ms > until
+        ? queue_asks == 0 { ram.take -> queue_asks }
+        queue_asks -> u32 -> ahci.set[p]
+        0 -> ahci.set[p + 1]
+        queue_asks + 1024 -> u32 -> ahci.set[p + 2]
+        0 -> ahci.set[p + 3]
+        0xFFFFFFFF -> ahci.set[p + 12]
+        0 -> ahci.set[p + 5]
+        ahci.get[p + 6] | 0x10 -> ahci.set[p + 6]
+        ahci.get[p + 6] | 1 -> ahci.set[p + 6]
+        +page = Page(machine @ buffer)
+        (0xEC, buffer, 0, 1) -> sata_ask
+        200 -> page.four -> size
+        sata_disk -> kind
+    }
+
+    // One request to an IDE disk
+    ide_ask <- (op:u64, data:u64, lba:u64, sectors:u64) {
+        +ide = Ide(machine @ base)
+        +page = Page(machine @ data)
+        +until = machine.clock.ms + 5000
+        0xE0 | unit << 4 | lba >> 24 & 15 -> u8 -> ide.drive
+        ?? ide.state & 0x80 == 0 or machine.clock.ms > until
+        sectors -> u8 -> ide.count
+        lba -> u8 -> ide.low
+        lba >> 8 -> u8 -> ide.middle
+        lba >> 16 -> u8 -> ide.high
+        op -> u8 -> ide.command
+        *s : sectors {
+            // It needs a moment before its state counts.
+            *i : 4 { +skip = ide.state }
+            ?? ide.state & 0x80 == 0 or machine.clock.ms > until
+            +state = ide.state
+            ? state & 0x21 != 0 or state & 8 == 0 { fail "the disk reports a mistake" }
+            *i : 256 {
+                +at = s * 512 + i * 2
+                ? op == 0x30 { (at -> page.two) -> u16 -> ide.give }
+                ! { (at, ide.data) -> page.put_two }
+            }
+        }
+        ?? ide.state & 0x80 == 0 or machine.clock.ms > until
+        ? ide.state & 0x21 != 0 { fail "the disk reports a mistake" }
+    }
+    ide_start <- {
+        +ide = Ide(machine @ base)
+        +page = Page(machine @ buffer)
+        ? ide.state == 0xFF { fail "nothing is there" }
+        0xA0 | unit << 4 -> u8 -> ide.drive
+        *i : 15 { +skip = ide.state }
+        0 -> ide.count
+        0 -> ide.low
+        0 -> ide.middle
+        0 -> ide.high
+        0xEC -> ide.command
+        ? ide.state == 0 { fail "nothing is there" }
+        +until = machine.clock.ms + 500
+        ?? ide.state & 0x88 == 8 or ide.state & 1 == 1 or machine.clock.ms > until
+        ? ide.state & 0x89 != 8 or ide.middle_is != 0 { fail "this is not a disk" }
+        *i : 256 { (i * 2, ide.data) -> page.put_two }
+        120 -> page.four -> size
+        ide_disk -> kind
+    }
+
+    // Moves up to 8 sectors between the disk and a page
+    move <- (write:bool, lba:u64, at:u64, sectors:u64) {
+        ? lba + sectors > size { fail "this is beyond the end of the disk" }
+        ? kind == nvme_disk { (write ? 1 ! 2, at, lba, sectors) -> nvme_ask }
+        ! ? kind == sata_disk { (write ? 0x35 ! 0x25, at, lba, sectors) -> sata_ask }
+        ! ? kind == ide_disk { (write ? 0x30 ! 0x20, at, lba, sectors) -> ide_ask }
+        ! { fail "there is no Coal disk" }
+    }
+
+    // Is this one ours? The table in sector 0 has one part of our kind, and that part says COAL.
+    ours -> yes:bool {
+        false -> yes
+        ? size < 4096 { done }
+        +page = Page(machine @ buffer)
+        (false, 0, buffer, 1) -> move
+        ? (510 -> page.two) != 0xAA55 or page.bytes[450] != 0xEF or (454 -> page.four) != 2048 { done }
+        (false, 2048, buffer, 1) -> move
+        2048 -> start
+        ((3, 11) -> page.part) == "COAL    " and (510 -> page.two) == 0xAA55 -> yes
+    }
+
+    // Finds our disk among all there are
+    find <- {
+        ram.take -> buffer
+        *i : 16 { ram.take -> pages[i] }
+        *i : pci.count {
+            +what = i -> pci.kind
+            ? what >> 8 != 0x0108 and what >> 8 != 0x0106 { next }
+            ? what >> 8 == 0x0108 {
+                (i -> pci.device, 0) -> pci.open -> base
+                -> nvme_start ! { next }
+                ? (ours ! false) { done }
+            }
+            ! {
+                (i -> pci.device, 5) -> pci.open -> base
+                +ahci = Ahci(machine @ base)
+                *u : 32 {
+                    ? ahci.get[3] >> u & 1 == 0 or ahci.get[64 + u * 32 + 10] & 15 != 3 { next }
+                    u -> unit
+                    -> sata_start ! { next }
+                    ? (ours ! false) { done }
+                }
+            }
+        }
+        *u : 4 {
+            u < 2 ? 0x1F0 ! 0x170 -> base
+            u & 1 -> unit
+            -> ide_start ! { next }
+            ? (ours ! false) { done }
+        }
+        none -> kind
+        fail "there is no disk made by coal image"
+    }
+
+    // Writes what is new in a page, neighbours together
+    write_back <- slot:u64 {
+        +i = 0
+        * i < 8 and dirty[slot] != 0 {
+            ? dirty[slot] >> i & 1 == 0 {
+                i + 1 -> i
+                next
+            }
+            +many = 1
+            * i + many < 8 and dirty[slot] >> (i + many) & 1 == 1 { many + 1 -> many }
+            (true, start + holds[slot] * 8 + i, pages[slot] + i * 512, many) -> move
+            *k : many { dirty[slot] ^ 1 << (i + k) -> u8 -> dirty[slot] }
+            i + many -> i
+        }
+    }
+    marked <- (slot:u64, lba:u64) { dirty[slot] | 1 << lba % 8 -> u8 -> dirty[slot] }
+
+    // The page that holds a sector, read if needed
+    hold <- lba:u64 -> slot:u64 {
+        +block = lba / 8
+        now + 1 -> now
+        +oldest = 0
+        *i : 16 {
+            ? holds[i] == block {
+                now -> ages[i]
+                i -> slot
+                done
+            }
+            ? ages[i] < ages[oldest] { i -> oldest }
+        }
+        oldest -> write_back
+        0xFFFFFFFFFFFFFFFF -> holds[oldest]
+        (false, start + block * 8, pages[oldest], 8) -> move
+        block -> holds[oldest]
+        now -> ages[oldest]
+        oldest -> slot
+    }
+
+    // Bytes of a sector, counted from the start of the file system. Good until the next use of the disk.
+    bytes <- (lba:u64, from:u64, to:u64) -> t:text {
+        +slot = lba -> hold
+        +page = Page(machine @ pages[slot])
+        (lba % 8 * 512 + from, lba % 8 * 512 + to) -> page.part -> t
+    }
+    four <- (lba:u64, at:u64) -> n:u64 {
+        +slot = lba -> hold
+        +page = Page(machine @ pages[slot])
+        (lba % 8 * 512 + at) -> page.four -> n
+    }
+    // Changes bytes of a sector, on the disk as well
+    change <- (lba:u64, at:u64, text) {
+        ? at + text.length > 512 { fail "a sector has 512 bytes" }
+        +slot = lba -> hold
+        +page = Page(machine @ pages[slot])
+        (lba % 8 * 512 + at, text) -> page
+        (slot, lba) -> marked
+    }
+    change_four <- (lba:u64, at:u64, n:u64) {
+        +slot = lba -> hold
+        +page = Page(machine @ pages[slot])
+        (lba % 8 * 512 + at, n) -> page.put_four
+        (slot, lba) -> marked
+    }
+    empty <- lba:u64 {
+        +slot = lba -> hold
+        +page = Page(machine @ pages[slot])
+        *i : 64 { 0 -> page.put[lba % 8 * 64 + i] }
+        (slot, lba) -> marked
+    }
+    // Everything out of the disk's own memory
+    settle <- {
+        ? kind == none { done }
+        +new = false
+        *i : 16 {
+            ? dirty[i] != 0 {
+                true -> new
+                i -> write_back
+            }
+        }
+        ? not new { done }
+        ? kind == nvme_disk { (0, 0, 0, 1) -> nvme_ask }
+        ! ? kind == sata_disk { (0xEA, 0, 0, 0) -> sata_ask }
+        ! {
+            +ide = Ide(machine @ base)
+            0xE7 -> ide.command
+            +until = machine.clock.ms + 5000
+            ?? ide.state & 0x80 == 0 or machine.clock.ms > until
+        }
+    }
+    name -> t:text { kind == nvme_disk ? "NVMe" ! kind == sata_disk ? "SATA" ! kind == ide_disk ? "IDE" ! "none" -> t }
+}

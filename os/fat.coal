@@ -1,0 +1,530 @@
+// FAT32, the file system every computer can read. Paths look like /notes/today.txt, big and small letters are
+// the same. What was looked up last stays in found_*.
+<- disk { Disk }
+
+lower <- c:u8 = c >= 'A' and c <= 'Z' ? c + 32 ! c
+upper <- c:u8 = c >= 'a' and c <= 'z' ? c - 32 ! c
+
+same <- (a:text, b:text) -> yes:bool {
+    a.length == b.length -> yes
+    ? a.length != b.length { done }
+    *i : a.length {
+        ? (a[i] -> lower) != (b[i] -> lower) {
+            false -> yes
+            done
+        }
+    }
+}
+
+// Where the last name in a path starts
+last_name <- path:text -> at:u64 {
+    0 -> at
+    *i : path.length { ? path[i] == '/' { i + 1 -> at } }
+}
+
+struck:u8 = [0xE5]
+spots = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+
+#Fat(disk) {
+    +per:u64 = 1
+    +table:u64 = 0
+    +table_size:u64 = 0
+    +tables:u64 = 2
+    +data:u64 = 0
+    +root:u64 = 2
+    +clusters:u64 = 0
+    +search:u64 = 2
+
+    // The line that was read last
+    +name:u8[256] = 0
+    +name_length:u64 = 0
+    +is_folder = false
+    +first:u64 = 0
+    +size:u64 = 0
+    +line_at:u64 = 0
+    +date:u64 = 0
+    // Where a walk through a folder is: cluster, line in it, and where the long name began
+    +walk_cluster:u64 = 0
+    +walk_line:u64 = 0
+    +long_cluster:u64 = 0
+    +long_line:u64 = 0
+    +units:u16[260] = 0
+    +text_of:u8[32] = 0
+
+    start <- {
+        +one = (0, 11, 64) -> disk.bytes
+        one[2] -> per
+        one[5] -> tables
+        one[3] + ((one[4] -> u64) << 8) -> table
+        (0, 36) -> disk.four -> table_size
+        (0, 44) -> disk.four -> root
+        table + tables * table_size -> data
+        (((0, 32) -> disk.four) - data) / per + 2 -> clusters
+        ? clusters > table_size * 128 { table_size * 128 -> clusters }
+        2 -> search
+    }
+
+    next_of <- cluster:u64 -> n:u64 {
+        ? cluster < 2 or cluster >= clusters { fail "the file system is damaged" }
+        ((table + cluster / 128, cluster % 128 * 4) -> disk.four) & 0x0FFFFFFF -> n
+    }
+    link <- (cluster:u64, to:u64) {
+        *t : tables { (table + t * table_size + cluster / 128, cluster % 128 * 4, to) -> disk.change_four }
+    }
+    // A free cluster, already marked as the last one of a file
+    grab -> cluster:u64 {
+        0 -> cluster
+        *i : clusters {
+            +c = search + i
+            ? c >= clusters { c - clusters + 2 -> c }
+            ? c >= clusters { leave }
+            ? ((table + c / 128, c % 128 * 4) -> disk.four) & 0x0FFFFFFF == 0 {
+                (c, 0x0FFFFFFF) -> link
+                c + 1 < clusters ? c + 1 ! 2 -> search
+                c -> cluster
+                done
+            }
+        }
+        fail "the disk is full"
+    }
+    // Gives back a cluster and all behind it
+    free_from <- cluster:u64 {
+        +c = cluster
+        * c >= 2 and c < clusters {
+            +after = c -> next_of
+            (c, 0) -> link
+            ? c < search { c -> search }
+            after -> c
+        }
+    }
+    sector <- (cluster:u64, i:u64) -> lba:u64 { data + (cluster - 2) * per + i -> lba }
+    wipe <- cluster:u64 { *i : per { (cluster, i) -> sector -> disk.empty } }
+
+    // Goes through a folder: 5 -> fat.enter, then * fat.next { ... }
+    enter <- cluster:u64 {
+        cluster < 2 ? root ! cluster -> walk_cluster
+        0 -> walk_line
+    }
+    next_line -> more:bool {
+        true -> more
+        ? walk_line == per * 16 {
+            +after = walk_cluster -> next_of
+            ? after >= clusters {
+                false -> more
+                done
+            }
+            after -> walk_cluster
+            0 -> walk_line
+        }
+    }
+    add_unit <- u:u16 {
+        ? u < 0x80 {
+            u -> u8 -> name[name_length]
+            name_length + 1 -> name_length
+        }
+        ! ? u < 0x800 {
+            0xC0 | u >> 6 -> u8 -> name[name_length]
+            0x80 | u & 63 -> u8 -> name[name_length + 1]
+            name_length + 2 -> name_length
+        }
+        ! {
+            '?' -> name[name_length]
+            name_length + 1 -> name_length
+        }
+    }
+    next_file -> more:bool {
+        false -> more
+        +parts = 0
+        +wanted = 0
+        * next_line {
+            +lba = (walk_cluster, walk_line / 16) -> sector
+            +at = walk_line % 16 * 32
+            +line = (lba, at, at + 32) -> disk.bytes
+            ? line[0] == 0 { done }
+            ? line[0] == 0xE5 {
+                0 -> parts
+                walk_line + 1 -> walk_line
+                next
+            }
+            ? line[11] == 0x0F {
+                +number = line[0] & 0x1F
+                ? line[0] & 0x40 != 0 {
+                    number -> parts
+                    number -> wanted
+                    walk_cluster -> long_cluster
+                    walk_line -> long_line
+                    *i : 260 { 0 -> units[i] }
+                }
+                ? number == 0 or number > 19 or number != wanted { 0 -> parts }
+                ! {
+                    *i : 13 { line[spots[i]] + ((line[spots[i] + 1] -> u16) << 8) -> units[(number - 1) * 13 + i] }
+                    number - 1 -> wanted
+                }
+                walk_line + 1 -> walk_line
+                next
+            }
+            ? line[11] & 8 != 0 {
+                0 -> parts
+                walk_line + 1 -> walk_line
+                next
+            }
+            0 -> name_length
+            ? parts > 0 and wanted == 0 {
+                *i : parts * 13 {
+                    ? units[i] == 0 { leave }
+                    ? name_length < 250 { units[i] -> add_unit }
+                }
+            }
+            ! {
+                walk_cluster -> long_cluster
+                walk_line -> long_line
+                *i : 11 {
+                    ? line[i] == ' ' { next }
+                    ? i == 8 or (i > 8 and name_length > 0 and line[8] == ' ') { ? i == 8 { '.' -> u16 -> add_unit } }
+                    (line[i] -> lower) -> u16 -> add_unit
+                }
+            }
+            line[11] & 0x10 != 0 -> is_folder
+            line[26] + ((line[27] -> u64) << 8) + ((line[20] -> u64) << 16) + ((line[21] -> u64) << 24) -> first
+            line[28] + ((line[29] -> u64) << 8) + ((line[30] -> u64) << 16) + ((line[31] -> u64) << 24) -> size
+            line[22] + ((line[23] -> u64) << 8) + ((line[24] -> u64) << 16) + ((line[25] -> u64) << 24) -> date
+            lba * 512 + at -> line_at
+            walk_line + 1 -> walk_line
+            true -> more
+            done
+        }
+    }
+
+    // What the last look found
+    found_name -> t:text { name[0..name_length] -> t }
+    found_folder -> yes:bool { is_folder -> yes }
+    found_first -> n:u64 { first -> n }
+    found_size -> n:u64 { size -> n }
+    found_line -> n:u64 { line_at -> n }
+    found_date -> n:u64 { date -> n }
+
+    // Looks a path up. An empty one and / are the first folder.
+    look <- path:text {
+        true -> is_folder
+        root -> first
+        0 -> size
+        0 -> line_at
+        +from = 0
+        * from < path.length {
+            +to = from
+            * to < path.length and path[to] != '/' { to + 1 -> to }
+            ? to > from {
+                ? not is_folder { fail "a part of this path is not a folder" }
+                +there = false
+                first -> enter
+                * next_file {
+                    ? (name[0..name_length], path[from..to]) -> same {
+                        true -> there
+                        leave
+                    }
+                }
+                ? not there { fail "there is no such file" }
+                ? first == 0 and is_folder { root -> first }
+            }
+            to + 1 -> from
+        }
+    }
+
+    // Finds the folder a new name goes into and answers its cluster
+    folder_of <- path:text -> cluster:u64 {
+        +cut = path -> last_name
+        path[0..cut] -> look
+        ? not is_folder { fail "a part of this path is not a folder" }
+        first -> cluster
+    }
+
+    line_for <- (folder:u64, wanted:u64) {
+        // A row of free lines that is long enough, at the end if there is none
+        folder -> enter
+        +run = 0
+        +from_cluster = 0
+        +from_line = 0
+        +guard = 0
+        * {
+            ? walk_line == per * 16 {
+                +after = walk_cluster -> next_of
+                ? after >= clusters {
+                    +new = grab
+                    new -> wipe
+                    (walk_cluster, new) -> link
+                    new -> after
+                }
+                after -> walk_cluster
+                0 -> walk_line
+            }
+            +at = walk_line % 16 * 32
+            +line = ((walk_cluster, walk_line / 16) -> sector, at, at + 1) -> disk.bytes
+            ? line[0] == 0 or line[0] == 0xE5 {
+                ? run == 0 {
+                    walk_cluster -> from_cluster
+                    walk_line -> from_line
+                }
+                run + 1 -> run
+                ? run == wanted { leave }
+            }
+            ! { 0 -> run }
+            walk_line + 1 -> walk_line
+            guard + 1 -> guard
+            ? guard > 65536 { fail "this folder is full" }
+        }
+        from_cluster -> walk_cluster
+        from_line -> walk_line
+    }
+    step <- {
+        walk_line + 1 -> walk_line
+        ? walk_line == per * 16 {
+            walk_cluster -> next_of -> walk_cluster
+            0 -> walk_line
+        }
+    }
+    put_line <- {
+        ((walk_cluster, walk_line / 16) -> sector, walk_line % 16 * 32, text_of[0..32]) -> disk.change
+        ((walk_cluster, walk_line / 16) -> sector) * 512 + walk_line % 16 * 32 -> line_at
+    }
+
+    // Writes the lines for a new name. Every name gets a long one, the short one is only a number.
+    add <- (folder:u64, new_name:text, to:u64, bytes:u64, as_folder:bool, when:u64) {
+        ? new_name.length == 0 or new_name.length > 200 { fail "this is no name for a file" }
+        +n = 0
+        +i = 0
+        *k : 260 { 0xFFFF -> units[k] }
+        * i < new_name.length {
+            +c = new_name[i]
+            ? c < 32 or c == '"' or c == '*' or c == ':' or c == '<' or c == '>' or c == '?' or c == '\\' or c == '|' { fail "a name cannot contain \" * : < > ? \\ |" }
+            ? c >= 0xC2 and c < 0xE0 and i + 1 < new_name.length {
+                ((c & 31) -> u16) << 6 | new_name[i + 1] & 63 -> units[n]
+                i + 1 -> i
+            }
+            ! { c -> units[n] }
+            n + 1 -> n
+            i + 1 -> i
+        }
+        0 -> units[n]
+        +parts = (n + 12) / 13
+        (folder, parts + 1) -> line_for
+        // Unlike any other in this folder, because no two lines are at the same place
+        +number = walk_cluster * 1024 + walk_line
+        +short:u8[11] = ' '
+        *k : 8 {
+            +d = number >> (28 - k * 4) & 15
+            (d < 10 ? d + '0' ! d + 'A' - 10) -> u8 -> short[k]
+        }
+        'C' -> short[8]
+        'O' -> short[9]
+        'L' -> short[10]
+        +sum:u8 = 0
+        *b : short[0..11] {
+            (sum & 1) << 7 | sum >> 1 -> sum
+            sum + b -> sum
+        }
+        *k : parts {
+            +part = parts - 1 - k
+            *z : 32 { 0 -> text_of[z] }
+            part + 1 | (k == 0 ? 0x40 ! 0) -> u8 -> text_of[0]
+            0x0F -> text_of[11]
+            sum -> text_of[13]
+            *z : 13 {
+                units[part * 13 + z] & 255 -> u8 -> text_of[spots[z]]
+                units[part * 13 + z] >> 8 -> u8 -> text_of[spots[z] + 1]
+            }
+            -> put_line
+            -> step
+        }
+        *z : 32 { 0 -> text_of[z] }
+        short[0..11] -> text_of[0..11]
+        as_folder ? 0x10 ! 0x20 -> text_of[11]
+        to >> 16 & 255 -> u8 -> text_of[20]
+        to >> 24 & 255 -> u8 -> text_of[21]
+        *z : 4 { when >> (z * 8) & 255 -> u8 -> text_of[22 + z] }
+        to & 255 -> u8 -> text_of[26]
+        to >> 8 & 255 -> u8 -> text_of[27]
+        *z : 4 { bytes >> (z * 8) & 255 -> u8 -> text_of[28 + z] }
+        -> put_line
+        as_folder -> is_folder
+        to -> first
+        bytes -> size
+    }
+
+    // Takes away the lines of what was found last, but not what it points to
+    strike <- {
+        +end = line_at
+        long_cluster -> walk_cluster
+        long_line -> walk_line
+        * {
+            +lba = (walk_cluster, walk_line / 16) -> sector
+            (lba, walk_line % 16 * 32, struck[0..1]) -> disk.change
+            ? lba * 512 + walk_line % 16 * 32 == end { leave }
+            -> step
+        }
+    }
+
+    create <- (path:text, when:u64) {
+        +folder = path -> folder_of
+        (folder, path[(path -> last_name)..], 0, 0, false, when) -> add
+    }
+    create_folder <- (path:text, when:u64) {
+        +folder = path -> folder_of
+        +there = true
+        path -> look ! { false -> there }
+        ? there { fail "it exists already" }
+        +new = grab
+        new -> wipe
+        // . and .. point to itself and up
+        *k : 2 {
+            *z : 32 { 0 -> text_of[z] }
+            *z : 11 { ' ' -> text_of[z] }
+            '.' -> text_of[0]
+            ? k == 1 { '.' -> text_of[1] }
+            0x10 -> text_of[11]
+            +to = k == 0 ? new ! folder == root ? 0 ! folder
+            to >> 16 & 255 -> u8 -> text_of[20]
+            to >> 24 & 255 -> u8 -> text_of[21]
+            to & 255 -> u8 -> text_of[26]
+            to >> 8 & 255 -> u8 -> text_of[27]
+            ((new, 0) -> sector, k * 32, text_of[0..32]) -> disk.change
+        }
+        (folder, path[(path -> last_name)..], new, 0, true, when) -> add
+    }
+    remove <- path:text {
+        path -> look
+        ? line_at == 0 { fail "this folder has to stay" }
+        +cluster = first
+        +line = line_at
+        +c = long_cluster
+        +l = long_line
+        ? is_folder {
+            cluster -> enter
+            * next_file { ? (name[0..name_length]) != "." and (name[0..name_length]) != ".." { fail "this folder is not empty" } }
+        }
+        line -> line_at
+        c -> long_cluster
+        l -> long_line
+        -> strike
+        cluster -> free_from
+    }
+    rename <- (from:text, to:text) {
+        +there = true
+        to -> look ! { false -> there }
+        ? there and is_folder { fail "it exists already" }
+        ? there { to -> remove }
+        +folder = to -> folder_of
+        from -> look
+        ? line_at == 0 { fail "this folder has to stay" }
+        +cluster = first
+        +bytes = size
+        +kind = is_folder
+        +when = date
+        -> strike
+        (folder, to[(to -> last_name)..], cluster, bytes, kind, when) -> add
+    }
+    // Writes size, start and time into the line of a file
+    note <- (line:u64, start_at:u64, bytes:u64, when:u64) {
+        *z : 4 { bytes >> (z * 8) & 255 -> u8 -> text_of[z + 6] }
+        *z : 4 { when >> (z * 8) & 255 -> u8 -> text_of[z] }
+        start_at & 255 -> u8 -> text_of[4]
+        start_at >> 8 & 255 -> u8 -> text_of[5]
+        (line / 512, line % 512 + 22, text_of[0..10]) -> disk.change
+        start_at >> 16 & 255 -> u8 -> text_of[0]
+        start_at >> 24 & 255 -> u8 -> text_of[1]
+        (line / 512, line % 512 + 20, text_of[0..2]) -> disk.change
+    }
+    // Bytes in a cluster, and free ones
+    cluster_size -> n:u64 { per * 512 -> n }
+    free_space -> n:u64 {
+        +many = 0
+        *c : 2..clusters { ? ((table + c / 128, c % 128 * 4) -> disk.four) & 0x0FFFFFFF == 0 { many + 1 -> many } }
+        many * per * 512 -> n
+    }
+}
+
+// An open file. It remembers where it was, so reading on is fast.
+#Open(disk, fat) {
+    +line:u64 = 0
+    +begin:u64 = 0
+    +length:u64 = 0
+    +at_cluster:u64 = 0
+    +at_index:u64 = 0
+    +changed = false
+
+    // Takes what fat found last
+    take <- {
+        fat.found_line -> line
+        fat.found_first -> begin
+        fat.found_size -> length
+        begin -> at_cluster
+        0 -> at_index
+        false -> changed
+    }
+    size -> n:u64 { length -> n }
+    whose -> n:u64 { line -> n }
+
+    // Goes to the cluster that holds a byte
+    go <- pos:u64 {
+        +want = pos / fat.cluster_size
+        ? want < at_index or at_cluster == 0 {
+            begin -> at_cluster
+            0 -> at_index
+        }
+        * at_index < want {
+            at_cluster -> fat.next_of -> at_cluster
+            at_index + 1 -> at_index
+        }
+    }
+    // What is at a place, at most up to the end of its sector. Empty at the end of the file.
+    read <- pos:u64 -> t:text {
+        ? pos >= length {
+            "" -> t
+            done
+        }
+        pos -> go
+        +inside = pos % fat.cluster_size
+        +to = 512
+        ? length - pos < 512 - inside % 512 { inside % 512 + length - pos -> to }
+        ((at_cluster, inside / 512) -> fat.sector, inside % 512, to) -> disk.bytes -> t
+    }
+    // Writes at a place, at most up to the end of the sector. Answers how much that was.
+    write <- (pos:u64, text) -> n:u64 {
+        0 -> n
+        ? text.length == 0 { done }
+        ? pos > length { fail "there would be a hole in this file" }
+        ? begin == 0 {
+            fat.grab -> begin
+            begin -> at_cluster
+            0 -> at_index
+        }
+        ? pos > 0 and pos % fat.cluster_size == 0 and pos == length {
+            pos - 1 -> go
+            +after = at_cluster -> fat.next_of
+            ? after >= 0x0FFFFFF8 {
+                +new = fat.grab
+                (at_cluster, new) -> fat.link
+            }
+        }
+        pos -> go
+        +inside = pos % fat.cluster_size
+        +many = 512 - inside % 512
+        ? text.length < many { text.length -> many }
+        ((at_cluster, inside / 512) -> fat.sector, inside % 512, text[0..many]) -> disk.change
+        ? pos + many > length { pos + many -> length }
+        true -> changed
+        many -> n
+    }
+    empty <- {
+        ? begin != 0 { begin -> fat.free_from }
+        0 -> begin
+        0 -> at_cluster
+        0 -> at_index
+        0 -> length
+        true -> changed
+    }
+    // Has to come last, or the folder does not know the new size.
+    close <- when:u64 {
+        ? changed { (line, begin, length, when) -> fat.note }
+        false -> changed
+    }
+}

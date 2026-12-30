@@ -1,0 +1,97 @@
+// Memory in pages of 4096 bytes. Nobody owns one before it is taken, and it is empty when it is.
+
+#Page(memory) {
+    get:u64[512]    <- @0
+    put:u64[512]    -> @0
+    bytes:u8[4096]  <- @0
+    fill:u8[4096]   -> @0
+
+    clear <- { *i : 512 { 0 -> put[i] } }
+    <- (at:u64, text) { text -> fill[at..at + text.length] }
+    byte <- (at:u64, c:u8) { c -> fill[at] }
+    part <- (from:u64, to:u64) -> t:text { bytes[from..to] -> t }
+    // Numbers of 2 and 4 bytes, small end first
+    two <- at:u64 -> n:u64 { bytes[at] + ((bytes[at + 1] -> u64) << 8) -> n }
+    four <- at:u64 -> n:u64 {
+        +b:u64 = bytes[at]
+        b + ((bytes[at + 1] -> u64) << 8) + ((bytes[at + 2] -> u64) << 16) + ((bytes[at + 3] -> u64) << 24) -> n
+    }
+    put_two <- (at:u64, n:u64) {
+        n & 255 -> u8 -> fill[at]
+        n >> 8 & 255 -> u8 -> fill[at + 1]
+    }
+    put_four <- (at:u64, n:u64) {
+        (at, n & 0xFFFF) -> put_two
+        (at + 2, n >> 16 & 0xFFFF) -> put_two
+    }
+}
+
+// What the boot code found out, machine @ machine.info
+#Info(memory) {
+    screen:u64  <- @0
+    width:u64   <- @8
+    height:u64  <- @16
+    pitch:u64   <- @24
+    speed:u64   <- @32
+    acpi:u64    <- @40
+    ranges:u64  <- @48
+    how:u64     <- @56
+    range:u64[128] <- @64
+}
+
+// Hands out pages: 4096 bytes each, first the ones that came back, then fresh ones. Fresh memory is not
+// even looked at before somebody wants it.
+#Ram(machine) {
+    +info = Info(machine @ machine.info)
+    +returned:u64 = 0
+    +piece:u64 = 0
+    +fresh:u64 = 0
+    +last:u64 = 0
+    +given:u64 = 0
+    +total:u64 = 0
+
+    // The kernel can reach the first GB without asking, and keeps its own place in it.
+    *i : info.ranges {
+        +from = info.range[i * 2]
+        +to = from + info.range[i * 2 + 1]
+        ? from < 0x100000 + machine.size { 0x100000 + machine.size -> from }
+        ? to > 0x40000000 { 0x40000000 -> to }
+        ? to > from { total + (to - from) / 4096 -> total }
+    }
+
+    take -> at:u64 {
+        0 -> at
+        ? returned != 0 {
+            returned -> at
+            +old = Page(machine @ returned)
+            old.get[0] -> returned
+            -> old.clear
+            given + 1 -> given
+            done
+        }
+        * fresh + 4096 > last {
+            ? piece == info.ranges { fail "there is no memory left" }
+            info.range[piece * 2] -> fresh
+            fresh + info.range[piece * 2 + 1] -> last
+            piece + 1 -> piece
+            ? fresh < 0x100000 + machine.size { 0x100000 + machine.size -> fresh }
+            (fresh + 4095) / 4096 * 4096 -> fresh
+            ? last > 0x40000000 { 0x40000000 -> last }
+            ? last < fresh { fresh -> last }
+        }
+        +new = Page(machine @ fresh)
+        -> new.clear
+        fresh -> at
+        fresh + 4096 -> fresh
+        given + 1 -> given
+    }
+    give <- at:u64 {
+        +page = Page(machine @ at)
+        returned -> page.put[0]
+        at -> returned
+        given - 1 -> given
+    }
+    // In pages
+    used -> n:u64 { given -> n }
+    all -> n:u64 { total -> n }
+}

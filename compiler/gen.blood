@@ -200,7 +200,7 @@ fn Cg.finish(mut g: Cg, mut f: Fx, params: str, more: str, must_fail: bool = fal
         }
     }
     g.out.push("define internal ${ret_ty(gives, fails)} @${f.name}($params) $more${g.attrs()} {\nentry:\n${f.entry}  br label %start\nstart:\n${f.body}}\n\n")
-    let c = Called { func: f.name.clone(), gives, fails }
+    let c = Called { func: f.name.clone(), gives, fails, far: !f.near }
     g.funcs.insert(f.name.clone(), c.clone())
     c
 }
@@ -587,7 +587,7 @@ fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     let x = g.fit(mut f, v, ty, pos)?
     if ty is .Text && !counted {
         if wanted == "" && !remembered {
-            f.scope.push(Local { name, role: .Value, ty, a: x.a.clone(), b: x.b.clone(), depth, local: x.local, fixed: x.fixed, why: x.why.clone() })
+            f.scope.push(Local { name, role: .Value, ty, a: x.a.clone(), b: x.b.clone(), depth, local: x.local, fixed: x.fixed, far: x.far, why: x.why.clone() })
             return
         }
     }
@@ -696,6 +696,7 @@ fn Cg.send(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
             if asked && through != "" { f.mark(through, true) }
         },
         .Local(i) => g.send_local(mut f, value, i, to, asked, soon)?,
+        .Call => bad(pos, "Linux answers, below zero if something went wrong: +r = (...) -> linux.call")?,
         .Row(b, reg) => {
             if asked { bad<()>(pos, "memory gets everything right away, use ->")? }
             let r = g.register(mut f, b, "%self", reg, .None, pos, true)?
@@ -737,6 +738,7 @@ fn Cg.send_local(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64, asked: bool,
         .Answer => {
             let x = g.fit(mut f, v, ty, pos)?
             if x.local { bad<()>(pos, "this text is gone when the answer arrives, keep it in what the place remembers")? }
+            if ty is .Text && !x.fixed && !x.far { f.near = true }
             f.store(x, at)
             f.answered = true
         },
@@ -1308,6 +1310,8 @@ fn Local.take(mut l: Local, v: Val) {
     l.a = v.a.clone()
     l.b = v.b.clone()
     l.fixed = v.fixed
+    l.far = v.far
+    l.local = v.local
 }
 
 /// `statement ! why { }`
@@ -1377,7 +1381,6 @@ fn Cg.creator(mut g: Cg, b: u64, pos: u64) -> Called fails { Bad } {
         let name = g.ast.blueprints[b].needs[k].name.clone()
         let at = g.ast.blueprints[b].needs[k].pos
         let ty = g.need_ty(b, k)?
-        if ty is .Machine { bad<()>(at, "only the kernel has the whole machine, take a part of it like port or memory")? }
         if ty is .Place(other) {
             if other == b { bad<()>(at, "a $bp cannot need another $bp, none could ever be the first")? }
             let _ = g.creator(other, at)?

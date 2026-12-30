@@ -16,6 +16,8 @@ struct Val {
     local: bool = false
     /// Text that stays the same for the whole program, so places may remember it.
     fixed: bool = false
+    /// Text in the machine's memory: it belongs to no place, so it may be answered by anybody.
+    far: bool = false
     /// Record of a failure, when this text is why something failed.
     why: str = ""
 }
@@ -43,6 +45,7 @@ struct Local {
     pending: bool = false
     local: bool = false
     fixed: bool = false
+    far: bool = false
     why: str = ""
     /// File that was opened for it and is closed with it.
     opened: str = ""
@@ -80,6 +83,8 @@ struct Fx {
     /// Type and slot of the answer, and whether every path to here has sent it.
     answer: Option<(Ty, str)> = .None
     answered: bool = false
+    /// Some text that was answered lies in the place itself, or came in.
+    near: bool = false
     /// Writing the version of a handler that `~>` runs: everything it sends goes soon, too.
     soon: bool = false
     /// Blueprint whose own registers and doors are in reach.
@@ -111,6 +116,8 @@ struct Called {
     gives: Option<Ty> = .None
     fails: bool = false
     busy: bool = false
+    /// The text it answers never lies in the place itself or in what it was sent.
+    far: bool = false
 }
 
 /// A constant list, stored once.
@@ -131,6 +138,8 @@ enum Dest {
     Local(u64)
     /// A piece of a row of registers of the place itself: blueprint, register.
     Row(u64, str)
+    /// Straight to Linux: `(number, a, b) -> linux.call`
+    Call
 }
 
 pub struct Limit {

@@ -333,8 +333,8 @@ fn Cg.expr(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
         .Field => g.field(mut f, n)?,
         .Index => g.pick(mut f, n)?,
         .Slice => {
-            let (at, len, local, fixed) = g.piece(mut f, n)?
-            Val { ty: .Text, a: at, b: len, local, fixed }
+            let (at, len, local, fixed, far) = g.piece(mut f, n)?
+            Val { ty: .Text, a: at, b: len, local, fixed, far }
         },
         .Neg => {
             let kid = g.ast.nodes[n].kids[0]
@@ -365,7 +365,7 @@ fn Cg.expr(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
 fn Cg.local_value(g: Cg, mut f: Fx, i: u64, pos: u64) -> Val fails { Bad } {
     let text = f.scope[i].name.clone()
     match f.scope[i].role {
-        .Value => Val { ty: f.scope[i].ty, a: f.scope[i].a.clone(), b: f.scope[i].b.clone(), local: f.scope[i].local, fixed: f.scope[i].fixed, why: f.scope[i].why.clone() },
+        .Value => Val { ty: f.scope[i].ty, a: f.scope[i].a.clone(), b: f.scope[i].b.clone(), local: f.scope[i].local, fixed: f.scope[i].fixed, far: f.scope[i].far, why: f.scope[i].why.clone() },
         .Var => {
             let ty = f.scope[i].ty
             let from = f.scope[i].a.clone()
@@ -492,21 +492,21 @@ fn Cg.machine_field(mut g: Cg, mut f: Fx, ty: Ty, name: str, pos: u64) -> Val fa
     }
     if name == "count" { return Val { ty: .Int(64), a: f.let("load i64, ptr @coal.argc") } }
     if name == "args" { bad<()>(pos, "pick one of the arguments: linux.args[0], there are linux.count")? }
-    bad(pos, "linux has args, count, clock and random, files are at a number or a path: linux @ 1")?
+    bad(pos, "linux has args, count, clock, random and call, files are at a number or a path: linux @ 1")?
 }
 
 /// Bytes that lie in a row: text, or an array of u8. Start, length, whether they are ours, whether they stay.
-fn Cg.row(mut g: Cg, mut f: Fx, n: u64, pos: u64) -> (str, str, bool, bool) fails { Bad } {
+fn Cg.row(mut g: Cg, mut f: Fx, n: u64, pos: u64) -> (str, str, bool, bool, bool) fails { Bad } {
     if g.ast.nodes[n].kind is .Name {
         if f.find(g.ast.nodes[n].text) is .Some(i) {
             if f.scope[i].role is .Array {
                 if f.scope[i].ty != Ty.Int(8) { bad<()>(pos, "only u8 items can be used as text")? }
-                return (f.scope[i].a.clone(), "${f.scope[i].count}", f.scope[i].depth > 0, false)
+                return (f.scope[i].a.clone(), "${f.scope[i].count}", f.scope[i].depth > 0, false, false)
             }
         }
         if g.table_of(f, n)? is .Some(t) {
             if t.ty != Ty.Int(8) { bad<()>(pos, "only u8 items can be used as text")? }
-            return (t.name.clone(), "${t.count}", false, true)
+            return (t.name.clone(), "${t.count}", false, true, false)
         }
     }
     // Bytes in memory that a blueprint reads as registers
@@ -524,21 +524,21 @@ fn Cg.row(mut g: Cg, mut f: Fx, n: u64, pos: u64) -> (str, str, bool, bool) fail
     if owner is .Some(o) {
         let r = g.register(mut f, o.0, o.1, o.2, .None, pos, true)?
         if !r.readable { bad<()>(pos, "${o.2} can only be written, its arrow is ->")? }
-        return (f.let("inttoptr i64 ${r.base} to ptr"), "${r.count}", false, false)
+        return (f.let("inttoptr i64 ${r.base} to ptr"), "${r.count}", false, false, true)
     }
     let v = g.expr(mut f, n)?
     if !(v.ty is .Text) { bad<()>(pos, "[ ] picks from text, arrays and rows of registers, not from ${g.show_ty(v.ty)}")? }
-    (v.a.clone(), v.b.clone(), v.local, v.fixed)
+    (v.a.clone(), v.b.clone(), v.local, v.fixed, v.far)
 }
 
 /// `x[from..to]`: start and length.
-fn Cg.piece(mut g: Cg, mut f: Fx, n: u64) -> (str, str, bool, bool) fails { Bad } {
+fn Cg.piece(mut g: Cg, mut f: Fx, n: u64) -> (str, str, bool, bool, bool) fails { Bad } {
     let pos = g.ast.nodes[n].pos
     let kids = g.ast.nodes[n].kids.clone()
-    let (base, count, local, fixed) = g.row(mut f, kids[0], pos)?
+    let (base, count, local, fixed, far) = g.row(mut f, kids[0], pos)?
     let to: Option<u64> = if kids.len() > 2 { .Some(kids[2]) } else { .None }
     let (at, len) = g.cut(mut f, base, count, kids[1], to, pos)?
-    (at, len, local, fixed)
+    (at, len, local, fixed, far)
 }
 
 fn Cg.cut(mut g: Cg, mut f: Fx, base: str, count: str, from: u64, to: Option<u64>, pos: u64) -> (str, str) fails { Bad } {
@@ -604,7 +604,7 @@ fn Cg.pick(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
             }
         }
     }
-    let (start, count, _, _) = g.row(mut f, base, pos)?
+    let (start, count, _, _, _) = g.row(mut f, base, pos)?
     let v = g.expr(mut f, index)?
     let i = g.within(mut f, v, count, pos)?
     let at = f.let("getelementptr inbounds i8, ptr $start, i64 $i")
@@ -695,6 +695,7 @@ fn Cg.join_values(mut g: Cg, mut f: Fx, a: Val, b: Val, keep_a: str, keep_b: str
     let out = f.load(ty, slot)
     out.local = a.local || b.local
     out.fixed = a.fixed && b.fixed
+    out.far = (a.far || a.fixed) && (b.far || b.fixed)
     out
 }
 
@@ -782,6 +783,7 @@ fn Cg.aim(mut g: Cg, mut f: Fx, to: u64) -> Dest fails { Bad } {
             b = mb
             ptr = mp
         } else {
+            if f.scope[i].ty is .Linux && extra == "call" && how == TO_PLAIN { return .Call }
             if extra != "" { bad<()>(pos, "$text has nothing called $extra to send to")? }
             return .Local(i)
         }
@@ -825,8 +827,10 @@ fn Cg.apply(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
             let called = g.calc(c, pos)?
             let inputs = g.ast.calcs[c].inputs.clone()
             let (args, local) = g.arguments(mut f, inputs, .None, value, name, pos)?
+            let far = called.far
             let v = g.call(mut f, called, args, pos)?
-            v.local = local
+            v.local = local && !far
+            v.far = far
             v
         },
         .Door(b, ptr, d, through) => {
@@ -835,6 +839,7 @@ fn Cg.apply(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
             let (args, local) = g.arguments(mut f, inputs, .Some(b), value, name, pos)?
             g.enter(mut f, b, ptr, d, args, local, through, false, pos)?
         },
+        .Call => g.linux_call(mut f, value, pos)?,
         .Reg(_, _, _, _) | .Row(_, _) => bad(pos, "a register gives nothing back, so nothing can be sent on")?,
         .Local(i) => {
             if f.scope[i].role is .Array { return g.read_file(mut f, value, i, to)? }
@@ -844,6 +849,33 @@ fn Cg.apply(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
     }
 }
 
+/// `(number, a, b, ...) -> linux.call`: texts and arrays go as their address, the answer is what Linux says.
+fn Cg.linux_call(mut g: Cg, mut f: Fx, value: u64, pos: u64) -> Val fails { Bad } {
+    let given: Vec<u64> = [value]
+    if g.ast.nodes[value].kind is .Tuple { given = g.ast.nodes[value].kids.clone() }
+    if given.len() > 7 { bad<()>(pos, "Linux takes the number of the call and up to 6 things")? }
+    let regs = ["{ax}", "{di}", "{si}", "{dx}", "{r10}", "{r8}", "{r9}"]
+    let how = "={ax}"
+    let args = ""
+    for k in 0..7u64 {
+        let a = "0"
+        if k < given.len() {
+            let v = g.expr(mut f, given[k])?
+            a = match v.ty {
+                .Text => f.let("ptrtoint ptr ${v.a} to i64"),
+                .Bool => f.let("zext i1 ${v.a} to i64"),
+                .Sig(64) | .Int(64) | .Lit => v.a.clone(),
+                .Sig(b) => f.let("sext i$b ${v.a} to i64"),
+                .Int(b) => f.let("zext i$b ${v.a} to i64"),
+                _ => bad(pos, "Linux takes numbers and texts, not ${g.show_ty(v.ty)}")?,
+            }
+        }
+        how.push(",${regs[k]}")
+        args.push("${if k > 0 { ", " } else { "" }}i64 $a")
+    }
+    Val { ty: .Sig(64), a: f.let("call i64 asm sideeffect \"syscall\", \"$how,~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}\"($args)") }
+}
+
 /// Runs door `d` of the place at `ptr`.
 fn Cg.enter(mut g: Cg, mut f: Fx, b: u64, ptr: str, d: u64, args: str, local: bool, through: str, soon: bool, pos: u64) -> Val fails { Bad } {
     let called = g.door(b, d, soon, pos)?
@@ -851,7 +883,8 @@ fn Cg.enter(mut g: Cg, mut f: Fx, b: u64, ptr: str, d: u64, args: str, local: bo
     if through != "" && (soon || g.leaks_of(b)?) { f.mark(through, true) }
     let v = g.call(mut f, called, all, pos)?
     let mine = if through == "" { false } else if f.find(through) is .Some(i) { f.scope[i].depth > 0 } else { false }
-    v.local = local || mine
+    v.local = (local || mine) && !called.far
+    v.far = called.far
     v
 }
 
