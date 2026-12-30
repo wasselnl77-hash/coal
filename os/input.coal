@@ -1,5 +1,7 @@
 // Keyboard and mouse, both behind the old keyboard controller. Laptops still have it for their keyboard.
 
+<- usb { Usb }
+
 #Controller(port) {
     data      <- @0
     send      -> @0
@@ -15,7 +17,7 @@
     tested <- @7
 }
 
-#Input(machine) {
+#Input(machine, usb) {
     +controller = Controller(machine @ 0x60)
     +serial = Serial(machine @ 0x3F8)
     +has_serial = false
@@ -69,7 +71,7 @@
         -> empty
     }
     has_mouse -> yes:bool { mouse_there -> yes }
-    ready -> yes:bool { (controller.state & 1 == 1 and controller.state != 0xFF) or (has_serial and serial.status & 1 == 1) -> yes }
+    ready -> yes:bool { usb.ready or (controller.state & 1 == 1 and controller.state != 0xFF) or (has_serial and serial.status & 1 == 1) -> yes }
 
     // 0 nothing, 1 a key number in key_code, 2 the mouse moved, 3 a letter came over the serial line
     code -> c:u8 { packet[0] -> c }
@@ -79,6 +81,19 @@
             serial.typed -> packet[0]
             0 -> got
             3 -> kind
+            done
+        }
+        ? usb.has_code {
+            usb.code -> packet[0] ! { }
+            1 -> kind
+            done
+        }
+        ? usb.has_move {
+            usb.right -> dx
+            usb.down -> dy
+            usb.button -> pressed
+            -> usb.moved
+            2 -> kind
             done
         }
         +state = controller.state

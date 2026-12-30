@@ -1,6 +1,7 @@
 // The Coal operating system. Everything it can touch is created right here, from the bottom to the top.
 <- ram { Ram }
 <- pci { Pci }
+<- usb { Usb }
 <- disk { Disk }
 <- fat { Fat }
 <- files { Files }
@@ -228,11 +229,12 @@
 }
 
 #Kernel(machine) {
-    +input = Input(machine)
     +keys = Keys()
     +ram = Ram(machine)
     +pci = Pci(machine)
-    +disk = Disk(machine, ram, pci)
+    +usb = Usb(machine, ram, pci)
+    +input = Input(machine, usb)
+    +disk = Disk(machine, ram, pci, usb)
     +fat = Fat(disk)
     +time = Time(machine)
     +files = Files(disk, fat, time)
@@ -256,7 +258,16 @@
     -> card.start ! { }
     -> system.middle
     +problem:text = ""
-    -> disk.find ! { "No Coal disk was found, so there are no files and programs.\n" -> problem }
+    -> usb.start
+    -> disk.find ! {
+        // Sticks need a moment to wake up.
+        +until = time.ms + 4000
+        * not disk.find_stick and time.ms < until {
+            -> usb.poll
+            ?? usb.ready or time.ms & 63 == 0
+        }
+        ? not disk.is_there { "No Coal disk was found, so there are no files and programs.\n" -> problem }
+    }
     ? problem == "" { -> fat.start ! { "The disk cannot be read.\n" -> problem } }
     -> system.open_shell ! { }
     ? problem != "" { problem -> system.complain }
@@ -268,6 +279,7 @@
     * {
         +busy = programs.turn
         -> net.poll
+        -> usb.poll
         ? net.name_server != known_names {
             net.name_server -> known_names
             known_names -> system.tell_names ! { }

@@ -5,13 +5,15 @@ import os, pathlib, re, shutil, socket, subprocess, sys, tempfile, time
 KEYS = {" ": "spc", "\n": "ret", "\t": "tab", "\b": "backspace", ".": "dot", ",": "comma", "-": "slash", "/": "shift-7", ">": "shift-less", "<": "less", "+": "bracket_right", "*": "shift-bracket_right",
         "=": "shift-0", "\"": "shift-2", ":": "shift-dot", "_": "shift-slash", "!": "shift-1", "?": "shift-minus", "(": "shift-8", ")": "shift-9", "'": "shift-backslash", "#": "backslash", "y": "z", "z": "y", ";": "shift-comma"}
 class Machine:
-    def __init__(s, image, how="bios", mem=64, disk="ide", net=True, extra=()):
+    def __init__(s, image, how="bios", mem=64, disk="ide", net=True, extra=(), usb_keys=False):
         s.d = tempfile.mkdtemp(); s.image = s.d+"/disk.img"; shutil.copy(image, s.image)
         a = ["qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg" if disk != "ide" else "pc,accel=kvm:tcg", "-m", str(mem), "-display", "none", "-no-reboot", "-rtc", "base=2026-12-30T21:07:00"]
         if how == "uefi":
             shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", s.d+"/vars.fd")
             a += ["-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd", "-drive", f"if=pflash,format=raw,file={s.d}/vars.fd"]
-        a += ["-drive", f"id=c,if=none,format=raw,file={s.image}", "-device", {"ide": "ide-hd,drive=c", "sata": "ide-hd,drive=c", "nvme": "nvme,drive=c,serial=x"}[disk]]
+        if disk == "usb": a += ["-device", "qemu-xhci,id=x"]
+        if usb_keys: a += ["-device", "usb-kbd,bus=x.0", "-device", "usb-mouse,bus=x.0"]
+        a += ["-drive", f"id=c,if=none,format=raw,file={s.image}", "-device", {"usb": "usb-storage,bus=x.0,drive=c,id=stick", "ide": "ide-hd,drive=c", "sata": "ide-hd,drive=c", "nvme": "nvme,drive=c,serial=x"}[disk]]
         a += ["-nic", "user,model=e1000"] if net is True else ["-nic", net] if net else ["-net", "none"]
         a += ["-serial", f"unix:{s.d}/ser,server,nowait", "-monitor", f"unix:{s.d}/mon,server,nowait", *extra]
         s.q = subprocess.Popen(a, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -21,6 +23,8 @@ class Machine:
                 except OSError: time.sleep(0.05)
             raise SystemExit(s.q.stderr.read().decode())
         s.ser, s.mon = connect("ser"), connect("mon"); s.noise = b""
+        while not s.noise.endswith(b"(qemu) "): s.noise += s.mon.recv(4096)
+        s.noise = b""
     def tell(s, cmd):
         s.mon.sendall(cmd.encode()+b"\n"); out = b""
         while not out.endswith(b"(qemu) "): out += s.mon.recv(65536)

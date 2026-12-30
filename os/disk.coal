@@ -2,6 +2,7 @@
 // its first sectors, and nothing is written to any other one.
 <- ram { Page, Ram }
 <- pci { Pci }
+<- usb { Usb }
 
 // ---- NVMe
 #Nvme(memory) {
@@ -78,10 +79,14 @@ none = 0
 nvme_disk = 1
 sata_disk = 2
 ide_disk = 3
+usb_disk = 4
 
 slots = 16
 
-#Disk(machine, ram, pci) {
+#Disk(machine, ram, pci, usb) {
+    // Which of the sticks that were plugged in it is
+    +born:u64 = 0
+    +tried:u64 = 0
     +kind:u64 = none
     +base:u64 = 0
     +unit:u64 = 0
@@ -264,6 +269,7 @@ slots = 16
         ? kind == nvme_disk { (write ? 1 ! 2, at, lba, sectors) -> nvme_ask }
         ! ? kind == sata_disk { (write ? 0x35 ! 0x25, at, lba, sectors) -> sata_ask }
         ! ? kind == ide_disk { (write ? 0x30 ! 0x20, at, lba, sectors) -> ide_ask }
+        ! ? kind == usb_disk { (unit, born, write, lba, at, sectors) -> usb.move }
         ! { fail "there is no Coal disk" }
     }
 
@@ -281,6 +287,7 @@ slots = 16
 
     // Finds our disk among all there are
     find <- {
+        ? buffer != 0 { fail "there is no disk made by coal image" }
         ram.take -> buffer
         *i : 16 { ram.take -> pages[i] }
         *i : pci.count {
@@ -310,6 +317,26 @@ slots = 16
         }
         none -> kind
         fail "there is no disk made by coal image"
+    }
+
+    is_there -> yes:bool { kind != none -> yes }
+    // The same among the sticks. Can be asked again and again, every stick is only looked at once.
+    find_stick -> yes:bool {
+        false -> yes
+        ? kind != none { done }
+        *n : 32 {
+            ? not (n -> usb.is_stick) or (n -> usb.birth) + n * 1000 == tried { next }
+            n -> unit
+            n -> usb.birth -> born
+            n -> usb.size -> size
+            usb_disk -> kind
+            ? (ours ! false) {
+                true -> yes
+                done
+            }
+            born + n * 1000 -> tried
+            none -> kind
+        }
     }
 
     // Writes what is new in a page, neighbours together
@@ -394,6 +421,7 @@ slots = 16
         ? not new { done }
         ? kind == nvme_disk { (0, 0, 0, 1) -> nvme_ask }
         ! ? kind == sata_disk { (0xEA, 0, 0, 0) -> sata_ask }
+        ! ? kind == usb_disk { (unit, born) -> usb.flush }
         ! {
             +ide = Ide(machine @ base)
             0xE7 -> ide.command
@@ -401,5 +429,5 @@ slots = 16
             ?? ide.state & 0x80 == 0 or machine.clock.ms > until
         }
     }
-    name -> t:text { kind == nvme_disk ? "NVMe" ! kind == sata_disk ? "SATA" ! kind == ide_disk ? "IDE" ! "none" -> t }
+    name -> t:text { kind == nvme_disk ? "NVMe" ! kind == sata_disk ? "SATA" ! kind == ide_disk ? "IDE" ! kind == usb_disk ? "USB" ! "none" -> t }
 }

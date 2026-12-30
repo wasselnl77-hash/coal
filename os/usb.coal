@@ -1,0 +1,668 @@
+// USB over xHCI controllers, the kind every computer of the last ten years has. Sticks, keyboards and mice that
+// are plugged in directly; hubs are not looked into.
+<- ram { Page, Ram }
+<- pci { Pci }
+
+#Regs(memory) {
+    get:u32[16384] <- @0
+    set:u32[16384] -> @0
+}
+
+nobody = 0
+stick = 1
+hid = 2
+
+keyboard = 1
+mouse = 2
+
+most_devices = 8
+
+// From the numbers USB keyboards use to those of the old keyboards. The highest bit means: with 0xE0 in front.
+codes:u8 = [
+    0, 0, 0, 0, 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26,
+    0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C, 0x02, 0x03,
+    0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A,
+    0x1B, 0x2B, 0x2B, 0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40,
+    0x41, 0x42, 0x43, 0x44, 0x57, 0x58, 0, 0x46, 0, 0xD2, 0xC7, 0xC9, 0xD3, 0xCF, 0xD1, 0xCD,
+    0xCB, 0xD0, 0xC8, 0x45, 0xB5, 0x37, 0x4A, 0x4E, 0x9C, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47,
+    0x48, 0x49, 0x52, 0x53, 0x56, 0xDD, 0, 0
+]
+shift_keys:u8 = [0x1D, 0x2A, 0x38, 0xDB, 0x9D, 0x36, 0xB8, 0xDC]
+
+// What was typed and moved, until somebody asks
+#Typed(machine) {
+    +queue:u8[64] = 0
+    +first:u64 = 0
+    +many:u64 = 0
+    +xs:i64[16] = 0
+    +ys:i64[16] = 0
+    +buttons:u8[16] = 0
+    +move_first:u64 = 0
+    +moves:u64 = 0
+    // The key that is held down, and when it comes again
+    +held:u8 = 0
+    +again:u64 = 0
+
+    add <- c:u8 { ? many < 64 {
+        c -> queue[(first + many) % 64]
+        many + 1 -> many
+    } }
+    key <- (c:u8, down:bool) {
+        ? c == 0 { done }
+        ? c >= 0x80 { 0xE0 -> add }
+        (c & 0x7F) | (down ? 0 ! 0x80) -> u8 -> add
+        ? down {
+            c -> held
+            machine.clock.ms + 400 -> again
+        }
+        ! ? held == c { 0 -> held }
+    }
+    quiet <- { 0 -> held }
+    move <- (x:i64, y:i64, button:u8) {
+        ? moves > 0 {
+            +last = (move_first + moves - 1) % 16
+            ? buttons[last] == button or moves == 16 {
+                xs[last] + x -> xs[last]
+                ys[last] + y -> ys[last]
+                button -> buttons[last]
+                done
+            }
+        }
+        +at = (move_first + moves) % 16
+        x -> xs[at]
+        y -> ys[at]
+        button -> buttons[at]
+        moves + 1 -> moves
+    }
+    repeat <- {
+        ? held != 0 and machine.clock.ms >= again {
+            ? held >= 0x80 { 0xE0 -> add }
+            held & 0x7F -> add
+            machine.clock.ms + 33 -> again
+        }
+    }
+    has_code -> yes:bool { many > 0 -> yes }
+    has_move -> yes:bool { moves > 0 -> yes }
+    code -> c:u8 {
+        ? many == 0 { fail "no key" }
+        queue[first] -> c
+        (first + 1) % 64 -> first
+        many - 1 -> many
+    }
+    right -> n:i64 { xs[move_first] -> n }
+    down_by -> n:i64 { ys[move_first] -> n }
+    button_is -> n:u8 { buttons[move_first] -> n }
+    moved <- {
+        ? moves > 0 {
+            (move_first + 1) % 16 -> move_first
+            moves - 1 -> moves
+        }
+    }
+}
+
+#Xhci(machine, ram, typed, base:u64) {
+    // Where the parts of the registers begin, counted in 4 bytes
+    +op:u64 = 0
+    +run:u64 = 0
+    +bells:u64 = 0
+    +ports:u64 = 0
+    +wide:u64 = 32
+    // One page: the device table, the event table at 2048, our commands at 3072
+    +table:u64 = 0
+    +events:u64 = 0
+    +input:u64 = 0
+    +event_at:u64 = 0
+    +event_turn:u64 = 1
+    +command_at:u64 = 0
+    +command_turn:u64 = 1
+    +answer:u64 = 0
+    +answer_slot:u64 = 0
+    // Ports where something happened
+    +news:u8[64] = 0
+    +any_news = false
+    +alive = false
+    +births:u64 = 0
+
+    // Devices. Each has a page for the controller, and one with three rings and buffers.
+    +kinds:u64[8] = 0
+    +slots:u64[8] = 0
+    +port_of:u64[8] = 0
+    +born:u64[8] = 0
+    +facts:u64[8] = 0
+    +rings:u64[8] = 0
+    +sizes:u64[8] = 0
+    // For each of the three rings: end of it, turn, number of the endpoint, its address, what it does, what came out
+    +ends:u64[24] = 0
+    +turns:u64[24] = 0
+    +points:u64[24] = 0
+    +addresses:u64[24] = 0
+    +roles:u64[24] = 0
+    +results:u64[24] = 0
+    +old_keys:u8[128] = 0
+
+    ready -> yes:bool {
+        +page = Page(machine @ events)
+        alive and (page.get[event_at * 2 + 1] >> 32 & 1) == event_turn -> yes
+    }
+    has_news -> yes:bool { any_news -> yes }
+
+    start <- {
+        +regs = Regs(machine @ base)
+        +length = regs.get[0] & 255
+        length / 4 -> op
+        regs.get[5] / 4 -> bells
+        regs.get[6] / 4 -> run
+        regs.get[1] >> 24 -> ports
+        ? ports > 64 { 64 -> ports }
+        ? bells + 256 > 16384 or run + 64 > 16384 { fail "this USB controller is laid out strangely" }
+        ? regs.get[4] & 4 != 0 { 64 -> wide }
+        // The BIOS may still be using it
+        +cap:u64 = regs.get[4] >> 16
+        *i : 64 {
+            ? cap == 0 or cap + 2 > 16384 { leave }
+            +c = regs.get[cap]
+            ? c & 255 == 1 {
+                c | 0x01000000 -> regs.set[cap]
+                +until = machine.clock.ms + 1000
+                ?? regs.get[cap] & 0x10000 == 0 or machine.clock.ms > until
+                0xE0000000 -> regs.set[cap + 1]
+            }
+            ? c >> 8 & 255 == 0 { leave }
+            cap + (c >> 8 & 255) -> cap
+        }
+        // Stop, and forget everything
+        regs.get[op] & 0xFFFFFFFE -> regs.set[op]
+        +late = machine.clock.ms + 1000
+        ?? regs.get[op + 1] & 1 == 1 or machine.clock.ms > late
+        2 -> regs.set[op]
+        ?? (regs.get[op] & 2 == 0 and regs.get[op + 1] & 0x800 == 0) or machine.clock.ms > late
+        ? regs.get[op] & 2 != 0 or regs.get[op + 1] & 0x800 != 0 { fail "the USB controller does not start" }
+
+        ram.take -> table
+        ram.take -> events
+        ram.take -> input
+        16 -> regs.set[op + 14]
+        +page = Page(machine @ table)
+        // Pages the controller wants for itself
+        +own = (regs.get[2] >> 21 & 31) << 5 | regs.get[2] >> 27
+        ? own > 0 {
+            ? own > 512 { fail "this USB controller wants too much memory" }
+            +list_at = ram.take
+            +list = Page(machine @ list_at)
+            *i : own { ram.take -> list.put[i] }
+            list_at -> page.put[0]
+        }
+        events -> page.put[256]
+        256 -> page.put[257]
+        table -> u32 -> regs.set[op + 12]
+        table >> 32 -> u32 -> regs.set[op + 13]
+        table + 3072 | 1 -> u32 -> regs.set[op + 6]
+        table >> 32 -> u32 -> regs.set[op + 7]
+        1 -> regs.set[run + 10]
+        events -> u32 -> regs.set[run + 14]
+        events >> 32 -> u32 -> regs.set[run + 15]
+        table + 2048 -> u32 -> regs.set[run + 12]
+        table >> 32 -> u32 -> regs.set[run + 13]
+        1 -> regs.set[op]
+        ?? regs.get[op + 1] & 1 == 0 or machine.clock.ms > late
+        ? regs.get[op + 1] & 1 != 0 { fail "the USB controller does not run" }
+        true -> alive
+        *i : ports { 1 -> news[i] }
+        true -> any_news
+    }
+
+    // ---- what the controller reports
+    pump <- {
+        ? not alive { done }
+        +page = Page(machine @ events)
+        +regs = Regs(machine @ base)
+        +any = false
+        *n : 256 {
+            +low = page.get[event_at * 2]
+            +high = page.get[event_at * 2 + 1]
+            ? high >> 32 & 1 != event_turn { leave }
+            true -> any
+            +type = high >> 42 & 63
+            +code = high >> 24 & 255
+            +slot = high >> 56
+            ? type == 33 {
+                code -> answer
+                slot -> answer_slot
+            }
+            ! ? type == 34 {
+                +port = low >> 24 & 255
+                ? port > 0 and port <= ports {
+                    1 -> news[port - 1]
+                    true -> any_news
+                }
+            }
+            ! ? type == 32 {
+                +point = high >> 48 & 31
+                *d : most_devices {
+                    ? kinds[d] == nobody or slots[d] != slot { next }
+                    *r : 3 {
+                        ? points[d * 3 + r] != point { next }
+                        code | (high & 0xFFFFFF) << 8 -> results[d * 3 + r]
+                        ? roles[d * 3 + r] != 0 { (d, r, code) -> report }
+                    }
+                }
+            }
+            event_at + 1 -> event_at
+            ? event_at == 256 {
+                0 -> event_at
+                1 - event_turn -> event_turn
+            }
+        }
+        ? any {
+            events + event_at * 16 | 8 -> u32 -> regs.set[run + 14]
+            events >> 32 -> u32 -> regs.set[run + 15]
+        }
+    }
+    // A keyboard or a mouse said something
+    report <- (d:u64, r:u64, code:u64) {
+        ? code != 1 and code != 13 { done }
+        +page = Page(machine @ rings[d])
+        +at = 2560 + r * 512
+        ? roles[d * 3 + r] == keyboard {
+            +old = d * 16
+            +now = page.bytes[at]
+            // Shift and its friends are bits in the first byte.
+            *i : 8 { ? (now ^ old_keys[old]) >> i & 1 == 1 { (shift_keys[i], now >> i & 1 == 1) -> typed.key } }
+            *i : 2..8 {
+                +k = old_keys[old + i]
+                ? k < 4 { next }
+                +still = false
+                *j : 2..8 { ? page.bytes[at + j] == k { true -> still } }
+                ? not still and k < 104 { (codes[k], false) -> typed.key }
+            }
+            *i : 2..8 {
+                +k = page.bytes[at + i]
+                ? k < 4 { next }
+                +known = false
+                *j : 2..8 { ? old_keys[old + j] == k { true -> known } }
+                ? not known and k < 104 { (codes[k], true) -> typed.key }
+            }
+            *i : 8 { page.bytes[at + i] -> old_keys[old + i] }
+        }
+        ! {
+            +x:i64 = page.bytes[at + 1]
+            +y:i64 = page.bytes[at + 2]
+            (x > 127 ? x - 256 ! x, y > 127 ? y - 256 ! y, page.bytes[at] & 1) -> typed.move
+        }
+        (d, r) -> listen
+    }
+    // Asks for the next report
+    listen <- (d:u64, r:u64) {
+        (d, r, rings[d] + 2560 + r * 512, 8, 0x424) -> put
+        (slots[d], points[d * 3 + r]) -> bell
+    }
+
+    // ---- asking
+    bell <- (slot:u64, point:u64) {
+        +regs = Regs(machine @ base)
+        point -> u32 -> regs.set[bells + slot]
+    }
+    put <- (d:u64, r:u64, a:u64, b:u64, c:u64) {
+        +page = Page(machine @ rings[d])
+        +e = ends[d * 3 + r]
+        +turn = turns[d * 3 + r]
+        a -> page.put[r * 128 + e * 2]
+        b | (c | turn) << 32 -> page.put[r * 128 + e * 2 + 1]
+        e + 1 -> e
+        ? e == 63 {
+            rings[d] + r * 1024 -> page.put[r * 128 + 126]
+            (0x1802 | turn) << 32 -> page.put[r * 128 + 127]
+            1 - turn -> turns[d * 3 + r]
+            0 -> e
+        }
+        e -> ends[d * 3 + r]
+    }
+    // A command for the controller itself; answers the slot it is about
+    command <- (a:u64, c:u64) -> slot:u64 {
+        +page = Page(machine @ table)
+        0 -> answer
+        a -> page.put[384 + command_at * 2]
+        (c | command_turn) << 32 -> page.put[384 + command_at * 2 + 1]
+        command_at + 1 -> command_at
+        ? command_at == 63 {
+            table + 3072 -> page.put[384 + 126]
+            (0x1802 | command_turn) << 32 -> page.put[384 + 127]
+            1 - command_turn -> command_turn
+            0 -> command_at
+        }
+        (0, 0) -> bell
+        +until = machine.clock.ms + 1000
+        * answer == 0 and machine.clock.ms <= until {
+            ?? ready or machine.clock.ms > until
+            -> pump
+        }
+        ? answer != 1 { fail "the USB controller refuses" }
+        answer_slot -> slot
+    }
+    // Waits for ring r of a device; answers how many bytes were missing
+    finish <- (d:u64, r:u64, most_ms:u64) -> rest:u64 {
+        (slots[d], points[d * 3 + r]) -> bell
+        +until = machine.clock.ms + most_ms
+        * results[d * 3 + r] == 0 and machine.clock.ms <= until {
+            ?? ready or machine.clock.ms > until
+            -> pump
+        }
+        +code = results[d * 3 + r] & 255
+        ? code != 1 and code != 13 {
+            ? code != 0 { (d, r) -> unstick ! { } }
+            fail "the USB device does not answer"
+        }
+        results[d * 3 + r] >> 8 -> rest
+    }
+    // After a refusal a ring stands still until it is told to go on.
+    unstick <- (d:u64, r:u64) {
+        +i = d * 3 + r
+        +skip = (0, 14 << 10 | points[i] << 16 | slots[d] << 24) -> command
+        +skip2 = (rings[d] + r * 1024 + ends[i] * 16 | turns[i], 16 << 10 | points[i] << 16 | slots[d] << 24) -> command
+    }
+    // The usual question every device understands. The answer lands at `at`.
+    control <- (d:u64, type:u64, request:u64, value:u64, index:u64, length:u64, at:u64) {
+        +in = type & 0x80 != 0
+        0 -> results[d * 3]
+        (d, 0, type | request << 8 | value << 16 | index << 32 | length << 48, 8, 0x840 | (length == 0 ? 0 ! in ? 0x30000 ! 0x20000)) -> put
+        ? length > 0 { (d, 0, at, length, 0xC00 | (in ? 0x10000 ! 0)) -> put }
+        (d, 0, 0, 0, 0x1020 | (in and length > 0 ? 0 ! 0x10000)) -> put
+        +rest = (d, 0, 1000) -> finish
+    }
+
+    // ---- plugging in and out
+    pause <- ms:u64 {
+        +until = machine.clock.ms + ms
+        ?? machine.clock.ms > until
+    }
+    look <- {
+        ? not any_news { done }
+        false -> any_news
+        *p : ports {
+            ? news[p] == 0 { next }
+            0 -> news[p]
+            p -> port_changed ! { }
+        }
+    }
+    port_changed <- p:u64 {
+        +regs = Regs(machine @ base)
+        +at = op + 256 + p * 4
+        +state = regs.get[at]
+        // Seen, thank you
+        state & 0x0E00C3E0 | 0x00FE0000 -> regs.set[at]
+        +old = most_devices
+        *d : most_devices { ? kinds[d] != nobody and port_of[d] == p { d -> old } }
+        ? old < most_devices and (state & 1 == 0 or state & 0x20000 != 0) { old -> remove }
+        ! ? old < most_devices { done }
+        ? state & 1 == 0 { done }
+        // Let it settle
+        100 -> pause
+        regs.get[at] -> state
+        ? state & 1 == 0 { done }
+        ? state & 2 == 0 {
+            state & 0x0E00C3E0 | 0x10 -> regs.set[at]
+            +until = machine.clock.ms + 500
+            ?? regs.get[at] & 0x200000 != 0 or machine.clock.ms > until
+            regs.get[at] & 0x0E00C3E0 | 0x00FE0000 -> regs.set[at]
+            20 -> pause
+            regs.get[at] -> state
+            ? state & 2 == 0 { fail "the USB device does not start" }
+        }
+        (p, state >> 10 & 15) -> attach
+    }
+    remove <- d:u64 {
+        +skip = (0, 10 << 10 | slots[d] << 24) -> command ! 0
+        +page = Page(machine @ table)
+        0 -> page.put[slots[d]]
+        nobody -> kinds[d]
+        *r : 3 {
+            0 -> points[d * 3 + r]
+            0 -> roles[d * 3 + r]
+        }
+        -> typed.quiet
+        facts[d] -> ram.give
+        rings[d] -> ram.give
+    }
+    attach <- (p:u64, speed:u64) {
+        +d = most_devices
+        *i : most_devices { ? kinds[i] == nobody and d == most_devices { i -> d } }
+        ? d == most_devices { fail "there are too many USB devices" }
+        +slot = (0, 9 << 10) -> command
+        ? slot == 0 or slot > 16 { fail "the USB controller refuses" }
+        ram.take -> facts[d]
+        ram.take -> rings[d]
+        slot -> slots[d]
+        p -> port_of[d]
+        births + 1 -> births
+        births -> born[d]
+        *r : 3 {
+            0 -> ends[d * 3 + r]
+            1 -> turns[d * 3 + r]
+            0 -> points[d * 3 + r]
+            0 -> roles[d * 3 + r]
+        }
+        1 -> points[d * 3]
+        *i : 16 { 0 -> old_keys[d * 16 + i] }
+        hid -> kinds[d]
+        (d, speed) -> set_up ! why {
+            d -> remove
+            fail why
+        }
+    }
+    set_up <- (d:u64, speed:u64) {
+        +packet = speed == 2 ? 8 ! speed == 1 or speed == 3 ? 64 ! 512
+        +ins = Page(machine @ input)
+        +devices = Page(machine @ table)
+        facts[d] -> devices.put[slots[d]]
+        -> ins.clear
+        (4, 3) -> ins.put_four
+        (wide, speed << 20 | 1 << 27) -> ins.put_four
+        (wide + 4, (port_of[d] + 1) << 16) -> ins.put_four
+        (wide * 2 + 4, packet << 16 | 0x26) -> ins.put_four
+        rings[d] | 1 -> ins.put[wide * 2 / 8 + 1]
+        (wide * 2 + 16, 8) -> ins.put_four
+        +skip = (input, 11 << 10 | slots[d] << 24) -> command
+        // The size of its packets, which slow devices only tell now
+        (d, 0x80, 6, 0x100, 0, 8, input + 3072) -> control
+        +real = ins.bytes[3079]
+        ? speed == 1 and real != packet and real >= 8 {
+            -> ins.clear
+            (4, 2) -> ins.put_four
+            (wide * 2 + 4, (real -> u64) << 16 | 0x26) -> ins.put_four
+            +skip2 = (input, 13 << 10 | slots[d] << 24) -> command
+        }
+        // What it can do
+        (d, 0x80, 6, 0x200, 0, 9, input) -> control
+        +total = 2 -> ins.two
+        +config = ins.bytes[5]
+        ? total > 4096 { 4096 -> total }
+        (d, 0x80, 6, 0x200, 0, total, input) -> control
+        +at = 0
+        +what = 0
+        +face = 0
+        +faces:u64[3] = 0
+        +packets:u64[3] = 0
+        +pauses:u64[3] = 0
+        +used = 0
+        +is_stick_is = false
+        * at + 2 <= total {
+            +length = ins.bytes[at]
+            +type = ins.bytes[at + 1]
+            ? length < 2 or at + length > total { leave }
+            ? type == 4 and length >= 9 {
+                0 -> what
+                ins.bytes[at + 2] -> face
+                // Only the plain version of an interface, not its alternatives
+                ? ins.bytes[at + 3] == 0 {
+                    ? ins.bytes[at + 5] == 8 and ins.bytes[at + 7] == 0x50 and used == 0 {
+                        9 -> what
+                        true -> is_stick_is
+                    }
+                    ? ins.bytes[at + 5] == 3 and ins.bytes[at + 6] == 1 and not is_stick_is { ins.bytes[at + 7] -> what }
+                }
+            }
+            ! ? type == 5 and length >= 7 and what != 0 {
+                +address = ins.bytes[at + 2]
+                +how = ins.bytes[at + 3] & 3
+                +r = 0
+                ? what == 9 and how == 2 { address & 0x80 != 0 ? 1 ! 2 -> r }
+                ! ? (what == keyboard or what == mouse) and how == 3 and address & 0x80 != 0 and used < 2 { used + 1 -> r }
+                ? r > 0 and points[d * 3 + r] == 0 {
+                    used + 1 -> used
+                    (address & 15) * 2 + (address & 0x80 != 0 ? 1 ! 0) -> points[d * 3 + r]
+                    address -> addresses[d * 3 + r]
+                    face -> faces[r]
+                    ((at + 4) -> ins.two) & 0x7FF -> packets[r]
+                    ins.bytes[at + 6] -> pauses[r]
+                    what == 9 ? 0 ! what -> roles[d * 3 + r]
+                }
+            }
+            at + length -> at
+        }
+        ? used == 0 or (is_stick_is and used != 2) { fail "I don't know this kind of USB device" }
+        // Tell the controller about the new ways in and out
+        -> ins.clear
+        +device = Page(machine @ facts[d])
+        +flags = 1
+        +last = 1
+        *r : 1..3 {
+            +point = points[d * 3 + r]
+            ? point == 0 { next }
+            flags | 1 << point -> flags
+            ? point > last { point -> last }
+            +c = wide * (point + 1)
+            +kind_is = roles[d * 3 + r] != 0 ? 7 ! r == 1 ? 6 ! 2
+            // How often to ask, as a power of two of an eighth of a millisecond
+            +often = 0
+            ? kind_is == 7 {
+                ? speed >= 3 { pauses[r] > 0 ? pauses[r] - 1 ! 0 -> often } ! {
+                    3 -> often
+                    * often < 10 and 1 << (often + 1 - 3) <= pauses[r] { often + 1 -> often }
+                }
+            }
+            (c, often << 16) -> ins.put_four
+            (c + 4, packets[r] << 16 | kind_is << 3 | 6) -> ins.put_four
+            rings[d] + r * 1024 | 1 -> ins.put[c / 8 + 1]
+            (c + 16, kind_is == 7 ? packets[r] << 16 | 8 ! 4096) -> ins.put_four
+        }
+        (4, flags) -> ins.put_four
+        *i : 4 { ((wide + i * 4), (i * 4) -> device.four) -> ins.put_four }
+        (wide, (wide -> ins.four) & 0x07FFFFFF | last << 27) -> ins.put_four
+        +skip3 = (input, 12 << 10 | slots[d] << 24) -> command
+        (d, 0, 9, config, 0, 0, 0) -> control
+        ? is_stick_is {
+            d -> stick_start
+            stick -> kinds[d]
+            done
+        }
+        *r : 1..3 {
+            ? roles[d * 3 + r] == 0 { next }
+            // The simple reports, and only when something changes
+            (d, 0x21, 11, 0, faces[r], 0, 0) -> control ! { }
+            (d, 0x21, 10, 0, faces[r], 0, 0) -> control ! { }
+            (d, r) -> listen
+        }
+    }
+
+    // ---- sticks
+    bulk <- (d:u64, r:u64, at:u64, length:u64) -> rest:u64 {
+        0 -> results[d * 3 + r]
+        (d, r, at, length, 0x424) -> put
+        (d, r, 5000) -> finish -> rest
+    }
+    // One order: the wrapped command, the bytes, and how it went
+    order <- (d:u64, op_is:u64, lba:u64, count:u64, at:u64, length:u64, in:bool) {
+        +page = Page(machine @ rings[d])
+        *i : 4 { 0 -> page.put[448 + i] }
+        (3584, 0x43425355) -> page.put_four
+        (3588, 0x4C414F43) -> page.put_four
+        (3592, length) -> page.put_four
+        (3596, in ? 0x80 ! 0) -> page.byte
+        (3598, 10) -> page.byte
+        (3599, op_is & 255 -> u8) -> page.byte
+        *i : 4 { (3601 + i, lba >> (24 - i * 8) & 255 -> u8) -> page.byte }
+        // Asking what went wrong wants the length somewhere else
+        ? op_is == 3 { (3603, 18) -> page.byte }
+        (3606, count >> 8 & 255 -> u8) -> page.byte
+        (3607, count & 255 -> u8) -> page.byte
+        +skip = (d, 2, rings[d] + 3584, 31) -> bulk
+        ? length > 0 {
+            +rest = (d, in ? 1 ! 2, at, length) -> bulk ! 0xFFFFFFFF
+            ? rest == 0xFFFFFFFF { (d, 2, 1, 0, addresses[d * 3 + (in ? 1 ! 2)], 0, 0) -> control ! { } }
+        }
+        0 -> page.put[464]
+        +rest2 = (d, 1, rings[d] + 3712, 13) -> bulk ! 0xFFFFFFFF
+        ? rest2 == 0xFFFFFFFF {
+            (d, 2, 1, 0, addresses[d * 3 + 1], 0, 0) -> control ! { }
+            +skip2 = (d, 1, rings[d] + 3712, 13) -> bulk
+        }
+        ? (3712 -> page.four) != 0x53425355 or page.bytes[3724] != 0 { fail "the stick reports a mistake" }
+    }
+    stick_start <- d:u64 {
+        +page = Page(machine @ rings[d])
+        +fine = false
+        *i : 20 {
+            true -> fine
+            (d, 0, 0, 0, 0, 0, true) -> order ! { false -> fine }
+            ? fine { leave }
+            (d, 3, 0, 0, rings[d] + 3840, 18, true) -> order ! { }
+            100 -> pause
+        }
+        ? not fine { fail "the stick is not ready" }
+        (d, 0x25, 0, 0, rings[d] + 3840, 8, true) -> order
+        ? page.bytes[3846] != 2 or page.bytes[3847] != 0 { fail "this stick has no sectors of 512 bytes" }
+        +size = 0
+        *i : 4 { size << 8 | page.bytes[3840 + i] -> size }
+        size + 1 -> sizes[d]
+    }
+    is_stick <- d:u64 -> yes:bool { kinds[d] == stick -> yes }
+    size_of <- d:u64 -> n:u64 { sizes[d] -> n }
+    birth_of <- d:u64 -> n:u64 { born[d] -> n }
+    move_sectors <- (d:u64, write:bool, lba:u64, at:u64, sectors:u64) { (d, write ? 0x2A ! 0x28, lba, sectors, at, sectors * 512, not write) -> order }
+    flush <- d:u64 { (d, 0x35, 0, 0, 0, 0, true) -> order }
+}
+
+#Usb(machine, ram, pci) {
+    +typed = Typed(machine)
+    +all:Xhci[4]
+
+    start <- {
+        *i : pci.count {
+            ? (i -> pci.kind) != 0x0C0330 { next }
+            +at = (i -> pci.device, 0) -> pci.open
+            +n = Xhci(machine, ram, typed, at) -> all ! { leave }
+            -> all[n].start ! { }
+        }
+    }
+    ready -> yes:bool {
+        typed.has_code or typed.has_move -> yes
+        *x : all { ? x.ready { true -> yes } }
+    }
+    poll <- {
+        *x : all {
+            -> x.pump
+            -> x.look
+        }
+        -> typed.repeat
+    }
+    has_code -> yes:bool { typed.has_code -> yes }
+    has_move -> yes:bool { typed.has_move -> yes }
+    code -> c:u8 { typed.code -> c }
+    right -> n:i64 { typed.right -> n }
+    down -> n:i64 { typed.down_by -> n }
+    button -> yes:bool { typed.button_is == 1 -> yes }
+    moved <- { -> typed.moved }
+
+    // Sticks are numbered from 0 to 31, some of the numbers are empty.
+    is_stick <- n:u64 -> yes:bool { n / 8 < all.count and (n % 8 -> all[n / 8].is_stick) -> yes }
+    size <- n:u64 -> s:u64 { n % 8 -> all[n / 8].size_of -> s }
+    birth <- n:u64 -> b:u64 { n % 8 -> all[n / 8].birth_of -> b }
+    move <- (n:u64, born_as:u64, write:bool, lba:u64, at:u64, sectors:u64) {
+        ? not (n -> is_stick) or (n -> birth) != born_as { fail "the stick was pulled out" }
+        (n % 8, write, lba, at, sectors) -> all[n / 8].move_sectors
+    }
+    flush <- (n:u64, born_as:u64) {
+        ? not (n -> is_stick) or (n -> birth) != born_as { fail "the stick was pulled out" }
+        n % 8 -> all[n / 8].flush
+    }
+}
