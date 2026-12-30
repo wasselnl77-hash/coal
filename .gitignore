@@ -24,3 +24,6 @@ toolchain/box
 tests/values
 programs/calc
 programs/json
+programs/get
+programs/browse
+examples/window
