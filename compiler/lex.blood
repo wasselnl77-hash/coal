@@ -52,6 +52,7 @@ priv fn exponent(src: str, i: u64) -> bool {
 priv fn escaped(e: u8) -> Option<str> {
     if e == 'n' { return .Some("\n") }
     if e == 't' { return .Some("\t") }
+    if e == 'r' { return .Some("\r") }
     if e == '"' { return .Some("\"") }
     if e == '\'' { return .Some("'") }
     if e == '\\' { return .Some("\\") }
@@ -93,7 +94,7 @@ priv fn text_piece(src: str, mut i: u64, start: u64, first: bool, mut out: Vec<T
             continue
         }
         if escaped(e) is .Some(c) { text.push(c) }
-        else { fail Bad { pos: i, msg: "only \\n \\t \\b \\f \\0 \\\" \\' \\\\ \\x1B and \\(value) are known here" } }
+        else { fail Bad { pos: i, msg: "only \\n \\t \\r \\b \\f \\0 \\\" \\' \\\\ \\x1B and \\(value) are known here" } }
         i += 2
         from = i
     }
