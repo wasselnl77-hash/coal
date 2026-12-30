@@ -302,15 +302,21 @@ fn work(args: Vec<str>, mut sources: Vec<Source>) -> u8
         if verb == "test" { std.sys.Fs.remove(out)? }
         return status
     }
-    let elf = if verb == "image" { "$out.elf" } else { out.clone() }
+    // What draws needs its disk, everything else starts faster without one.
+    let disk = verb == "image" || (verb == "open" && p.draws)
+    let elf = if disk { "$out.elf" } else { out.clone() }
     let most = build_kernel(p, elf)?
-    if verb == "image" {
+    if disk {
         build_image(elf, out, p.draws, with)?
         std.sys.Fs.remove(elf)?
     }
     std.sys.Stdio.eprintln("built $out, stack proven: at most $most of ${stack_for(most)} bytes")
     if verb == "open" {
         // A window to type in, until it is closed. The clock shows local time.
+        if p.draws {
+            return run_here(["qemu-system-x86_64", "-drive", "format=raw,file=$out", "-m", "32", "-rtc", "base=localtime",
+                "-nic", "user,model=e1000", "-machine", "accel=kvm:tcg", "-name", "Coal", "-no-reboot"])?
+        }
         return run_here(["qemu-system-x86_64", "-kernel", out.clone(), "-m", "16", "-rtc", "base=localtime",
             "-machine", "accel=kvm:tcg", "-name", "Coal", "-no-reboot"])?
     }

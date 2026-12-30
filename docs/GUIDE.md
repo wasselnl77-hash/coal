@@ -352,7 +352,7 @@ A device you write yourself is only its registers:
 hello from the serial port
 ```
 
-`os/` is a whole system built like this.
+`examples/small-os/` is a small system built like this, and `os/` a big one with windows, files and a network.
 
 ## The library
 
@@ -363,6 +363,8 @@ hello from the serial port
 | `text` | `trim word after_word part find contains starts ends compare upper lower`, and `Line` to build a text |
 | `data` | `List Queue Map Texts Bits`, all with a fixed size |
 | `hash` | `Quick`, `Crc32`, `Sha256` |
+| `os` | `Console` for whole windows with keys and mouse, `Folder Paths Nap`, `Socket Names` for the network |
+| `web` | `Web`: asks a web server for something (http) |
 | `dev` | `Serial Vga Cursor Window Keyboard Letters Calendar Pci` for kernels |
 
 The files in `lib/` are short and have their tests at the end, which are also examples.

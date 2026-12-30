@@ -16,12 +16,16 @@ expect words $'toh snrub laoc\nyes\nthree' "$out"
 rm -f /tmp/coal-words.$$
 k=$(mktemp -d); printf '#Kernel(machine) {\n    +a:u8[4] = 0\n    *i : 9 { 1 -> a[i] }\n    !!\n}\n' > "$k/past.coal"
 case "$(compiler/coal run "$k/past.coal" 2>/dev/null)" in *"past.coal:3: this reaches past the end"*) echo "ok   a kernel stops there too";; *) echo "FAIL kernel past the end"; bad=1;; esac
+printf '#One(memory) { b <- @0 }\n#Kernel(machine) {\n    +one = One(machine @ (machine.size + 0x100000 - 4096))\n    +x = one.b\n    !!\n}\n' > "$k/own.coal"
+case "$(compiler/coal run "$k/own.coal" 2>/dev/null)" in *"own.coal:3: this memory belongs to the kernel"*) echo "ok   a kernel cannot get at its own memory by calculating";; *) echo "FAIL own memory"; bad=1;; esac
 rm -r "$k"
-for f in tests/language lib/num lib/text lib/data lib/io lib/hash os/shell; do
+expect "big places start empty" "000000 1400000" "$(compiler/coal run tests/empty.coal 2>/dev/null)"
+for f in tests/language lib/num lib/text lib/data lib/io lib/hash lib/os programs/calc examples/small-os/shell; do
     if out=$(compiler/coal test $f.coal 2>&1); then echo "ok   $f: $(echo "$out" | grep -c '^ok') tests"; else echo "FAIL $f"; echo "$out" | grep -v '^ok'; bad=1; fi
 done
-compiler/coal build os/main.coal 2>/dev/null && python3 os/test.py || bad=1
-compiler/coal image os/main.coal 2>/dev/null && out=$(python3 os/test.py "$PWD/os/main.img") && echo "ok   the same from a bare disk" || { echo "FAIL disk image"; echo "$out"; bad=1; }
+compiler/coal build examples/small-os/main.coal 2>/dev/null && python3 examples/small-os/test.py || bad=1
+compiler/coal image examples/small-os/main.coal 2>/dev/null && out=$(python3 examples/small-os/test.py "$PWD/examples/small-os/main.img") && echo "ok   the same from a bare disk" || { echo "FAIL disk image"; echo "$out"; bad=1; }
+python3 os/test.py || bad=1
 python3 tests/docs.py && echo "ok   documentation" || bad=1
 python3 tests/numbers.py 200 $RANDOM && echo "ok   random calculations" || bad=1
 python3 tests/fuzz.py 400 $RANDOM && echo "ok   damaged programs" || bad=1
@@ -41,5 +45,5 @@ expect "reading what is typed" $'HALLO\nDU' "$(printf 'hallo\ndu\n' | compiler/c
 out=$(yes 0 | head -3 | cat - <(seq 1 100) | compiler/coal run examples/guess.coal 2>/dev/null) && case "$out" in *"Correct!"*) echo "ok   guessing game";; *) false;; esac || { echo "FAIL guessing game"; bad=1; }
 ./install.sh --prefix "$t/prefix" > /dev/null && (cd "$t" && env -i PATH=/usr/bin:/bin prefix/bin/coal new three 2>/dev/null && [ "$(env -i PATH=/usr/bin:/bin prefix/bin/coal run three/main.coal)" = $'hello from three\n42' ]) &&
     ./install.sh --prefix "$t/prefix" --remove > /dev/null && [ ! -e "$t/prefix/share/coal" ] && echo "ok   installing and removing" || { echo "FAIL installer"; bad=1; }
-for f in lib/*.coal os/*.coal examples/*.coal tests/*.coal; do cp "$f" "$t/fmt.coal"; coal fmt "$t/fmt.coal" 2>/dev/null; cmp -s "$f" "$t/fmt.coal" || { echo "FAIL $f is not tidy"; bad=1; }; done
+for f in lib/*.coal os/*.coal programs/*.coal examples/*.coal examples/small-os/*.coal tests/*.coal; do cp "$f" "$t/fmt.coal"; coal fmt "$t/fmt.coal" 2>/dev/null; cmp -s "$f" "$t/fmt.coal" || { echo "FAIL $f is not tidy"; bad=1; }; done
 exit $bad

@@ -1553,6 +1553,20 @@ fn Cg.test_runner(mut g: Cg) fails { Bad } {
     g.out.push("define i32 @main() noinline nounwind {\n$main  %bad = load i32, ptr @coal.bad\n  ret i32 %bad\n}\n\n")
 }
 
+/// Whether a blueprint is handed the machine, itself or through a place it needs.
+fn Cg.wants_machine(mut g: Cg, b: u64, deep: u64 = 0) -> bool fails { Bad } {
+    // Two that need each other
+    if deep > g.ast.blueprints.len() { return false }
+    for k in 0..g.ast.blueprints[b].needs.len() {
+        match g.need_ty(b, k)? {
+            .Machine => return true,
+            .Place(other) => if other != b && g.wants_machine(other, deep + 1)? { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
 /// Checks a joined program and writes its IR.
 pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false) -> Program fails { Bad } {
     let g = Cg { ast: move ast, sources: sources.clone(), funcs: Map.new(), tables: Map.new() }
@@ -1581,6 +1595,8 @@ pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false) -> Pro
     }
     for b in 0..count {
         if root == Option.Some(b) || g.ast.blueprints[b].size != "" { continue }
+        // A Linux program has no machine to hand out, so nobody can ever create this one there.
+        if g.linux && g.wants_machine(b)? { continue }
         let pos = g.ast.blueprints[b].pos
         let _ = g.creator(b, pos)?
         for d in 0..g.ast.blueprints[b].doors.len() {

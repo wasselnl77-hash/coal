@@ -25,7 +25,7 @@ It needs Clang 19 with its LLVM tools, and QEMU for kernels.
 
 ```
 . toolchain/env.sh
-coal open os/main.coal             # the operating system, in a window
+os/build.sh --open                 # the operating system, in a window
 coal run examples/numbers.coal
 coal new mine
 ```
@@ -38,7 +38,8 @@ coal new mine
 |---|---|
 | `docs/GUIDE.md` | learning Coal, start here |
 | `SPEC.md` | the exact rules, and what is missing |
-| `os/` | an operating system: shell, four programs side by side, Snake |
+| [`os/`](os/README.md) | an operating system: windows, mouse, files, network, USB, in 588 KB of memory |
+| `programs/` | its programs, which also run on Linux: editor, files, browser, downloads, calculator, Snake |
 | `lib/` | the library, written in Coal |
 | `compiler/` | the compiler, written in [Blood](https://github.com/anomalyco/blood) 0.0.26 |
 | `bench/` | benchmarks against [C](bench/RESULTS.md) and [Blood](bench/BLOOD.md) |

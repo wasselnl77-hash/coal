@@ -1,0 +1,41 @@
+// Big things start with zeros, wherever they lie and whoever was there before.
+<- io { Out }
+#Big(seed:u64) {
+    +all:u8[20000] = 0
+    fill <- { *i : 20000 { 7 -> all[i] } }
+    sum -> n:u64 {
+        +s = 0
+        *b : all { s + b -> s }
+        s -> n
+    }
+}
+#Holder() {
+    +group:Big[2]
+    go -> n:u64 {
+        +k = Big(1) -> group ! 0
+        group[k].sum -> n
+        -> group[k].fill
+        -group[k]
+    }
+}
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +one = Big(1)
+    +raw:u8[100000] = 0
+    +two = Holder()
+    *i : 3 {
+        +tmp = Big(2)
+        tmp.sum -> out.number
+        -> tmp.fill
+    }
+    two.go -> out.number
+    two.go -> out.number
+    two.go -> out.number
+    " " -> out
+    -> one.fill
+    one.sum -> out.number
+    +s = 0
+    *b : raw { s + b -> s }
+    s -> out.number
+    "\n" -> out
+}

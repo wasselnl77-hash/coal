@@ -156,10 +156,26 @@ calculations and fixed values, never access, and what is not used adds nothing. 
 | `machine.random.next` | not for secrets |
 | `machine.size` | all memory the kernel occupies, stack and page tables included |
 
+| `machine.info` | address of what was found out before the start: screen, memory, processor speed, ACPI. A kernel that uses it starts in graphics mode, from a disk, with BIOS or UEFI |
+| `machine.guest` | address of the registers of the program that runs under this kernel |
+| `machine.enter` | runs that program until it asks for something, makes a mistake or a tick passes; answers which: 256, the number of the fault, or 32 |
+
+- `machine` can be handed to places, as a need called `machine`. They can then create hardware places themselves.
+- `machine @ (x + 8)`: an address may be calculated, in brackets. It is checked when it is used: memory of the kernel itself
+  is refused, everything else is made reachable.
+- A row of `u8` registers in memory is also text: `page.bytes[0..8]`, and `text -> fill[0..8]` in the place itself.
 - `?? x` looks for a tenth of a millisecond, then the processor sleeps until the next interrupt.
 - Interrupts never run your code, they only wake it. So nothing can happen in the middle of something else.
 - The ports of the timer and the interrupt chip belong to the kernel's own clock and are refused.
 - When the program stops itself, or the processor reports a fault, it says so on the serial port and on the screen, and halts.
+
+## Asking Linux
+
+`(39, 0) -> linux.call` sends a number and up to six values to Linux and answers what it says, as `i64`: below zero it is a
+mistake. `text[0..]` hands over an address. Nothing checks what Linux then does with it, so keep these in small places of
+their own, like `lib/os.coal` does.
+
+What `#Main` creates outside of loops exists exactly once. If it is bigger than 16 KB it takes no memory until it is used.
 
 ## Tests
 
@@ -168,9 +184,8 @@ calculations and fixed values, never access, and what is not used adds nothing. 
 ## What is not there
 
 - One processor core, x86-64 only, and no protection between places except the one the compiler checks.
-- Programs can't be loaded while a kernel runs. What `os/` runs side by side is compiled in and takes turns by itself.
 - No floating point, no heap, no recursion, no blueprints that work with any type.
-- No drivers for disks or networks, and no imports from the internet.
-- Disk images start with a BIOS, or the "legacy" mode of a computer. UEFI without that can't start them.
-- Linux programs are built for the processor they are built on, and may not start on an older one.
+- No imports from the internet. Drivers are not part of the language, `os/` has some to copy from.
+- UEFI only starts disk images of kernels that use `machine.info`, and only with Secure Boot switched off.
+- Linux programs are built for the processor they are built on, and may not start on an older one. `--any` avoids that.
 - Everything was tested in QEMU. Nobody has started it on a real computer yet.

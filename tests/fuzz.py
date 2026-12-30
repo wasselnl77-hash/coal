@@ -5,7 +5,7 @@ import pathlib, random, re, subprocess, sys, tempfile
 root = pathlib.Path(__file__).resolve().parent.parent
 rounds, seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1500, int(sys.argv[2]) if len(sys.argv) > 2 else 1
 rnd = random.Random(seed)
-files = [f for d in ("examples", "lib", "os", "tests") for f in sorted((root/d).glob("*.coal"))]
+files = [f for d in ("examples", "examples/small-os", "lib", "os", "programs", "tests") for f in sorted((root/d).glob("*.coal"))]
 WORDS = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)\'|//[^\n]*|\w+|\.\.|\?\?|!!|->|~>|<~|<-|=>|==|!=|<=|>=|<<|>>|\s+|.')
 pool = ["leave", "next", "done", "fail", "\"x\"", "0", "1", "-1", "256", "18446744073709551615", "i32", "u8", "text", "true", "->", "~>", "<~", "=>", "!", "?", "*", "+", "-", "{", "}", "(", ")", "[", "]", "..", ".", "$stack:8", "self", "\n"]
 bad = accepted = built = 0

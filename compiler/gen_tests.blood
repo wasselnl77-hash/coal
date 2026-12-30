@@ -253,3 +253,22 @@ test "nothing runs after an endless loop, and nothing may pile up inside" {
     assert program("+o = Out(linux @ 1)\n* { \"a\" ~> o }").contains("still be on the way")
     assert program("+o = Out(linux @ 1)\n* {\n\"a\" ~> o\n<~ o\n}") == "accepted"
 }
+
+test "the machine can be handed on, and addresses can be calculated" {
+    let page = "#Page(memory) { b:u8[16] <- @0 }\n"
+    assert refusal("$page#Look(machine) {\n at <- x:u64 -> n:u8 {\n +p = Page(machine @ (x + 16))\n p.b[0] -> n\n }\n}\n#Kernel(machine) {\n +l = Look(machine)\n +v = 0x900000 -> l.at\n}\n") == "accepted"
+    assert refusal("$page#Look() {\n at <- x:u64 -> n:u8 {\n +p = Page(machine @ x)\n p.b[0] -> n\n }\n}\n#Kernel(machine) {\n +l = Look()\n}\n").contains("only the machine can give that")
+}
+
+test "only who was handed linux can ask it" {
+    assert refusal("#A(linux) {\n <- { +r = (39, 0) -> linux.call }\n}\n#Main(linux) {\n +a = A(linux)\n -> a\n}\n") == "accepted"
+    assert refusal("#A() {\n <- { +r = (39, 0) -> linux.call }\n}\n#Main(linux) {\n +a = A()\n -> a\n}\n").contains("linux")
+}
+
+test "a kernel place in a Linux program is left alone, nobody can create it" {
+    let page = "#Page(memory) { b:u8[16] <- @0 }\n#Deep(machine) {\n at <- x:u64 -> n:u8 {\n +p = Page(machine @ (x))\n p.b[0] -> n\n }\n}\n#Over(deep) {\n go -> n:u8 { 1 -> deep.at -> n }\n}\n"
+    assert refusal("$page#Main(linux) { }\n") == "accepted"
+    let src = "$page#Main(linux) { }\n"
+    let ir = try { compile_all([Source { module: "", path: "a.coal", text: src.clone(), base: 0 }])?.ir } catch { Bad { msg } => msg }
+    assert !ir.contains("__image_end")
+}

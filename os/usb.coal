@@ -44,8 +44,8 @@ shift_keys:u8 = [0x1D, 0x2A, 0x38, 0xDB, 0x9D, 0x36, 0xB8, 0xDC]
     +again:u64 = 0
 
     add <- c:u8 { ? many < 64 {
-        c -> queue[(first + many) % 64]
-        many + 1 -> many
+            c -> queue[(first + many) % 64]
+            many + 1 -> many
     } }
     key <- (c:u8, down:bool) {
         ? c == 0 { done }
@@ -138,6 +138,8 @@ shift_keys:u8 = [0x1D, 0x2A, 0x38, 0xDB, 0x9D, 0x36, 0xB8, 0xDC]
     +addresses:u64[24] = 0
     +roles:u64[24] = 0
     +results:u64[24] = 0
+    // How long the reports of keyboards and mice can be
+    +lengths:u64[24] = 0
     +old_keys:u8[128] = 0
 
     ready -> yes:bool {
@@ -293,7 +295,7 @@ shift_keys:u8 = [0x1D, 0x2A, 0x38, 0xDB, 0x9D, 0x36, 0xB8, 0xDC]
     }
     // Asks for the next report
     listen <- (d:u64, r:u64) {
-        (d, r, rings[d] + 2560 + r * 512, 8, 0x424) -> put
+        (d, r, rings[d] + 2560 + r * 512, lengths[d * 3 + r], 0x424) -> put
         (slots[d], points[d * 3 + r]) -> bell
     }
 
@@ -513,6 +515,7 @@ shift_keys:u8 = [0x1D, 0x2A, 0x38, 0xDB, 0x9D, 0x36, 0xB8, 0xDC]
                     address -> addresses[d * 3 + r]
                     face -> faces[r]
                     ((at + 4) -> ins.two) & 0x7FF -> packets[r]
+                    packets[r] < 8 ? 8 ! packets[r] > 512 ? 512 ! packets[r] -> lengths[d * 3 + r]
                     ins.bytes[at + 6] -> pauses[r]
                     what == 9 ? 0 ! what -> roles[d * 3 + r]
                 }

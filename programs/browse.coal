@@ -65,8 +65,8 @@ one_of <- (word:text, list:text) -> yes:bool {
         false -> in_link
     }
     byte <- c:u8 { ? size < most {
-        c -> all[size]
-        size + 1 -> size
+            c -> all[size]
+            size + 1 -> size
     } }
     plain <- text { *b : text { b -> letter_in } }
     letter_in <- c:u8 {

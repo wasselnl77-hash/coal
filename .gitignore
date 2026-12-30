@@ -19,3 +19,4 @@ examples/shout
 *.test
 *.img
 examples/guess
+tests/empty
