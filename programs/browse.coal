@@ -1,0 +1,571 @@
+// Reads web pages as text: browse ADDRESS. Only http, because https needs encryption that is not built yet.
+<- os { Console, up, down, left_key, home, end_key, page_up, page_down, clicked }
+<- web { Web }
+<- num { number }
+
+most = 524288
+
+letter <- c:u8 = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')
+
+same <- (a:text, b:text) -> yes:bool {
+    a.length == b.length -> yes
+    ? a.length != b.length { done }
+    *i : a.length { ? (a[i] | 32) != b[i] { false -> yes } }
+}
+
+// Whether a word is in a list with spaces in between
+one_of <- (word:text, list:text) -> yes:bool {
+    false -> yes
+    +from = 0
+    *i : list.length + 1 {
+        ? i == list.length or list[i] == ' ' {
+            ? (word, list[from..i]) -> same { true -> yes }
+            i + 1 -> from
+        }
+    }
+}
+
+#Page(linux, console) {
+    // The page the way it is shown: text, and 1 before and 2 after a link, 3 and 4 around a headline
+    +all:u8[524288] = 0
+    +size:u64 = 0
+    +links:u8[65536] = 0
+    +links_used:u64 = 0
+    +link_at:u64[512] = 0
+    +link_size:u64[512] = 0
+    +link_count:u64 = 0
+    // Reading
+    +tag:u8[1024] = 0
+    +tag_size:u64 = 0
+    // 0 text, 1 in a tag, 2 in a word like &amp;, 3 in a comment
+    +mode:u64 = 0
+    +quote:u8 = 0
+    +word:u8[12] = 0
+    +word_size:u64 = 0
+    // Until which closing tag everything is left out
+    +skip:u8[8] = 0
+    +skip_size:u64 = 0
+    +blank = true
+    +lines_empty:u64 = 2
+    +keep_spaces = false
+    +in_link = false
+    // Showing
+    +top:u64 = 0
+
+    clear <- {
+        0 -> size
+        0 -> links_used
+        0 -> link_count
+        0 -> mode
+        0 -> skip_size
+        0 -> top
+        true -> blank
+        2 -> lines_empty
+        false -> keep_spaces
+        false -> in_link
+    }
+    byte <- c:u8 { ? size < most {
+        c -> all[size]
+        size + 1 -> size
+    } }
+    plain <- text { *b : text { b -> letter_in } }
+    letter_in <- c:u8 {
+        ? c == '\n' and keep_spaces {
+            -> line_end
+            done
+        }
+        ? c == ' ' or c == '\n' or c == '\t' or c == 13 {
+            ? not blank or keep_spaces { ' ' -> byte }
+            true -> blank
+            done
+        }
+        ? c < 32 { done }
+        c -> byte
+        false -> blank
+        0 -> lines_empty
+    }
+    line_end <- {
+        '\n' -> byte
+        lines_empty + 1 -> lines_empty
+        true -> blank
+    }
+    // At least so many line ends in a row
+    lines <- n:u64 { * lines_empty < n { -> line_end } }
+    unicode <- n:u64 {
+        ? n == 0xA0 or n == 0x2003 or n == 0x2002 { ' ' -> letter_in }
+        ! ? n < 0x80 { n & 127 -> u8 -> letter_in }
+        ! ? n == 0x2019 or n == 0x2018 { "'" -> plain }
+        ! ? n == 0x201C or n == 0x201D or n == 0x201E { "\"" -> plain }
+        ! ? n == 0x2013 or n == 0x2014 { "-" -> plain }
+        ! ? n == 0x2026 { "..." -> plain }
+        ! ? n < 0x800 {
+            0xC0 | n >> 6 -> u8 -> letter_in
+            0x80 | n & 63 -> u8 -> letter_in
+        }
+        ! {
+            0xE0 | n >> 12 & 15 -> u8 -> letter_in
+            0x80 | n >> 6 & 63 -> u8 -> letter_in
+            0x80 | n & 63 -> u8 -> letter_in
+        }
+    }
+    word_done <- {
+        +w = word[0..word_size]
+        ? w == "amp" { "&" -> plain }
+        ! ? w == "lt" { "<" -> plain }
+        ! ? w == "gt" { ">" -> plain }
+        ! ? w == "quot" { "\"" -> plain }
+        ! ? w == "apos" { "'" -> plain }
+        ! ? w == "nbsp" { " " -> plain }
+        ! ? w == "auml" { 0xE4 -> unicode }
+        ! ? w == "ouml" { 0xF6 -> unicode }
+        ! ? w == "uuml" { 0xFC -> unicode }
+        ! ? w == "Auml" { 0xC4 -> unicode }
+        ! ? w == "Ouml" { 0xD6 -> unicode }
+        ! ? w == "Uuml" { 0xDC -> unicode }
+        ! ? w == "szlig" { 0xDF -> unicode }
+        ! ? w == "copy" { "(c)" -> plain }
+        ! ? w == "mdash" or w == "ndash" { "-" -> plain }
+        ! ? w == "hellip" { "..." -> plain }
+        ! ? word_size > 1 and word[0] == '#' {
+            +n = 0
+            +hex = word[1] | 32 == 'x'
+            *i : (hex ? 2 ! 1)..word_size {
+                +c = word[i]
+                ? c >= '0' and c <= '9' { n * (hex ? 16 ! 10) + c - '0' -> n }
+                ! ? hex and (c | 32) >= 'a' and (c | 32) <= 'f' { n * 16 + (c | 32) - 'a' + 10 -> n }
+            }
+            n -> unicode
+        }
+        ! {
+            "&" -> plain
+            word[0..word_size] -> plain
+        }
+    }
+    // Where the value of a part of the tag begins and ends, like href="..."
+    +value_from:u64 = 0
+    +value_to:u64 = 0
+    value <- what:text -> there:bool {
+        false -> there
+        *i : 1..tag_size {
+            ? i + what.length + 1 >= tag_size { leave }
+            ? tag[i - 1] > ' ' or tag[i + what.length] != '=' or not ((tag[i..i + what.length], what) -> same) { next }
+            +from = i + what.length + 1
+            +end_with:u8 = tag[from] == '"' or tag[from] == '\'' ? tag[from] ! ' '
+            ? end_with != ' ' { from + 1 -> from }
+            +to = from
+            * to < tag_size and tag[to] != end_with { to + 1 -> to }
+            from -> value_from
+            to -> value_to
+            true -> there
+            done
+        }
+    }
+    tag_done <- {
+        +n = 0
+        +closing = tag_size > 0 and tag[0] == '/'
+        ? closing { 1 -> n }
+        +from = n
+        * n < tag_size and (tag[n] -> letter) { n + 1 -> n }
+        +name = tag[from..n]
+        ? skip_size > 0 {
+            ? closing and ((name, skip[0..skip_size]) -> same) { 0 -> skip_size }
+            done
+        }
+        ? not closing and ((name, "script style head svg") -> one_of) {
+            // Small letters, to compare with later
+            *i : name.length { name[i] | 32 -> skip[i] }
+            name.length -> skip_size
+            done
+        }
+        ? ((name, "br") -> same) { -> line_end }
+        ! ? ((name, "p ul ol table") -> one_of) { 2 -> lines }
+        ! ? name.length == 2 and (name[0] | 32) == 'h' and name[1] >= '1' and name[1] <= '6' {
+            ? closing {
+                4 -> byte
+                2 -> lines
+            }
+            ! {
+                2 -> lines
+                3 -> byte
+            }
+        }
+        ! ? ((name, "li") -> same) {
+            1 -> lines
+            ? not closing { "* " -> plain }
+        }
+        ! ? ((name, "div tr section header footer dt dd form article") -> one_of) { 1 -> lines }
+        ! ? ((name, "td th") -> one_of) { ? not closing { " " -> plain } }
+        ! ? ((name, "hr") -> same) {
+            1 -> lines
+            "----------------" -> plain
+            1 -> lines
+        }
+        ! ? ((name, "pre") -> same) {
+            1 -> lines
+            not closing -> keep_spaces
+        }
+        ! ? ((name, "img") -> same) {
+            ? ("alt" -> value) and value_to > value_from {
+                "[" -> plain
+                tag[value_from..value_to] -> plain
+                "]" -> plain
+            }
+        }
+        ! ? ((name, "a") -> same) {
+            ? closing {
+                ? in_link { 2 -> byte }
+                false -> in_link
+            }
+            ! ? ("href" -> value) and link_count < 512 and links_used + value_to - value_from <= 65536 and not in_link {
+                +target_size = value_to - value_from
+                tag[value_from..value_to] -> links[links_used..]
+                links_used -> link_at[link_count]
+                target_size -> link_size[link_count]
+                links_used + target_size -> links_used
+                link_count + 1 -> link_count
+                true -> in_link
+                1 -> byte
+            }
+        }
+    }
+    // Takes the next bytes of the page
+    html <- text {
+        *c : text {
+            ? mode == 0 {
+                ? c == '<' {
+                    1 -> mode
+                    0 -> tag_size
+                    0 -> quote
+                }
+                ! ? skip_size > 0 { }
+                ! ? c == '&' {
+                    2 -> mode
+                    0 -> word_size
+                }
+                ! { c -> letter_in }
+            }
+            ! ? mode == 1 {
+                ? c == '>' and quote == 0 {
+                    0 -> mode
+                    -> tag_done
+                    next
+                }
+                ? quote != 0 { ? c == quote { 0 -> quote } }
+                ! ? (c == '"' or c == '\'') and skip_size == 0 { c -> quote }
+                ? tag_size < 1024 {
+                    c -> tag[tag_size]
+                    tag_size + 1 -> tag_size
+                }
+                ? tag_size == 3 and tag[0..3] == "!--" { 3 -> mode }
+                // Something like 1 < 2 is no tag
+                ? tag_size == 1 and not (c -> letter) and c != '/' and c != '!' and c != '?' {
+                    0 -> mode
+                    ? skip_size == 0 {
+                        "<" -> plain
+                        c -> letter_in
+                    }
+                }
+            }
+            ! ? mode == 2 {
+                ? c == ';' {
+                    0 -> mode
+                    -> word_done
+                }
+                ! ? word_size == 12 or (not (c -> letter) and c != '#') {
+                    0 -> mode
+                    "&" -> plain
+                    word[0..word_size] -> plain
+                    c -> letter_in
+                }
+                ! {
+                    c -> word[word_size]
+                    word_size + 1 -> word_size
+                }
+            }
+            ! {
+                // The end of a comment is -->
+                c == '-' ? tag_size + 1 ! c == '>' and tag_size >= 5 ? 99 ! 3 -> tag_size
+                ? tag_size == 99 { 0 -> mode }
+            }
+        }
+    }
+    words <- text { *c : text { c == '\n' or c == '\t' or c >= 32 ? c ! ' ' -> byte } }
+    link <- n:u64 -> t:text {
+        ? n < 1 or n > link_count { fail "there is no such link" }
+        links[link_at[n - 1]..link_at[n - 1] + link_size[n - 1]] -> t
+    }
+
+    // Where the line after this one begins, with words kept together
+    line_after <- (from:u64, wide:u64) -> to:u64 {
+        +p = from
+        +n = 0
+        +space = 0
+        * p < size {
+            +c = all[p]
+            ? c == '\n' {
+                p + 1 -> to
+                done
+            }
+            ? c == ' ' { p + 1 -> space }
+            // A link shows its number in brackets behind it
+            n + (c == 2 ? 5 ! c < 32 or c & 0xC0 == 0x80 ? 0 ! 1) -> n
+            ? n > wide {
+                space > from ? space ! p == from ? p + 1 ! p -> to
+                done
+            }
+            p + 1 -> p
+        }
+        size -> to
+    }
+    draw <- (title:text, bottom:text) {
+        +wide = console.columns
+        +rows = console.rows - 2
+        "\x1b[?25l\x1b[H\x1b[7m " -> console
+        title[0..(title.length + 2 > wide ? wide - 2 ! title.length)] -> console
+        *i : wide - (title.length + 2 > wide ? wide - 1 ! title.length + 1) { " " -> console }
+        "\x1b[0m" -> console
+        +p = top
+        // Links before the top of the screen
+        +number_is = 0
+        *i : top { ? all[i] == 1 { number_is + 1 -> number_is } }
+        *y : rows {
+            (0, y + 1) -> console.go
+            "\x1b[K" -> console
+            +end = (p, wide - 1) -> line_after
+            *i : p..end {
+                +c = all[i]
+                ? c == 1 {
+                    number_is + 1 -> number_is
+                    "\x1b[4m" -> console
+                }
+                ! ? c == 2 {
+                    "\x1b[0m\x1b[2m[" -> console
+                    number_is -> console.number
+                    "]\x1b[0m" -> console
+                }
+                ! ? c == 3 { "\x1b[1m" -> console }
+                ! ? c == 4 { "\x1b[0m" -> console }
+                ! ? c != '\n' { all[i..i + 1] -> console }
+            }
+            end -> p
+        }
+        (0, rows + 1) -> console.go
+        "\x1b[0m\x1b[2m " -> console
+        bottom[0..(bottom.length + 2 > wide ? wide - 2 ! bottom.length)] -> console
+        "\x1b[K\x1b[0m" -> console
+        -> console.show
+    }
+    move <- (n:u64, back:bool) {
+        +wide = console.columns - 1
+        *k : n {
+            ? back {
+                ? top == 0 { leave }
+                // From the start of the paragraph on, until the line before this one
+                +p = top - 1
+                * p > 0 and all[p - 1] != '\n' { p - 1 -> p }
+                * {
+                    +q = (p, wide) -> line_after
+                    ? q >= top { leave }
+                    q -> p
+                }
+                p -> top
+            }
+            ! {
+                +q = (top, wide) -> line_after
+                ? q >= size { leave }
+                q -> top
+            }
+        }
+    }
+    to_start <- { 0 -> top }
+}
+
+// The address, and the ones before it
+#Way() {
+    +now:u8[512] = 0
+    +size:u64 = 0
+    +old:u8[4096] = 0
+    +sizes:u64[8] = 0
+    +many:u64 = 0
+    +new:u8[1024] = 0
+
+    here -> t:text { now[0..size] -> t }
+    keep <- {
+        ? size == 0 { done }
+        now[0..size] -> old[many % 8 * 512..]
+        size -> sizes[many % 8]
+        many + 1 -> many
+    }
+    // The next address counts by itself, not from here
+    leave_here <- {
+        -> keep
+        0 -> size
+    }
+    back <- {
+        ? many == 0 or sizes[(many - 1) % 8] == 0 { fail "this was the first page" }
+        many - 1 -> many
+        sizes[many % 8] -> size
+        old[many % 8 * 512..many % 8 * 512 + size] -> now[0..]
+        0 -> sizes[many % 8]
+    }
+    go <- text {
+        +t = text
+        +full = t.length
+        *i : t.length { ? t[i] == '#' and i < full { i -> full } }
+        +n = 0
+        ? (full > 7 and t[0..7] == "http://") or (full > 8 and t[0..8] == "https://") or size == 0 {
+            ? full > 512 { fail "this address is too long" }
+            t[0..full] -> now[0..]
+            full -> size
+            done
+        }
+        ? full > 7 and t[0..7] == "mailto:" { fail "this is a mail address" }
+        // Relative to where we are
+        +from = size > 7 and now[0..7] == "http://" ? 7 ! 0
+        +slash = from
+        * slash < size and now[slash] != '/' { slash + 1 -> slash }
+        ? full == 0 { done }
+        ? full > 1 and t[0] == '/' and t[1] == '/' {
+            t[2..full] -> new[0..]
+            full - 2 -> n
+        }
+        ! {
+            ? t[0] == '/' { slash -> n }
+            ! {
+                +last = slash
+                +query = size
+                *i : slash..size { ? now[i] == '?' and query == size { i -> query } }
+                *i : slash..query { ? now[i] == '/' { i -> last } }
+                last -> n
+            }
+            now[0..n] -> new[0..]
+            ? t[0] != '/' {
+                '/' -> new[n]
+                n + 1 -> n
+            }
+            t[0..full] -> new[n..]
+            n + full -> n
+        }
+        ? n > 512 { fail "this address is too long" }
+        new[0..n] -> now[0..]
+        n -> size
+    }
+}
+
+#Question(console) {
+    +line:u8[200] = 0
+    +used:u64 = 0
+    <- (what:text, first:u32) -> t:text {
+        0 -> used
+        ? first != 0 {
+            first & 127 -> u8 -> line[0]
+            1 -> used
+        }
+        * {
+            (0, console.rows - 1) -> console.go
+            "\x1b[7m" -> console
+            what -> console
+            line[0..used] -> console
+            " \x1b[0m\x1b[K" -> console
+            -> console.show
+            +k = console.key
+            ? k == '\n' { leave }
+            ? k == 0x1B {
+                0 -> used
+                leave
+            }
+            ? k == '\b' { ? used > 0 { used - 1 -> used } }
+            ! ? k >= 32 and k < 0x7F and used < 200 {
+                k -> u8 -> line[used]
+                used + 1 -> used
+            }
+        }
+        line[0..used] -> t
+    }
+}
+
+#Browser(linux, console, web, page, way) {
+    // Follows up to 6 redirects
+    load <- {
+        *hop : 6 {
+            (way.here, "loading ...") -> page.draw
+            way.here -> web.open
+            ? web.status >= 300 and web.status < 400 and web.leads_to != "" {
+                web.leads_to -> way.go
+                -> web.close
+                next
+            }
+            -> page.clear
+            * web.next { ? web.is_html { web.piece -> page.html } ! { web.piece -> page.words } }
+            -> web.close
+            done
+        }
+        fail "this page only leads from one place to the next"
+    }
+    // Goes to an address or a link, and stays where it was if that fails
+    visit <- text {
+        -> way.keep
+        text -> way.go
+        -> load ! why {
+            -> way.back ! { }
+            fail why
+        }
+    }
+}
+
+#Main(linux) {
+    +console = Console(linux)
+    +web = Web(linux)
+    +page = Page(linux, console)
+    +way = Way()
+    +question = Question(console)
+    +browser = Browser(linux, console, web, page, way)
+    -> console.start
+    +help = "arrows   NUMBER follow a link   o open an address   b back   r again   q quit"
+    +note:text = ""
+    ? linux.count > 0 { linux.args[0] -> browser.visit ! why { why -> note } }
+    ! {
+        +first = ("open: http://", 0) -> question ! ""
+        ? first == "" {
+            -> console.stop
+            !!
+        }
+        first -> browser.visit ! why { why -> note }
+    }
+    * {
+        -> console.measure
+        (way.here, (note == "" ? help ! note)) -> page.draw
+        "" -> note
+        +k = console.key ! { leave }
+        ? k == 'q' { leave }
+        ? k == down { (1, false) -> page.move }
+        ! ? k == up { (1, true) -> page.move }
+        ! ? k == page_down or k == ' ' { (console.rows - 3, false) -> page.move }
+        ! ? k == page_up { (console.rows - 3, true) -> page.move }
+        ! ? k == home { -> page.to_start }
+        ! ? k == end_key { (100000, false) -> page.move }
+        ! ? k == 'r' { -> browser.load ! why { why -> note } }
+        ! ? k == 'b' or k == '\b' or k == left_key {
+            +fine = true
+            -> way.back ! why {
+                why -> note
+                false -> fine
+            }
+            ? fine { -> browser.load ! why { why -> note } }
+        }
+        ! ? k == 'o' {
+            +new_one = ("open: http://", 0) -> question ! ""
+            ? new_one != "" { -> way.leave_here }
+            ? new_one != "" { new_one -> browser.visit ! why { why -> note } }
+        }
+        ! ? k >= '1' and k <= '9' {
+            +which = ("link: ", k) -> question ! ""
+            +n = which -> number ! 0
+            ? n > 0 {
+                +target = n -> page.link ! ""
+                ? target == "" { "there is no such link" -> note } ! { target -> browser.visit ! why { why -> note } }
+            }
+        }
+    }
+    -> console.stop
+}

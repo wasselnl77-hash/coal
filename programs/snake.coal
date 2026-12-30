@@ -1,0 +1,125 @@
+// The snake. Arrow keys, q ends it.
+<- os { Console, up, down, left_key, right_key }
+
+#Snake(linux, console) {
+    // Two letters wide, so it is as fast down as to the side
+    +wide:u64 = 0
+    +high:u64 = 0
+    +xs:u64[2000] = 0
+    +ys:u64[2000] = 0
+    +head:u64 = 0
+    +long:u64 = 4
+    +way:u64 = 3
+    +last_way:u64 = 3
+    +food_x:u64 = 0
+    +food_y:u64 = 0
+    +dead = false
+
+    cell <- (x:u64, y:u64, text) {
+        (1 + x * 2, 1 + y) -> console.go
+        text -> console
+    }
+    is_there <- (x:u64, y:u64) -> yes:bool {
+        false -> yes
+        *i : long { ? xs[(head + 2000 - i) % 2000] == x and ys[(head + 2000 - i) % 2000] == y { true -> yes } }
+    }
+    feed <- {
+        *i : 1000 {
+            linux.random.next % wide -> food_x
+            linux.random.next % high -> food_y
+            ? not ((food_x, food_y) -> is_there) { leave }
+        }
+        (food_x, food_y, "()") -> cell
+    }
+    start <- {
+        console.columns / 2 - 1 -> wide
+        console.rows - 3 -> high
+        ? wide < 8 or high < 6 { fail "this window is too small" }
+        *i : 4 {
+            2 + i -> xs[i]
+            high / 2 -> ys[i]
+        }
+        3 -> head
+        "\x1b[?25l\x1b[2J" -> console
+        *y : high + 2 {
+            (0, y) -> console.go
+            ? y == 0 or y == high + 1 { *x : wide * 2 + 2 { "\x1b[7m \x1b[0m" -> console } }
+            ! {
+                "\x1b[7m \x1b[0m" -> console
+                (wide * 2 + 1, y) -> console.go
+                "\x1b[7m \x1b[0m" -> console
+            }
+        }
+        *i : 4 { (xs[i], ys[i], "\x1b[7m  \x1b[0m") -> cell }
+        -> feed
+    }
+    turn <- k:u32 {
+        +new = k == up ? 1 ! k == down ? 2 ! k == right_key ? 3 ! k == left_key ? 4 ! way
+        // Not into its own neck
+        ? new + last_way != 3 and new + last_way != 7 { new -> way }
+    }
+    step <- {
+        way -> last_way
+        +x = xs[head]
+        +y = ys[head]
+        ? (way == 1 and y == 0) or (way == 2 and y + 1 == high) or (way == 3 and x + 1 == wide) or (way == 4 and x == 0) {
+            true -> dead
+            done
+        }
+        way == 1 ? y - 1 ! way == 2 ? y + 1 ! y -> y
+        way == 3 ? x + 1 ! way == 4 ? x - 1 ! x -> x
+        +ate = x == food_x and y == food_y
+        +tail = (head + 2001 - long) % 2000
+        ? ate and long < 1990 { long + 1 -> long } ! { (xs[tail], ys[tail], "  ") -> cell }
+        // The end of the tail has just moved away
+        ? not ate { long - 1 -> long }
+        ? (x, y) -> is_there { true -> dead }
+        ? not ate { long + 1 -> long }
+        (head + 1) % 2000 -> head
+        x -> xs[head]
+        y -> ys[head]
+        (x, y, "\x1b[7m  \x1b[0m") -> cell
+        ? ate { -> feed }
+        (0, high + 2) -> console.go
+        " " -> console
+        long - 4 -> console.number
+        "   arrows, q ends it" -> console
+        -> console.show
+    }
+    is_dead -> yes:bool { dead -> yes }
+    points -> n:u64 { long - 4 -> n }
+    // A little faster with every bite
+    speed -> ms:u64 { long > 64 ? 60 ! 124 - long -> ms }
+}
+
+#Main(linux) {
+    +console = Console(linux)
+    -> console.start
+    +snake = Snake(linux, console)
+    -> snake.start ! why {
+        -> console.stop
+        why -> console
+        "\n" -> console
+        -> console.show
+        !! 1
+    }
+    +due = linux.clock.ms + 300
+    * not snake.is_dead {
+        +now = linux.clock.ms
+        ? now >= due {
+            -> snake.step
+            now + snake.speed -> due
+            next
+        }
+        ? due - now -> console.wait {
+            +k = console.key ! { leave }
+            ? k == 'q' { leave }
+            k -> snake.turn
+        }
+    }
+    -> console.stop
+    "Your snake ate " -> console
+    snake.points -> console.number
+    " times.\n" -> console
+    -> console.show
+}

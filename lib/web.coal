@@ -26,8 +26,10 @@ same_letters <- (a:text, b:text) -> yes:bool {
     +chunk:u64 = 0
     +first_chunk = true
     +over = false
+    +html = false
 
     status -> n:u64 { answer -> n }
+    is_html -> yes:bool { html -> yes }
     leads_to -> t:text { place[0..place_size] -> t }
 
     fill <- {
@@ -91,6 +93,7 @@ same_letters <- (a:text, b:text) -> yes:bool {
         true -> first_chunk
         0 -> chunk
         0 -> place_size
+        false -> html
         +top = line
         ? top.length < 12 or top[0..5] != "HTTP/" { fail "this is not a web server" }
         top[9..12] -> number -> answer
@@ -107,6 +110,7 @@ same_letters <- (a:text, b:text) -> yes:bool {
                 true -> counted
             }
             ! ? (l[0..cut], "transfer-encoding") -> same_letters { true -> chunks }
+            ! ? (l[0..cut], "content-type") -> same_letters { l.length >= value + 9 and l[value..value + 9] == "text/html" -> html }
             ! ? (l[0..cut], "location") -> same_letters {
                 ? l.length - value <= 512 {
                     l[value..] -> place[0..]
