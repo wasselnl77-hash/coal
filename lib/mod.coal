@@ -1,0 +1,216 @@
+// Big numbers modulo another one, for keys and signatures. A place has 24 of them, and doors get their numbers:
+// "..." -> m.modulus, (0, "...") -> m.load, (1, 0, 0) -> m.mul, then 1 -> m.bytes
+// Bytes come with the highest one first. `size` is how many u32 fit into one, so Mod[8] is for 256 bits.
+
+// How long it takes never depends on the numbers, only on how long they are (except in `raise`, on its exponent).
+#Mod[size] {
+    +m:u32[size] = 0
+    +n:u64 = 0
+    // Minus one divided by m, in 32 bits
+    +turn:u32 = 0
+    // Every number x is kept as x * 2^(32n), which makes multiplying cheap
+    +x:u32[size * 24] = 0
+    +square:u32[size] = 0
+    +t:u32[size + 2] = 0
+    +d:u32[size] = 0
+    +out:u8[size * 4] = 0
+
+    // Takes m away once from what is in t, if there is more than that, and puts it into `to`
+    settle <- to:u64 {
+        +borrow:u64 = 0
+        *i : n {
+            +s = (t[i] -> u64) - m[i] - borrow
+            s & 0xFFFFFFFF -> u32 -> d[i]
+            s >> 63 -> borrow
+        }
+        // All ones when t was smaller than m, and stays
+        +keep = 0 - ((borrow > t[n] ? 1 ! 0) -> u32)
+        *i : n { t[i] & keep | d[i] & (keep ^ 0xFFFFFFFF) -> x[to * size + i] }
+    }
+    mul <- (to:u64, a:u64, b:u64) {
+        ? to >= 24 or a >= 24 or b >= 24 { fail "there are only 24 numbers" }
+        +pa = a * size
+        +pb = b * size
+        *i : n + 2 { 0 -> t[i] }
+        *i : n {
+            +c:u64 = 0
+            +k:u64 = x[pa + i]
+            *j : n {
+                +s = k * x[pb + j] + t[j] + c
+                s & 0xFFFFFFFF -> u32 -> t[j]
+                s >> 32 -> c
+            }
+            +s = c + t[n]
+            s & 0xFFFFFFFF -> u32 -> t[n]
+            s >> 32 -> u32 -> t[n + 1]
+            +q:u64 = t[0] * turn
+            q * m[0] + t[0] >> 32 -> c
+            *j : 1..n {
+                +r = q * m[j] + t[j] + c
+                r & 0xFFFFFFFF -> u32 -> t[j - 1]
+                r >> 32 -> c
+            }
+            c + t[n] -> s
+            s & 0xFFFFFFFF -> u32 -> t[n - 1]
+            t[n + 1] + (s >> 32 -> u32) -> t[n]
+        }
+        to -> settle
+    }
+    add <- (to:u64, a:u64, b:u64) {
+        +c:u64 = 0
+        *i : n {
+            +s = c + x[a * size + i] + x[b * size + i]
+            s & 0xFFFFFFFF -> u32 -> t[i]
+            s >> 32 -> c
+        }
+        c -> u32 -> t[n]
+        to -> settle
+    }
+    sub <- (to:u64, a:u64, b:u64) {
+        +borrow:u64 = 0
+        *i : n {
+            +s = (x[a * size + i] -> u64) - x[b * size + i] - borrow
+            s & 0xFFFFFFFF -> u32 -> t[i]
+            s >> 63 -> borrow
+        }
+        // Below zero: m comes back on top
+        +back = 0 - (borrow -> u32)
+        +c:u64 = 0
+        *i : n {
+            +s = c + t[i] + (m[i] & back)
+            s & 0xFFFFFFFF -> u32 -> x[to * size + i]
+            s >> 32 -> c
+        }
+    }
+    same <- (to:u64, a:u64) { *i : n { x[a * size + i] -> x[to * size + i] } }
+    // Exchanges two numbers when `yes` is 1, and does the same work when it is 0
+    swap <- (a:u64, b:u64, yes:u32) {
+        +all = 0 - yes
+        *i : n {
+            +both = (x[a * size + i] ^ x[b * size + i]) & all
+            x[a * size + i] ^ both -> x[a * size + i]
+            x[b * size + i] ^ both -> x[b * size + i]
+        }
+    }
+    equal <- (a:u64, b:u64) -> yes:bool {
+        +other:u32 = 0
+        *i : n { other | x[a * size + i] ^ x[b * size + i] -> other }
+        other == 0 -> yes
+    }
+    zero <- a:u64 -> yes:bool {
+        +some:u32 = 0
+        *i : n { some | x[a * size + i] -> some }
+        some == 0 -> yes
+    }
+
+    // The number everything is modulo of. It has to be odd.
+    modulus <- bytes:text {
+        +from = 0
+        * from < bytes.length and bytes[from] == 0 { from + 1 -> from }
+        +many = bytes.length - from
+        ? many == 0 or many > size * 4 { fail "this number is too long" }
+        (many + 3) / 4 -> n
+        *i : size { 0 -> m[i] }
+        *i : many { m[i / 4] | (bytes[bytes.length - 1 - i] -> u32) << (i % 4 * 8) -> m[i / 4] }
+        ? m[0] & 1 == 0 { fail "this number is even" }
+        +inverse:u32 = 1
+        *i : 5 { inverse * (2 - m[0] * inverse) -> inverse }
+        0 - inverse -> turn
+        // 2^(64n) modulo m, by doubling 1 so many times
+        *i : size { 0 -> x[i] }
+        1 -> x[0]
+        (0, 0, 0) -> add
+        (0, 0, 0) -> sub
+        1 -> x[0]
+        ? n == 1 and m[0] == 1 { fail "this number is too small" }
+        *i : n * 64 { (0, 0, 0) -> add }
+        *i : n { x[i] -> square[i] }
+    }
+    // How many bytes the modulus has
+    long -> bytes:u64 {
+        n * 4 -> bytes
+        *i : 4 {
+            ? m[n - 1] >> (24 - i * 8) != 0 { leave }
+            bytes - 1 -> bytes
+        }
+    }
+    // Whether these bytes are a number below the modulus
+    below <- bytes:text -> yes:bool {
+        +borrow:u64 = 0
+        +above:u8 = 0
+        *i : bytes.length { ? i >= n * 4 { above | bytes[bytes.length - 1 - i] -> above } }
+        *i : n {
+            +w:u64 = 0
+            *k : 4 { ? i * 4 + k < bytes.length { w | (bytes[bytes.length - 1 - i * 4 - k] -> u64) << (k * 8) -> w } }
+            w - m[i] - borrow >> 63 -> borrow
+        }
+        borrow == 1 and above == 0 -> yes
+    }
+    load <- (to:u64, bytes:text) {
+        ? bytes.length > n * 4 {
+            *i : bytes.length - n * 4 { ? bytes[i] != 0 { fail "this number is too long" } }
+        }
+        +p = 23 * size
+        *i : n {
+            0 -> x[p + i]
+            *k : 4 { ? i * 4 + k < bytes.length { x[p + i] | (bytes[bytes.length - 1 - i * 4 - k] -> u32) << (k * 8) -> x[p + i] } }
+        }
+        *i : n { square[i] -> x[22 * size + i] }
+        (to, 23, 22) -> mul
+    }
+    small <- (to:u64, value:u32) {
+        +four:u8[4] = 0
+        *i : 4 { value >> (24 - i * 8) & 255 -> u8 -> four[i] }
+        (to, four[0..]) -> load
+    }
+    // As many bytes as the modulus has words, highest first. Good until the next one.
+    bytes <- a:u64 -> all_of:text {
+        *i : n { 0 -> x[23 * size + i] }
+        1 -> x[23 * size]
+        (22, a, 23) -> mul
+        *i : n * 4 { x[22 * size + (n * 4 - 1 - i) / 4] >> ((n * 4 - 1 - i) % 4 * 8) & 255 -> u8 -> out[i] }
+        out[0..n * 4] -> all_of
+    }
+    // a to the power of the number in these bytes, which everybody may know
+    raise <- (to:u64, a:u64, power:text) {
+        (21, a) -> same
+        (20, 1) -> small
+        *b : power { *i : 8 {
+                (20, 20, 20) -> mul
+                ? b >> (7 - i) & 1 == 1 { (20, 20, 21) -> mul }
+        } }
+        (to, 20) -> same
+    }
+    // One divided by a, when the modulus is a prime number
+    invert <- (to:u64, a:u64) {
+        +power:u8[size * 4] = 0
+        +borrow:u32 = 2
+        *i : n * 4 {
+            +b = (m[i / 4] >> (i % 4 * 8) & 255) - borrow
+            b & 255 -> u8 -> power[n * 4 - 1 - i]
+            b >> 31 -> borrow
+        }
+        (to, a, power[0..n * 4]) -> raise
+    }
+}
+
+test "small numbers" {
+    +m = Mod[4]()
+    "\x01\x01" -> m.modulus
+    (0, 200) -> m.small
+    (1, 100) -> m.small
+    (2, 0, 1) -> m.mul
+    (3, 0, 1) -> m.add
+    (4, 1, 0) -> m.sub
+    +a = 2 -> m.bytes
+    must a.length == 4 and a[2] == 0 and a[3] == 20000 % 257
+    +b = 3 -> m.bytes
+    must b[3] == 300 % 257
+    +c = 4 -> m.bytes
+    must c[3] == 157
+    (5, 0) -> m.invert
+    (5, 5, 0) -> m.mul
+    (6, 1) -> m.small
+    must (5, 6) -> m.equal
+    must m.long == 2 and ("\x01\x00" -> m.below) and not ("\x01\x01" -> m.below) and not ("\x01\x00\x00\x00\x00\x00" -> m.below)
+}

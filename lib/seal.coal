@@ -1,0 +1,213 @@
+// Hides text and notices when somebody changed it: ChaCha20 and Poly1305, like in RFC 8439. The nonce has 12 bytes
+// and must never be the same twice with one key.
+word <- (t:text, at:u64) -> n:u32 { (t[at] -> u32) | (t[at + 1] -> u32) << 8 | (t[at + 2] -> u32) << 16 | (t[at + 3] -> u32) << 24 -> n }
+
+#Seal[size] {
+    +key:u32[8] = 0
+    +x:u32[16] = 0
+    +stream:u8[64] = 0
+    +data:u8[size + 16] = 0
+    // Poly1305: the number it multiplies with, and the sum, in pieces of 26 bits
+    +r:u64[5] = 0
+    +h:u64[5] = 0
+    +s:u32[4] = 0
+    +tag:u8[16] = 0
+
+    <- text {
+        ? text.length != 32 { fail "this key needs 32 bytes" }
+        *i : 8 { (text, i * 4) -> word -> key[i] }
+    }
+    quarter <- (a:u64, b:u64, c:u64, d:u64) {
+        x[a] + x[b] -> x[a]
+        x[d] ^ x[a] -> x[d]
+        x[d] << 16 | x[d] >> 16 -> x[d]
+        x[c] + x[d] -> x[c]
+        x[b] ^ x[c] -> x[b]
+        x[b] << 12 | x[b] >> 20 -> x[b]
+        x[a] + x[b] -> x[a]
+        x[d] ^ x[a] -> x[d]
+        x[d] << 8 | x[d] >> 24 -> x[d]
+        x[c] + x[d] -> x[c]
+        x[b] ^ x[c] -> x[b]
+        x[b] << 7 | x[b] >> 25 -> x[b]
+    }
+    // 64 bytes that look like chance
+    make <- (nonce:text, count:u32) {
+        +first:u32[16] = 0
+        0x61707865 -> first[0]
+        0x3320646e -> first[1]
+        0x79622d32 -> first[2]
+        0x6b206574 -> first[3]
+        *i : 8 { key[i] -> first[4 + i] }
+        count -> first[12]
+        *i : 3 { (nonce, i * 4) -> word -> first[13 + i] }
+        *i : 16 { first[i] -> x[i] }
+        *i : 10 {
+            (0, 4, 8, 12) -> quarter
+            (1, 5, 9, 13) -> quarter
+            (2, 6, 10, 14) -> quarter
+            (3, 7, 11, 15) -> quarter
+            (0, 5, 10, 15) -> quarter
+            (1, 6, 11, 12) -> quarter
+            (2, 7, 8, 13) -> quarter
+            (3, 4, 9, 14) -> quarter
+        }
+        *i : 16 {
+            +v = x[i] + first[i]
+            v & 255 -> u8 -> stream[i * 4]
+            v >> 8 & 255 -> u8 -> stream[i * 4 + 1]
+            v >> 16 & 255 -> u8 -> stream[i * 4 + 2]
+            v >> 24 -> u8 -> stream[i * 4 + 3]
+        }
+    }
+    // Hides and shows, both are the same
+    turn <- (nonce:text, long:u64) {
+        +at = 0
+        +count:u32 = 1
+        * at < long {
+            (nonce, count) -> make
+            +n = long - at < 64 ? long - at ! 64
+            *i : n { data[at + i] ^ stream[i] -> data[at + i] }
+            at + 64 -> at
+            count + 1 -> count
+        }
+    }
+    begin <- nonce:text {
+        (nonce, 0) -> make
+        +a:u64 = (stream[0..], 0) -> word
+        +b:u64 = (stream[0..], 4) -> word
+        +c:u64 = (stream[0..], 8) -> word
+        +d:u64 = (stream[0..], 12) -> word
+        a & 0x3FFFFFF -> r[0]
+        (a >> 26 | b << 6) & 0x3FFFF03 -> r[1]
+        (b >> 20 | c << 12) & 0x3FFC0FF -> r[2]
+        (c >> 14 | d << 18) & 0x3F03FFF -> r[3]
+        d >> 8 & 0x00FFFFF -> r[4]
+        *i : 4 { (stream[0..], 16 + i * 4) -> word -> s[i] }
+        *i : 5 { 0 -> h[i] }
+    }
+    sixteen <- t:text {
+        +a:u64 = (t, 0) -> word
+        +b:u64 = (t, 4) -> word
+        +c:u64 = (t, 8) -> word
+        +d:u64 = (t, 12) -> word
+        +h0 = h[0] + (a & 0x3FFFFFF)
+        +h1 = h[1] + ((a >> 26 | b << 6) & 0x3FFFFFF)
+        +h2 = h[2] + ((b >> 20 | c << 12) & 0x3FFFFFF)
+        +h3 = h[3] + ((c >> 14 | d << 18) & 0x3FFFFFF)
+        +h4 = h[4] + (d >> 8 | 1 << 24)
+        +r0 = r[0]
+        +r1 = r[1]
+        +r2 = r[2]
+        +r3 = r[3]
+        +r4 = r[4]
+        +d0 = h0 * r0 + h1 * r4 * 5 + h2 * r3 * 5 + h3 * r2 * 5 + h4 * r1 * 5
+        +d1 = h0 * r1 + h1 * r0 + h2 * r4 * 5 + h3 * r3 * 5 + h4 * r2 * 5 + (d0 >> 26)
+        +d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * r4 * 5 + h4 * r3 * 5 + (d1 >> 26)
+        +d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * r4 * 5 + (d2 >> 26)
+        +d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0 + (d3 >> 26)
+        +low = (d0 & 0x3FFFFFF) + (d4 >> 26) * 5
+        low & 0x3FFFFFF -> h[0]
+        (d1 & 0x3FFFFFF) + (low >> 26) -> h[1]
+        d2 & 0x3FFFFFF -> h[2]
+        d3 & 0x3FFFFFF -> h[3]
+        d4 & 0x3FFFFFF -> h[4]
+    }
+    // Everything that is protected, each filled up with zeros to 16 bytes
+    padded <- t:text {
+        +at = 0
+        * at + 16 <= t.length {
+            t[at..at + 16] -> sixteen
+            at + 16 -> at
+        }
+        ? at < t.length {
+            +last:u8[16] = 0
+            t[at..] -> last[0..t.length - at]
+            last[0..] -> sixteen
+        }
+    }
+    finish <- (extra:u64, long:u64) {
+        +both:u8[16] = 0
+        *i : 8 {
+            extra >> (i * 8) & 255 -> u8 -> both[i]
+            long >> (i * 8) & 255 -> u8 -> both[8 + i]
+        }
+        both[0..] -> sixteen
+        // All carries, twice, and then the prime 2^130 - 5 goes away if there is more than that
+        +c:u64 = 0
+        *k : 2 {
+            *i : 5 {
+                +v = h[i] + c
+                v & 0x3FFFFFF -> h[i]
+                v >> 26 -> c
+            }
+            c * 5 -> c
+        }
+        h[0] + c -> h[0]
+        +g:u64[5] = 0
+        5 -> c
+        *i : 5 {
+            +v = h[i] + c
+            v & 0x3FFFFFF -> g[i]
+            v >> 26 -> c
+        }
+        +more = 0 - (c & 1)
+        *i : 5 { g[i] & more | h[i] & (more ^ 0xFFFFFFFFFFFFFFFF) -> h[i] }
+        +w:u64[4] = 0
+        (h[0] | h[1] << 26) & 0xFFFFFFFF -> w[0]
+        (h[1] >> 6 | h[2] << 20) & 0xFFFFFFFF -> w[1]
+        (h[2] >> 12 | h[3] << 14) & 0xFFFFFFFF -> w[2]
+        (h[3] >> 18 | h[4] << 8) & 0xFFFFFFFF -> w[3]
+        0 -> c
+        *i : 4 {
+            c + w[i] + s[i] -> c
+            *k : 4 { c >> (k * 8) & 255 -> u8 -> tag[i * 4 + k] }
+            c >> 32 -> c
+        }
+    }
+    // `extra` is protected, but stays readable for everybody. The answer is 16 bytes longer than the text.
+    shut <- (nonce:text, extra:text, plain:text) -> sealed:text {
+        ? plain.length > size { fail "too much at once" }
+        plain -> data[0..plain.length]
+        (nonce, plain.length) -> turn
+        nonce -> begin
+        extra -> padded
+        data[0..plain.length] -> padded
+        (extra.length, plain.length) -> finish
+        tag[0..] -> data[plain.length..plain.length + 16]
+        data[0..plain.length + 16] -> sealed
+    }
+    open <- (nonce:text, extra:text, sealed:text) -> plain:text {
+        ? sealed.length < 16 or sealed.length > size + 16 { fail "this was not sealed like that" }
+        +long = sealed.length - 16
+        nonce -> begin
+        extra -> padded
+        sealed[0..long] -> padded
+        (extra.length, long) -> finish
+        // Every byte is looked at, so nobody learns from the time it takes which one was wrong
+        +wrong:u8 = 0
+        *i : 16 { wrong | tag[i] ^ sealed[long + i] -> wrong }
+        ? wrong != 0 { fail "somebody changed this on the way" }
+        sealed[0..long] -> data[0..long]
+        (nonce, long) -> turn
+        data[0..long] -> plain
+    }
+}
+
+test "the example of the standard" {
+    +s = Seal[200]()
+    +key:u8[32] = 0
+    *i : 32 { 0x80 + i -> u8 -> key[i] }
+    key[0..] -> s
+    +nonce:u8[] = [7, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+    +extra:u8[] = [0x50, 0x51, 0x52, 0x53, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7]
+    +plain = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    +hidden = (nonce[0..], extra[0..], plain) -> s.shut
+    must hidden.length == 130 and hidden[0] == 0xd3 and hidden[1] == 0x1a and hidden[113] == 0x16
+    must hidden[114] == 0x1a and hidden[115] == 0xe1 and hidden[129] == 0x91
+    +kept:u8[130] = 0
+    hidden -> kept[0..]
+    must ((nonce[0..], extra[0..], kept[0..]) -> s.open) == plain
+    kept[5] ^ 1 -> kept[5]
+    must ((nonce[0..], extra[0..], kept[0..]) -> s.open ! "no") == "no"
+}

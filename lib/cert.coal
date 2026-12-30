@@ -1,0 +1,433 @@
+// Finds out whether a server is really the one it says it is: reads certificates, checks who signed them, and looks
+// for the first one in the list of the system.
+<- mod { Mod }
+<- curve { Curve }
+<- hash { Sha256, Sha512 }
+
+// A piece of a certificate: what it is, where its bytes start and where they end
+Piece = (kind:u64, from:u64, to:u64)
+
+piece <- (t:text, at:u64) -> p:Piece {
+    ? at + 2 > t.length { fail "this certificate is broken" }
+    +from = at + 2
+    +long:u64 = t[at + 1]
+    ? long == 0x80 or long > 0x83 { fail "this certificate is broken" }
+    ? long > 0x80 {
+        +n = long & 3
+        0 -> long
+        ? from + n > t.length { fail "this certificate is broken" }
+        *i : n { long << 8 | t[from + i] -> long }
+        from + n -> from
+    }
+    ? from + long > t.length { fail "this certificate is broken" }
+    (t[at], from, from + long) -> p
+}
+// The same, when only one kind can stand here
+piece_of <- (t:text, at:u64, kind:u64) -> p:Piece {
+    (t, at) -> piece -> p
+    ? p.kind != kind { fail "this certificate is broken" }
+}
+same_name <- (a:text, b:text) -> yes:bool {
+    a.length == b.length -> yes
+    ? a.length != b.length { done }
+    *i : a.length {
+        +x = a[i] >= 'A' and a[i] <= 'Z' ? a[i] + 32 ! a[i]
+        +y = b[i] >= 'A' and b[i] <= 'Z' ? b[i] + 32 ! b[i]
+        ? x != y { false -> yes }
+    }
+}
+// *.example.com is good for one more name in front of example.com, and not for two
+fits <- (name:text, host:text) -> yes:bool {
+    ? name.length > 2 and name[0..2] == "*." {
+        +dot = 0
+        * dot < host.length and host[dot] != '.' { dot + 1 -> dot }
+        dot > 0 and dot < host.length and ((name[1..], host[dot..]) -> same_name) -> yes
+        done
+    }
+    (name, host) -> same_name -> yes
+}
+two <- (t:text, at:u64) -> n:u64 {
+    ? t[at] < '0' or t[at] > '9' or t[at + 1] < '0' or t[at + 1] > '9' { fail "this certificate is broken" }
+    (t[at] -> u64) * 10 + t[at + 1] - 528 -> n
+}
+// 251230140509Z or 20251230140509Z as seconds since 1970
+moment <- (t:text, kind:u64) -> s:u64 {
+    ? t.length != (kind == 0x17 ? 13 ! 15) or t[t.length - 1] != 'Z' { fail "this certificate is broken" }
+    +at = kind == 0x17 ? 2 ! 4
+    +year = (t, 0) -> two
+    kind == 0x17 ? (year < 50 ? 2000 + year ! 1900 + year) ! year * 100 + ((t, 2) -> two) -> year
+    +month = (t, at) -> two
+    +day = (t, at + 2) -> two
+    ? year < 1970 or month < 1 or month > 12 or day < 1 or day > 31 { fail "this certificate is broken" }
+    // Before every month in days, and leap years
+    +sum = (year - 1970) * 365 + (year - 1969) / 4 - (year - 1901) / 100 + (year - 1601) / 400
+    *m : 1..month { sum + (m == 2 ? 28 ! m == 4 or m == 6 or m == 9 or m == 11 ? 30 ! 31) -> sum }
+    ? month > 2 and (year % 4 == 0 and year % 100 != 0 or year % 400 == 0) { sum + 1 -> sum }
+    (sum + day - 1) * 86400 + ((t, at + 4) -> two) * 3600 + ((t, at + 6) -> two) * 60 + ((t, at + 8) -> two) -> s
+}
+
+oid_rsa:u8 = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+oid_ec:u8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+oid_p256:u8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+oid_p384:u8 = [0x2B, 0x81, 0x04, 0x00, 0x22]
+// How a certificate is signed, with the numbers TLS has for that
+oid_rsa_with:u8 = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01]
+oid_ec_with:u8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03]
+oid_server:u8 = [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+oid_any_use:u8 = [0x55, 0x1D, 0x25, 0x00]
+info:u8 = [0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+
+// Whether a signature is real. `how` is the number TLS has for the kind: 0x0403 and 0x0503 are curves, 0x0401 to 0x0601
+// RSA the old way, 0x0804 to 0x0806 the new one.
+#Signatures {
+    +short = Curve[8]()
+    +long = Curve[12]()
+    +big = Mod[128]()
+    +small = Sha256()
+    +large = Sha512()
+    +middle = Sha512()
+    +hash:u8[64] = 0
+    +wide:u64 = 32
+    +made:u8[512] = 0
+    -> short.p256
+    -> long.p384
+    -> middle.short
+
+    // The hash of three texts behind each other
+    digest <- (a:text, b:text, c:text) {
+        ? wide == 32 {
+            -> small.clear
+            a -> small
+            b -> small
+            c -> small
+            -> small.finish
+            small.now -> hash[0..32]
+        } ! ? wide == 48 {
+            -> middle.clear
+            a -> middle
+            b -> middle
+            c -> middle
+            -> middle.finish
+            middle.now -> hash[0..48]
+        } ! {
+            -> large.clear
+            a -> large
+            b -> large
+            c -> large
+            -> large.finish
+            large.now -> hash[0..64]
+        }
+    }
+    // `key` is the part of a certificate with the key in it
+    real <- (key:text, how:u64, message:text, signature:text) -> yes:bool {
+        false -> yes
+        +sort = how >> 8 == 8 ? how & 255 ! how >> 8
+        ? sort < 4 or sort > 6 { done }
+        (sort == 4 ? 32 ! sort == 5 ? 48 ! 64) -> wide
+        +all = (key, 0, 0x30) -> piece_of
+        +names = (key, all.from, 0x30) -> piece_of
+        +kind = (key, names.from, 6) -> piece_of
+        +bits = (key, names.to, 3) -> piece_of
+        ? bits.to - bits.from < 2 or key[bits.from] != 0 { done }
+        ? key[kind.from..kind.to] == oid_ec[0..] {
+            ? how & 255 != 3 or how >> 8 == 8 { done }
+            +where_on = (key, kind.to, 6) -> piece_of
+            +both = (signature, 0, 0x30) -> piece_of
+            +r = (signature, both.from, 2) -> piece_of
+            +s = (signature, r.to, 2) -> piece_of
+            (message, "", "") -> digest
+            +point = key[bits.from + 1..bits.to]
+            ? key[where_on.from..where_on.to] == oid_p256[0..] {
+                (point, hash[0..wide], signature[r.from..r.to], signature[s.from..s.to]) -> short.signed -> yes
+            }
+            ! ? key[where_on.from..where_on.to] == oid_p384[0..] {
+                (point, hash[0..wide], signature[r.from..r.to], signature[s.from..s.to]) -> long.signed -> yes
+            }
+            done
+        }
+        ? key[kind.from..kind.to] != oid_rsa[0..] or how & 255 == 3 { done }
+        +inside = key[bits.from + 1..bits.to]
+        +pair = (inside, 0, 0x30) -> piece_of
+        +n = (inside, pair.from, 2) -> piece_of
+        +e = (inside, n.to, 2) -> piece_of
+        ? e.to - e.from > 8 { done }
+        inside[n.from..n.to] -> big.modulus
+        +k = big.long
+        // Short keys can be broken by now
+        ? k < 256 or signature.length != k or not (signature -> big.below) { done }
+        (0, signature) -> big.load
+        (0, 0, inside[e.from..e.to]) -> big.raise
+        +words = 0 -> big.bytes
+        words[words.length - k..] -> made[0..k]
+        ? how >> 8 != 8 {
+            // 0 1 FF FF ... FF 0, which hash it is, and the hash
+            (message, "", "") -> digest
+            +rest = k - wide
+            ? made[0] != 0 or made[1] != 1 or made[rest - 20] != 0 { done }
+            *i : 2..rest - 20 { ? made[i] != 0xFF { done } }
+            *i : 19 {
+                +want = info[i]
+                ? i == 1 { 17 + wide -> u8 -> want }
+                ? i == 14 { (wide == 32 ? 1 ! wide == 48 ? 2 ! 3) -> u8 -> want }
+                ? i == 18 { wide -> u8 -> want }
+                ? made[rest - 19 + i] != want { done }
+            }
+            made[rest..k] == hash[0..wide] -> yes
+            done
+        }
+        +full = k - wide - 1
+        ? made[k - 1] != 0xBC or made[0] > 0x7F or inside[n.from] == 0 and inside[n.from + 1] < 0x80 { done }
+        +h:u8[64] = 0
+        made[full..k - 1] -> h[0..wide]
+        +four:u8[4] = 0
+        *i : (full + wide - 1) / wide {
+            i -> u8 -> four[3]
+            (h[0..wide], four[0..], "") -> digest
+            *j : wide { ? i * wide + j < full { made[i * wide + j] ^ hash[j] -> made[i * wide + j] } }
+        }
+        made[0] & 0x7F -> made[0]
+        +salt = full - wide
+        *i : salt - 1 { ? made[i] != 0 { done } }
+        ? made[salt - 1] != 1 { done }
+        (message, "", "") -> digest
+        +inner:u8[64] = 0
+        hash[0..wide] -> inner[0..wide]
+        +eight:u8[8] = 0
+        (eight[0..], inner[0..wide], made[salt..full]) -> digest
+        hash[0..wide] == h[0..wide] -> yes
+    }
+}
+
+// Where everything is in a certificate
+Cert = (body_from:u64, body_to:u64, how:u64, sign_from:u64, sign_to:u64, by_from:u64, by_to:u64, who_from:u64, who_to:u64, key_from:u64, key_to:u64,
+    since:u64, until:u64, signs:bool, names_from:u64, names_to:u64, serves:bool, strange:bool)
+
+read_cert <- t:text -> all_of:Cert {
+    +c:Cert = 0
+    true -> c.serves
+    +all = (t, 0, 0x30) -> piece_of
+    +body = (t, all.from, 0x30) -> piece_of
+    all.from -> c.body_from
+    body.to -> c.body_to
+    +how = (t, body.to, 0x30) -> piece_of
+    +kind = (t, how.from, 6) -> piece_of
+    +o = t[kind.from..kind.to]
+    ? o.length == 9 and o[0..8] == oid_rsa_with[0..] and o[8] >= 11 and o[8] <= 13 { (o[8] - 7 -> u64) << 8 | 1 -> c.how }
+    ? o.length == 8 and o[0..7] == oid_ec_with[0..] and o[7] >= 2 and o[7] <= 4 { (o[7] + 2 -> u64) << 8 | 3 -> c.how }
+    +sign = (t, how.to, 3) -> piece_of
+    // Nothing may stand behind it or be left over, because nobody signed that
+    ? sign.to == sign.from or t[sign.from] != 0 or sign.to != all.to or all.to != t.length { fail "this certificate is broken" }
+    sign.from + 1 -> c.sign_from
+    sign.to -> c.sign_to
+    +p = (t, body.from) -> piece
+    // The version is not always there
+    ? p.kind == 0xA0 { (t, p.to) -> piece -> p }
+    +inner = (t, p.to, 0x30) -> piece_of
+    ? t[p.to..inner.to] != t[body.to..how.to] { fail "this certificate is broken" }
+    +by = (t, inner.to, 0x30) -> piece_of
+    inner.to -> c.by_from
+    by.to -> c.by_to
+    +time = (t, by.to, 0x30) -> piece_of
+    +a = (t, time.from) -> piece
+    +b = (t, a.to) -> piece
+    (t[a.from..a.to], a.kind) -> moment -> c.since
+    (t[b.from..b.to], b.kind) -> moment -> c.until
+    +who = (t, time.to, 0x30) -> piece_of
+    time.to -> c.who_from
+    who.to -> c.who_to
+    +key = (t, who.to, 0x30) -> piece_of
+    who.to -> c.key_from
+    key.to -> c.key_to
+    +at = key.to
+    * at < body.to {
+        (t, at) -> piece -> p
+        p.to -> at
+        ? p.kind != 0xA3 { next }
+        +list = (t, p.from, 0x30) -> piece_of
+        +k = list.from
+        * k < list.to {
+            +one = (t, k, 0x30) -> piece_of
+            one.to -> k
+            +id = (t, one.from, 6) -> piece_of
+            +v = (t, id.to) -> piece
+            +must_know = false
+            ? v.kind == 1 {
+                t[v.from] != 0 -> must_know
+                (t, v.to) -> piece -> v
+            }
+            ? v.kind != 4 { fail "this certificate is broken" }
+            +n:u64 = id.to - id.from == 3 and t[id.from] == 0x55 and t[id.from + 1] == 0x1D ? t[id.from + 2] ! 0
+            ? n == 19 {
+                +rule = (t, v.from, 0x30) -> piece_of
+                ? rule.from < rule.to { t[rule.from] == 1 and t[rule.from + 1] == 1 and t[rule.from + 2] != 0 -> c.signs }
+            }
+            ! ? n == 15 { }
+            ! ? n == 32 { }
+            ! ? n == 17 {
+                +names = (t, v.from, 0x30) -> piece_of
+                names.from -> c.names_from
+                names.to -> c.names_to
+            }
+            ! ? n == 37 {
+                +uses = (t, v.from, 0x30) -> piece_of
+                false -> c.serves
+                +u = uses.from
+                * u < uses.to {
+                    +use_for = (t, u, 6) -> piece_of
+                    +x = t[use_for.from..use_for.to]
+                    ? x == oid_server[0..] or x == oid_any_use[0..] { true -> c.serves }
+                    use_for.to -> u
+                }
+            }
+            ! ? must_know { true -> c.strange }
+        }
+    }
+    c -> all_of
+}
+
+// +t = Trust(linux), then (certificates, "example.com", linux.clock.unix) -> t.check fails when something is wrong
+#Trust(linux) {
+    +signatures = Signatures()
+    +all:u8[2000000] = 0
+    +size:u64 = 0
+    +one:u8[16384] = 0
+    +asked = false
+
+    try_file <- path:text {
+        ? path.length > 500 { done }
+        +name:u8[512] = 0
+        path -> name[0..path.length]
+        +fd = (2, name[0..], 0x80000) -> linux.call
+        ? fd < 0 { done }
+        * size < 2000000 {
+            +n = (0, fd, all[size..], 2000000 - size) -> linux.call
+            ? n <= 0 { leave }
+            size + (n -> u64) -> size
+        }
+        +r = (3, fd) -> linux.call
+    }
+    ready <- {
+        ? asked { done }
+        true -> asked
+        (linux.env["SSL_CERT_FILE"] ! "") -> try_file
+        ? size == 0 { "/etc/ssl/certs/ca-certificates.crt" -> try_file }
+        ? size == 0 { "/etc/pki/tls/certs/ca-bundle.crt" -> try_file }
+        ? size == 0 { "/etc/ssl/ca-bundle.pem" -> try_file }
+        ? size == 0 { "/etc/ssl/cert.pem" -> try_file }
+        ? size == 0 { fail "this system has no list of certificates it trusts" }
+    }
+    // Whether somebody the system trusts signed this one
+    known <- (t:text, c:Cert, now:u64) -> yes:bool {
+        false -> yes
+        +at = 0
+        * at < size {
+            // Certificates stand between two lines with dashes
+            +end = at
+            * end < size and all[end] != '\n' { end + 1 -> end }
+            +line = all[at..end]
+            end + 1 -> at
+            ? line.length < 27 or line[0..27] != "-----BEGIN CERTIFICATE-----" { next }
+            +n = 0
+            +bits:u32 = 0
+            +have:u32 = 0
+            * at < size and all[at] != '-' {
+                +b = all[at]
+                at + 1 -> at
+                +v:u32 = b >= 'A' and b <= 'Z' ? b - 'A' ! b >= 'a' and b <= 'z' ? b - 71 ! b >= '0' and b <= '9' ? b + 4 ! b == '+' ? 62 ! b == '/' ? 63 ! 64
+                ? v == 64 { next }
+                bits << 6 | v -> bits
+                have + 6 -> have
+                ? have >= 8 {
+                    have - 8 -> have
+                    ? n < 16384 { bits >> have & 255 -> u8 -> one[n] }
+                    n + 1 -> n
+                }
+            }
+            ? n > 16384 { next }
+            +root = one[0..n] -> read_cert ! { next }
+            ? one[root.who_from..root.who_to] != t[c.by_from..c.by_to] or now < root.since or now > root.until { next }
+            ? ((one[root.key_from..root.key_to], c.how, t[c.body_from..c.body_to], t[c.sign_from..c.sign_to]) -> signatures.real ! false) {
+                true -> yes
+                done
+            }
+        }
+    }
+    named <- (t:text, c:Cert, host:text) -> yes:bool {
+        false -> yes
+        +numbers = host -> is_address
+        +at = c.names_from
+        * at < c.names_to {
+            +p = (t, at) -> piece
+            p.to -> at
+            +n = t[p.from..p.to]
+            ? p.kind == 0x82 and not numbers and ((n, host) -> fits) { true -> yes }
+            ? p.kind == 0x87 and numbers and n.length == 4 {
+                +written = "\(n[0]).\(n[1]).\(n[2]).\(n[3])"
+                ? written == host { true -> yes }
+            }
+        }
+    }
+    // The certificates like they come in TLS 1.3: three bytes for the size, the certificate, and notes about it
+    check <- (list:text, host:text, now:u64) {
+        -> ready
+        +from:u64[10] = 0
+        +to:u64[10] = 0
+        +count = 0
+        +at = 0
+        * at < list.length and count < 10 {
+            ? at + 3 > list.length { fail "this certificate is broken" }
+            +n = (list[at] -> u64) << 16 | (list[at + 1] -> u64) << 8 | list[at + 2]
+            ? at + 5 + n > list.length { fail "this certificate is broken" }
+            at + 3 -> from[count]
+            at + 3 + n -> to[count]
+            at + 3 + n + 2 + ((list[at + 3 + n] -> u64) << 8 | list[at + 4 + n]) -> at
+            count + 1 -> count
+        }
+        ? count == 0 { fail "the server shows no certificate" }
+        +t:text = list[from[0]..to[0]]
+        +c:Cert = t -> read_cert
+        ? now < c.since { fail "the certificate of the server is not valid yet, or the clock here is wrong" }
+        ? now > c.until { fail "the certificate of the server has run out" }
+        ? not c.serves or c.strange { fail "this certificate is not for servers" }
+        ? not ((t, c, host) -> named) { fail "this certificate belongs to somebody else, not to \(host)" }
+        +used:bool[10] = false
+        *steps : 8 {
+            ? (t, c, now) -> known { done }
+            +found = false
+            *i : 1..count {
+                ? found or used[i] { next }
+                +above = list[from[i]..to[i]]
+                +a = above -> read_cert ! { next }
+                ? above[a.who_from..a.who_to] != t[c.by_from..c.by_to] or not a.signs or a.strange or now < a.since or now > a.until { next }
+                ? not ((above[a.key_from..a.key_to], c.how, t[c.body_from..c.body_to], t[c.sign_from..c.sign_to]) -> signatures.real ! false) { next }
+                true -> used[i]
+                true -> found
+                list[from[i]..to[i]] -> t
+                t -> read_cert -> c
+            }
+            ? not found { fail "nobody this system trusts has signed the certificate of the server" }
+        }
+        fail "nobody this system trusts has signed the certificate of the server"
+    }
+}
+
+// Whether this is 1.2.3.4 and not a name
+is_address <- host:text -> yes:bool {
+    host.length > 0 -> yes
+    *b : host { ? (b < '0' or b > '9') and b != '.' { false -> yes } }
+}
+
+test "names" {
+    must ("example.com", "Example.COM") -> fits
+    must ("*.example.com", "www.example.com") -> fits
+    must not (("*.example.com", "example.com") -> fits)
+    must not (("*.example.com", "a.b.example.com") -> fits)
+    must not (("*.example.com", ".example.com") -> fits)
+}
+
+test "times" {
+    must (("251230140509Z", 0x17) -> moment) == 1767103509
+    must (("20240301000000Z", 0x18) -> moment) == 1709251200
+    must (("19700101000000Z", 0x18) -> moment) == 0
+    must (("491231235959Z", 0x17) -> moment) == 2524607999
+}
