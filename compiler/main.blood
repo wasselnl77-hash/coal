@@ -8,6 +8,7 @@ coal open FILE              boot a kernel in a window you can type in
 coal test FILE              run the tests in it
 coal build FILE [-o OUT]    make a Linux program or a kernel; --any: for every 64-bit PC, not just this one
 coal image FILE [-o OUT]    make a disk image with the kernel for a USB stick; --with DIR puts files on it
+                            both take --clang for Clang's slower and more thorough work, or --own for Coal's
 coal check FILE             only look for mistakes
 coal fmt FILE...            tidy up the indentation
 coal new NAME [KIND]        start a new project in a folder; kinds are window and kernel
@@ -87,10 +88,22 @@ fn tool(argv: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std
     // `argv_command` throws standard output away unless told otherwise.
     cmd.stdout = .Capture
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => fail ToolFailed { tool: name, text: "it is not installed, Coal needs Clang 19 (clang, ld.lld, llvm-readobj, llvm-objcopy) and QEMU for kernels\n" },
+        std.sys.IoError { .. } => fail ToolFailed { tool: name, text: "it is not installed. Kernels need QEMU to run, and --clang needs Clang 19 (clang, ld.lld, llvm-readobj)\n" },
     }
     if !(out.status is .Code(0)) { fail ToolFailed { tool: name, text: "${out.stdout}${out.stderr}" } }
     out.stdout.clone()
+}
+
+/// Whether Clang and what belongs to it are here.
+fn has_clang() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let own = std.path.join(home()?, "toolchain/bin")
+    let path = std.sys.Env.var("PATH") ?? ""
+    for name in ["clang", "ld.lld", "llvm-readobj"] {
+        let found = std.sys.Fs.exists("$own/$name")?
+        for dir in path.split(":") { if !found && dir != "" { found = std.sys.Fs.exists("$dir/$name")? } }
+        if !found { return false }
+    }
+    true
 }
 
 /// Checks every `$stack` limit of the object file at `obj`.
@@ -343,7 +356,7 @@ fn start_project(name: str, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     0
 }
 
-fn work(args: Vec<str>, wish: bool, mut sources: Vec<Source>) -> u8
+fn work(args: Vec<str>, wish: str, clang: bool, mut sources: Vec<Source>) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ToolFailed, Bad } {
     let verb = args[0].clone()
     let file = args[1].clone()
@@ -369,7 +382,9 @@ fn work(args: Vec<str>, wish: bool, mut sources: Vec<Source>) -> u8
     if verb == "image" { out = "$base.img" }
     let with: Option<str> = .None
     let any = false
-    let own = wish
+    // Clang takes longer and makes faster programs, so it is for the ones that stay.
+    let own = !clang || (verb != "build" && verb != "image")
+    if wish != "" { own = wish != "0" }
     if verb == "build" || verb == "image" || verb == "test" {
         let i: u64 = 2
         while i < args.len() {
@@ -377,7 +392,8 @@ fn work(args: Vec<str>, wish: bool, mut sources: Vec<Source>) -> u8
             if args[i] == "-o" && more { out = args[i + 1].clone() }
             else if args[i] == "--with" && more && verb == "image" { with = .Some(args[i + 1].clone()) }
             else if args[i] == "--any" && verb == "build" { any = true; i -= 1 }
-            else if args[i] == "--own" && verb != "image" { own = true; i -= 1 }
+            else if args[i] == "--own" { own = true; i -= 1 }
+            else if args[i] == "--clang" { own = false; i -= 1 }
             else { fail Bad { pos: 0, msg: "I don't know what ${args[i]} means here" } }
             i += 2
         }
@@ -452,7 +468,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         return 2
     }
     let sources: Vec<Source> = []
-    work(args, (std.sys.Env.var("COAL_OWN") ?? "") != "", mut sources) catch {
+    let clang = has_clang() catch { std.sys.IoError { .. } => false }
+    work(args, std.sys.Env.var("COAL_OWN") ?? "", clang, mut sources) catch {
         Bad { pos, msg, more } => {
             std.sys.Stdio.eprintln(if sources.len() == 0 { msg } else { explain(sources, Bad { pos, msg, more }).trim_end() })
             1

@@ -34,6 +34,8 @@ with tempfile.TemporaryDirectory() as d:
             (d/"x.ll").write_text(r.stdout)
             c = subprocess.run(["clang", "-O1", "-Wno-override-module", "-c", d/"x.ll", "-o", d/"x.o"], capture_output=True, text=True)
             built += 1
+            own = subprocess.run([root/"compiler/coal", "build", p, "--own", "-o", d/"x.own"], capture_output=True, text=True, timeout=60, errors="replace")
+            if own.returncode and "bytes of stack" not in own.stderr and "wants more than" not in own.stderr: print(f"round {n}: no machine code for {f.name}: {own.returncode} {own.stderr[:300]}"); (root/f"tests/found_{seed}_{n}.coal").write_text(text); bad += 1
             if c.returncode: print(f"round {n}: broken code from {f.name}: {c.stderr[:300]}"); (root/f"tests/found_{seed}_{n}.coal").write_text(text); bad += 1
         elif r.returncode not in (0, 1) or (r.returncode == 1 and not re.search(r"\.coal:\d+:\d+: ", r.stderr)):
             print(f"round {n}: crash on {f.name}: {r.returncode} {r.stderr[:400]}"); (root/f"tests/found_{seed}_{n}.coal").write_text(text); bad += 1

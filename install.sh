@@ -28,14 +28,15 @@ install -m 755 "$here/compiler/coal" "$to/bin/coal"
 install -m 644 "$here"/lib/*.coal "$to/lib/"
 install -D -m 644 "$here/lib/font/LICENSE.txt" "$to/lib/font/LICENSE.txt"
 ln -sfn "$to/bin/coal" "$prefix/bin/coal"
-for tool in clang ld.lld llvm-readobj llvm-objcopy; do
+for tool in clang ld.lld llvm-readobj; do
     found=
     for place in "$here/toolchain/bin/$tool" "/usr/lib/llvm-19/bin/$tool" "$(command -v $tool-19 || true)" "$(command -v $tool || true)"; do
         [ -n "$place" ] && [ -x "$place" ] && { found=$place; break; }
     done
     if [ -n "$found" ]; then ln -sfn "$found" "$to/toolchain/bin/$tool"
-    else echo "missing: $tool (it comes with LLVM/Clang 19), Coal can check programs but not build them"; fi
+    else missing="${missing:-} $tool"; fi
 done
+[ -z "${missing:-}" ] || echo "Clang 19 is not here, so Coal makes the machine code itself. That works for everything, only some programs get slower."
 command -v qemu-system-x86_64 > /dev/null || echo "missing: qemu-system-x86_64, only needed to run kernels"
 if [ -n "$editor" ]; then
     for dir in "$HOME/.vscode-oss" "$HOME/.vscode" "$HOME/.var/app/com.vscodium.codium/data/codium" "$HOME/.var/app/com.visualstudio.code/data/vscode"; do

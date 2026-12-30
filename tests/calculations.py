@@ -25,7 +25,10 @@ for n in range(many):
     e, want = make(t, names, rnd.randint(1, 4)); to = rnd.choice(["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"])
     # The door keeps the values away from the compiler, so this checks the machine code as well as the folding.
     lines.append(f"#C{n} <- (" + ", ".join(f"{k}:{t}" for k in names) + f") {{\n    +r:{t} = {e}\n    ? r != {want} {{ fail \"{n}\" }}\n    +c = r -> {to}\n    ? c != {wrap(want, to)} {{ fail \"{n} as {to}\" }}\n}}")
-    lines.append(f'test "{n}: {t} {e} = {want}" {{\n    +c = C{n}()\n    (' + ", ".join(map(str, names.values())) + f") -> c\n}}"); checks += 1
+    # Half of the values come out of memory, so that they are no secret to one of the two code generators, and one to the other.
+    given = [str(v) for v in names.values()]
+    if n % 2: lines.append(f"t{n}:{t} = [{', '.join(given)}]"); given = [f"t{n}[{k}]" for k in range(4)]
+    lines.append(f'test "{n}: {t} {e} = {want}" {{\n    +c = C{n}()\n    (' + ", ".join(given) + f") -> c\n}}"); checks += 1
 with tempfile.TemporaryDirectory() as d:
     f = pathlib.Path(d)/"numbers.coal"; f.write_text("\n".join(lines)+"\n")
     r = subprocess.run([root/"compiler/coal", "test", f], capture_output=True, text=True); good = r.stdout.count("ok   ")
