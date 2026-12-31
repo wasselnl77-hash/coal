@@ -1,0 +1,362 @@
+/// Code from others: `coal get github.com/somebody/thing` puts the Coal files of a git repository into `packages/thing`
+/// and writes down in `coal.lock` where they came from, which commit it was and a SHA-256 sum over all of them.
+///
+/// Nothing of a package is ever run while it is fetched, only `.coal` files, README and LICENSE are kept, and whoever
+/// builds a program with a package that is not what the lock says is told so.
+namespace coal
+
+/// One line of `coal.lock`.
+pub struct Package {
+    pub name: str
+    pub source: str
+    /// A tag, a branch or a commit, `-` for whatever is newest.
+    pub version: str
+    pub commit: str
+    pub sum: str
+}
+
+const LOCK_HEAD: str = "# Written by coal get: name, source, version, commit and the SHA-256 sum of its files\n"
+
+pub fn read_lock(text: str) -> Vec<Package> fails { Bad } {
+    let out: Vec<Package> = []
+    for line in text.split("\n") {
+        if line.trim() == "" || line.starts_with("#") { continue }
+        let w: Vec<str> = []
+        for part in line.split(" ") { if part != "" { w.push(part.clone()) } }
+        if w.len() != 5 || !good_name(w[0]) || !good_source(w[1]) || !good_version(w[2]) || !is_hex(w[3], 40) || !is_hex(w[4], 64) {
+            fail Bad { pos: 0, msg: "coal.lock is damaged in the line: $line" }
+        }
+        out.push(Package { name: w[0].clone(), source: w[1].clone(), version: w[2].clone(), commit: w[3].clone(), sum: w[4].clone() })
+    }
+    out
+}
+
+pub fn write_lock(all: Vec<Package>) -> str {
+    let out = LOCK_HEAD.clone()
+    for p in all { out.push("${p.name} ${p.source} ${p.version} ${p.commit} ${p.sum}\n") }
+    out
+}
+
+fn is_hex(t: str, long: u64) -> bool {
+    for i in 0..t.len() { let c = t.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    t.len() == long
+}
+
+/// What an import can say.
+pub fn good_name(t: str) -> bool {
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !((c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')) { return false }
+    }
+    t.len() > 0 && t.len() <= 60
+}
+
+fn plain_way(t: str) -> bool {
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '/') { return false }
+    }
+    t.len() > 0 && !t.starts_with("-") && !t.contains("..")
+}
+
+/// `host.name/some/path`, or a folder on this computer that starts with `/`. Nothing git could take for something else.
+pub fn good_source(t: str) -> bool { plain_way(t) && t.contains("/") && !t.contains("//") && !t.ends_with("/") }
+pub fn good_version(t: str) -> bool { t == "-" || plain_way(t) }
+
+/// What a package is called when nobody says: the last part of its source, without `coal-` in front and `.coal` or `-coal` behind.
+pub fn usual_name(source: str) -> str {
+    let parts = source.split("/")
+    let t = parts[parts.len() - 1].clone()
+    if t.ends_with(".git") { t = t[0..t.len() - 4].clone() }
+    for tail in [".coal", "-coal"] { if t.ends_with(tail) { t = t[0..t.len() - tail.len()].clone() } }
+    if t.starts_with("coal-") { t = t[5..t.len()].clone() }
+    let out = ""
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c >= 'A' && c <= 'Z' { out.push(LOWER[(c - 'A').to_u64()]) } else if c == '-' || c == '.' { out.push("_") } else { out.push(t[i..i + 1]) }
+    }
+    out
+}
+
+const LOWER: [str; 26] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"]
+
+/// The folder with `coal.lock` that a program belongs to: its own or one above it.
+pub fn root_of(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = std.path.parent(path) ?? "."
+    if here == "" { here = "." }
+    for _ in 0..12u64 {
+        if std.sys.Fs.exists(std.path.join(here, "coal.lock"))? {
+            let clean = straight(here)
+            return .Some(if clean == "" { "." } else { clean })
+        }
+        if here == "/" { return .None }
+        here = if here.starts_with("/") { std.path.parent(here) ?? "/" } else { straight("$here/..") }
+        if here == "" { here = "." }
+    }
+    .None
+}
+
+/// All files of a package, in an order that is the same everywhere.
+fn files_in(root: str, inside: str, mut out: Vec<str>, deep: u64) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    if deep > 8 || out.len() > 5000 { fail Bad { pos: 0, msg: "this package has too many files" } }
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(if inside == "" { root.clone() } else { "$root/$inside" })?
+    for e in entries {
+        if e.name.starts_with(".") || (e.kind is .Dir && e.name == "packages") { continue }
+        // A link could lead anywhere, so it does not belong to a package.
+        if e.kind is .Dir | .File { names.push(e.name.clone()) }
+    }
+    for i in 1..names.len() {
+        let k = i
+        while k > 0 && names[k] < names[k - 1] { let t = names[k].clone(); names[k] = names[k - 1].clone(); names[k - 1] = t; k -= 1 }
+    }
+    for n in names {
+        let path = if inside == "" { n.clone() } else { "$inside/$n" }
+        let folder = false
+        for e in entries { if e.name == n && e.kind is .Dir { folder = true } }
+        if folder { files_in(root, path, mut out, deep + 1)? }
+        else if n.ends_with(".coal") || (deep == 0 && (n.starts_with("README") || n.starts_with("LICENSE") || n.starts_with("COPYING") || n == "coal.lock")) { out.push(path) }
+    }
+}
+
+fn sum_of(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let files: Vec<str> = []
+    files_in(root, "", mut files, 0)?
+    let all: Vec<u8> = []
+    for f in files {
+        let bytes = std.sys.Fs.read("$root/$f")?
+        // The name and the length first, so that nothing can move from one file into the next.
+        let head = "$f ${bytes.len()}\n"
+        for i in 0..head.len() { all.push(head.byte(i)) }
+        for b in bytes { all.push(b) }
+    }
+    sha256(all)
+}
+
+/// Whether the packages of this folder still are what the lock says.
+pub fn check_package(root: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    for p in read_lock(std.sys.Fs.read_text("$root/coal.lock") catch { Malformed { .. } => fail Bad { pos: 0, msg: "coal.lock is damaged" }, std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind } })? {
+        if p.name != name { continue }
+        if !std.sys.Fs.exists("$root/packages/$name")? { fail Bad { pos: 0, msg: "the package $name is not here yet, this brings it: coal get" } }
+        if sum_of("$root/packages/$name")? != p.sum { fail Bad { pos: 0, msg: "packages/$name was changed, it is not what coal.lock says. This brings the right one back: coal get" } }
+    }
+}
+
+const GIT: [str; 12] = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "advice.detachedHead=false", "-c"]
+
+fn git(folder: str, more: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed } {
+    let argv: Vec<str> = []
+    for g in GIT { argv.push(g.clone()) }
+    for g in ["submodule.recurse=false", "-C", folder.clone()] { argv.push(g.clone()) }
+    for m in more { argv.push(m.clone()) }
+    tool(argv)?
+}
+
+/// Fetches one package into `packages/NAME.new` and answers its commit and its sum. The old one stays until all is well.
+fn fetch(root: str, name: str, source: str, version: str, commit: str) -> (str, str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ToolFailed, Bad } {
+    let new = "$root/packages/$name.new"
+    let work = "$root/packages/$name.git"
+    for old in [new.clone(), work.clone()] { if std.sys.Fs.exists(old)? { std.sys.Fs.remove_tree(old)? } }
+    std.sys.Fs.make_dir_all(work)?
+    std.sys.Fs.make_dir_all(new)?
+    let from = if source.starts_with("/") { source.clone() } else { "https://$source" }
+    let _ = git(work, ["init", "-q", "--template="])?
+    // Some servers only give away what has a name, so then everything is fetched and the commit is looked up in there.
+    let wanted = if commit != "" { commit.clone() } else if version == "-" { "HEAD" } else { version.clone() }
+    let got = try { let _ = git(work, ["fetch", "-q", "--no-tags", "--depth", "1", from.clone(), wanted.clone()])?; true } catch { _ => false }
+    if !got {
+        let _ = git(work, ["fetch", "-q", from.clone(), "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"])?
+        let found = false
+        for guess in [wanted.clone(), "refs/tags/$wanted", "refs/remotes/origin/$wanted"] {
+            if found { continue }
+            found = try { let _ = git(work, ["update-ref", "FETCH_HEAD", "$guess^{commit}"])?; true } catch { _ => false }
+        }
+        if !found { fail Bad { pos: 0, msg: "$source has no $wanted" } }
+    }
+    let at = git(work, ["rev-parse", "FETCH_HEAD^{commit}"])?.trim()
+    if commit != "" && at != commit { fail Bad { pos: 0, msg: "$source answered with another commit than the one in coal.lock" } }
+    let _ = git(work, ["checkout", "-q", "--force", at.clone()])?
+    let files: Vec<str> = []
+    files_in(work, "", mut files, 0)?
+    let any = false
+    for f in files {
+        if f.ends_with(".coal") { any = true }
+        std.sys.Fs.make_dir_all(std.path.parent("$new/$f") ?? new)?
+        std.sys.Fs.write("$new/$f", std.sys.Fs.read("$work/$f")?)?
+    }
+    std.sys.Fs.remove_tree(work)?
+    if !any { std.sys.Fs.remove_tree(new)?; fail Bad { pos: 0, msg: "there is no .coal file in $source" } }
+    let sum = sum_of(new)?
+    (at, sum)
+}
+
+/// Puts the new files where the old ones were.
+fn settle_in(root: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = "$root/packages/$name"
+    if std.sys.Fs.exists(home)? { std.sys.Fs.remove_tree(home)? }
+    std.sys.Fs.rename("$home.new", home)?
+}
+
+fn lock_in(root: str) -> Vec<Package> needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    if !std.sys.Fs.exists("$root/coal.lock")? { return [] }
+    read_lock(std.sys.Fs.read_text("$root/coal.lock") catch { Malformed { .. } => fail Bad { pos: 0, msg: "coal.lock is damaged" }, std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind } })?
+}
+
+/// `coal get`: everything the lock says and that is not here. `coal get SOURCE[@VERSION] [NAME]`: one more, or a newer one.
+pub fn get_packages(args: Vec<str>, lib: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ToolFailed, Bad } {
+    let root = root_of("./x")? ?? "."
+    let all = lock_in(root)?
+    if args.len() == 1 {
+        for p in all {
+            let there = try { std.sys.Fs.exists("$root/packages/${p.name}")? && sum_of("$root/packages/${p.name}")? == p.sum } catch { _ => false }
+            if there { continue }
+            let (_, sum) = fetch(root, p.name, p.source, p.version, p.commit)?
+            if sum != p.sum {
+                std.sys.Fs.remove_tree("$root/packages/${p.name}.new")?
+                fail Bad { pos: 0, msg: "${p.source} is not what coal.lock says, so it was not taken" }
+            }
+            settle_in(root, p.name)?
+            std.sys.Stdio.eprintln("got ${p.name}")
+        }
+        if all.len() == 0 { std.sys.Stdio.eprintln("there is no coal.lock here, a first package makes one: coal get github.com/somebody/thing") }
+        return if all.len() == 0 { 1 } else { 0 }
+    }
+    let queue: Vec<(str, str, str, str)> = []
+    let (source, version) = apart(args[1])
+    queue.push((source, version, if args.len() > 2 { args[2].clone() } else { "" }, ""))
+    let k: u64 = 0
+    while k < queue.len() {
+        let (src, ver, wish, for_whom) = queue[k].clone()
+        k += 1
+        if !good_source(src) || !good_version(ver) { fail Bad { pos: 0, msg: "$src is not a source, they look like github.com/somebody/thing or github.com/somebody/thing@v1.2" } }
+        let name = if wish != "" { wish.clone() } else { usual_name(src) }
+        if !good_name(name) { fail Bad { pos: 0, msg: "$name cannot be the name of a package, say another one behind it with small letters: coal get $src NAME" } }
+        if std.sys.Fs.exists("$lib/$name.coal")? { fail Bad { pos: 0, msg: "$name already is a module of the library, say another name behind it: coal get $src NAME" } }
+        let at = all.len()
+        for i in 0..all.len() { if all[i].name == name { at = i } }
+        if at < all.len() && all[at].source != src { fail Bad { pos: 0, msg: "$name already comes from ${all[at].source}${if for_whom != "" { ", and $for_whom wants it from $src" } else { ", say another name behind it: coal get $src NAME" }}" } }
+        // What another package needs is fine if it is here in any version.
+        if for_whom != "" && at < all.len() { continue }
+        let (commit, sum) = fetch(root, name, src, ver, "")?
+        settle_in(root, name)?
+        let p = Package { name: name.clone(), source: src.clone(), version: ver.clone(), commit: commit.clone(), sum }
+        if at < all.len() { all[at] = p } else { all.push(p) }
+        std.sys.write_text("$root/coal.lock", write_lock(all))?
+        std.sys.Stdio.eprintln("got $name, commit ${commit[0..10]}")
+        if for_whom == "" { offer("$root/packages/$name", name)? }
+        for more in lock_in("$root/packages/$name")? { queue.push((more.source.clone(), if more.version == "-" { more.commit.clone() } else { more.version.clone() }, more.name.clone(), name.clone())) }
+    }
+    0
+}
+
+/// `github.com/a/b@v1` is a source and a version.
+fn apart(t: str) -> (str, str) {
+    let clean = t.clone()
+    for front in ["https://", "http://"] { if clean.starts_with(front) { clean = clean[front.len()..clean.len()].clone() } }
+    let parts = clean.split("@")
+    let source = parts[0].clone()
+    while source.ends_with("/") { source = source[0..source.len() - 1].clone() }
+    (source, if parts.len() > 1 { parts[1].clone() } else { "-" })
+}
+
+/// Says what can be imported from a package.
+fn offer(folder: str, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Bad } {
+    let files: Vec<str> = []
+    files_in(folder, "", mut files, 0)?
+    let said: u64 = 0
+    for f in files {
+        if !f.ends_with(".coal") || said == 12 { continue }
+        let text = std.sys.Fs.read_text("$folder/$f") catch { _ => continue }
+        let names = names_in(text)
+        if names.len() == 0 { continue }
+        let module = f[0..f.len() - 5].clone()
+        std.sys.Stdio.eprintln("    <- ${if module == name { name.clone() } else { "$name/$module" }} { ${std.text.join(names, ", ")} }")
+        said += 1
+    }
+}
+
+fn names_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let a = parse(text, 0) catch { Bad { .. } => return out }
+    for b in a.blueprints { if b.name != "Main" && b.name != "Kernel" { out.push(b.name.clone()) } }
+    for r in a.records { out.push(r.name.clone()) }
+    for c in a.calcs { out.push(c.name.clone()) }
+    while out.len() > 8 { let _ = out.pop() ?? "" }
+    out
+}
+
+/// `coal drop NAME`
+pub fn drop_package(name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Bad } {
+    let root = root_of("./x")? ?? "."
+    let rest: Vec<Package> = []
+    let found = false
+    for p in lock_in(root)? { if p.name == name { found = true } else { rest.push(p.clone()) } }
+    if !found { fail Bad { pos: 0, msg: "there is no package called $name in coal.lock" } }
+    // The name comes from the lock, so it is a plain one inside of `packages`.
+    if std.sys.Fs.exists("$root/packages/$name")? { std.sys.Fs.remove_tree("$root/packages/$name")? }
+    std.sys.write_text("$root/coal.lock", write_lock(rest))?
+    std.sys.Stdio.eprintln("dropped $name")
+    0
+}
+
+const ROUND: [u64; 64] = [
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2]
+
+fn turn(x: u64, n: u64) -> u64 { ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF }
+
+pub fn sha256(data: Vec<u8>) -> str {
+    let h: Vec<u64> = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19]
+    let all = data.clone()
+    all.push(0x80)
+    while all.len() % 64 != 56 { all.push(0) }
+    let bits = data.len() * 8
+    for i in 0..8u64 { all.push(((bits >> (56 - i * 8)) & 255).to_u8()) }
+    let w: Vec<u64> = []
+    for _ in 0..64u64 { w.push(0) }
+    let at: u64 = 0
+    while at < all.len() {
+        for i in 0..16u64 { w[i] = (all[at + i * 4].to_u64() << 24) | (all[at + i * 4 + 1].to_u64() << 16) | (all[at + i * 4 + 2].to_u64() << 8) | all[at + i * 4 + 3].to_u64() }
+        for i in 16..64u64 {
+            let a = turn(w[i - 15], 7) ^ turn(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            let b = turn(w[i - 2], 17) ^ turn(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = (w[i - 16] + a + w[i - 7] + b) & 0xFFFFFFFF
+        }
+        let v = h.clone()
+        for i in 0..64u64 {
+            let s1 = turn(v[4], 6) ^ turn(v[4], 11) ^ turn(v[4], 25)
+            let ch = (v[4] & v[5]) ^ ((v[4] ^ 0xFFFFFFFF) & v[6])
+            let t1 = (v[7] + s1 + ch + ROUND[i] + w[i]) & 0xFFFFFFFF
+            let s0 = turn(v[0], 2) ^ turn(v[0], 13) ^ turn(v[0], 22)
+            let t2 = (s0 + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]))) & 0xFFFFFFFF
+            v[7] = v[6]; v[6] = v[5]; v[5] = v[4]; v[4] = (v[3] + t1) & 0xFFFFFFFF
+            v[3] = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = (t1 + t2) & 0xFFFFFFFF
+        }
+        for i in 0..8u64 { h[i] = (h[i] + v[i]) & 0xFFFFFFFF }
+        at += 64
+    }
+    let out = ""
+    for x in h { for i in 0..8u64 { let d = (x >> (28 - i * 4)) & 15; out.push("0123456789abcdef"[d..d + 1]) } }
+    out
+}
+
+test "sums, names and the lock" {
+    let abc: Vec<u8> = ['a', 'b', 'c']
+    assert sha256(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert usual_name("github.com/a/coal-Thing") == "thing" && usual_name("x.org/fast-maps.coal") == "fast_maps"
+    assert good_source("github.com/a/b") && good_source("/home/me/thing")
+    for wrong in ["-u/x", "a/../b", "a b/c", "ext::sh/x", "a//b", "thing", ""] { assert !good_source(wrong) }
+    let p = Package { name: "thing", source: "github.com/a/thing", version: "-", commit: "0123456789012345678901234567890123456789", sum: sha256([]) }
+    let back = read_lock(write_lock([p]))?
+    assert back.len() == 1 && back[0].source == "github.com/a/thing"
+    assert (try { let _ = read_lock("../x github.com/a/b - 0 0")?; false } catch { Bad { .. } => true })
+}

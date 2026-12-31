@@ -33,7 +33,8 @@ TALK = '''<- tls { Tls }
         }
         ? t == "" { leave }
         t -> out
-        ? t[0] == '?' { "heard \\(t)" -> tls.write }
+        // Only openssl's own server asks, and it gets 30 letters. Chance can start with a ? too.
+        ? long == 30 and t[0] == '?' { "heard \\(t)" -> tls.write }
     }
     -> tls.finish
 }

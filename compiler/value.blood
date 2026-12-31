@@ -443,7 +443,7 @@ fn Cg.local_value(mut g: Cg, mut f: Fx, i: u64, pos: u64) -> Val fails { Bad } {
             }
             v
         },
-        .Array => bad(pos, "$text is ${f.scope[i].count} items, pick one like $text[0] or some like $text[0..2]")?,
+        .Array => bad(pos, "$text is ${if f.scope[i].grows { "many" } else { "${f.scope[i].count}" }} items, pick one like $text[0] or some like $text[0..2]")?,
         .Answer => {
             if !f.answered { bad<()>(pos, "$text is the answer, and not every way to here has sent one yet")? }
             let ty = f.scope[i].ty
@@ -496,9 +496,10 @@ fn Cg.field(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
         if f.find(text) is .Some(i) {
             match f.scope[i].role {
                 .Array => {
-                    if name == "length" { return lit(f.scope[i].count, false) }
+                    if name == "length" && !f.scope[i].grows { return lit(f.scope[i].count, false) }
+                    if name == "length" { return Val { ty: .Int(64), a: g.array(mut f, i).1 } }
                     if name == "address" && g.linux {
-                        let at = f.scope[i].a.clone()
+                        let at = g.array(mut f, i).0
                         return Val { ty: .Int(64), a: f.let("ptrtoint ptr $at to i64") }
                     }
                     bad<()>(pos, "an array has a length, but no $name")?
@@ -604,13 +605,19 @@ fn Cg.machine_field(mut g: Cg, mut f: Fx, ty: Ty, name: str, pos: u64) -> Val fa
         bad<()>(pos, "machine has size, clock, random, info, guest and enter, everything else is at an address: machine @ 0x3F8")?
     }
     if name == "count" { return Val { ty: .Int(64), a: f.let("load i64, ptr @coal.argc") } }
+    if name == "cores" {
+        if g.mac { bad<()>(pos, "on a Mac Coal uses one core so far")? }
+        g.calls.push((f.name.clone(), "coal.cores"))
+        return Val { ty: .Int(64), a: f.let("call i64 @coal.cores()") }
+    }
     if name == "env_count" {
         g.calls.push((f.name.clone(), "coal.vars"))
         return Val { ty: .Int(64), a: f.let("call i64 @coal.vars()") }
     }
     if name == "env" { bad<()>(pos, "pick one of the variables: linux.env[0], there are linux.env_count")? }
     if name == "args" { bad<()>(pos, "pick one of the arguments: linux.args[0], there are linux.count")? }
-    bad(pos, "linux has args, count, env, env_count, clock, random and call, files are at a number or a path: linux @ 1")?
+    if ty is .Mach { bad<()>(pos, "mach has args, count, env, env_count, clock, random, call and trap, files are at a number or a path: mach @ 1")? }
+    bad(pos, "linux has args, count, env, env_count, cores, clock, random and call, files are at a number or a path: linux @ 1")?
 }
 
 /// Bytes that lie in a row: text, or an array of u8. Start, length, whether they are ours, whether they stay.
@@ -619,7 +626,8 @@ fn Cg.row(mut g: Cg, mut f: Fx, n: u64, pos: u64) -> (str, str, bool, bool, bool
         if f.find(g.ast.nodes[n].text) is .Some(i) {
             if f.scope[i].role is .Array {
                 if f.scope[i].ty != Ty.Int(8) { bad<()>(pos, "only u8 items can be used as text")? }
-                return (f.scope[i].a.clone(), "${f.scope[i].count}", f.scope[i].depth > 0, false, false)
+                let (base, count) = g.array(mut f, i)
+                return (base, count, f.scope[i].depth > 0, false, false)
             }
         }
         if g.table_of(f, n)? is .Some(t) {
@@ -687,7 +695,7 @@ fn Cg.pick(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
         if g.ast.nodes[owner].kind is .Name {
             let name = g.ast.nodes[owner].text.clone()
             if f.find(name) is .Some(i) {
-                if f.scope[i].ty is .Linux && field == "args" {
+                if f.scope[i].ty is .Linux | .Mach && field == "args" {
                     let v = g.expr(mut f, index)?
                     let count = f.let("load i64, ptr @coal.argc")
                     let k = g.within(mut f, v, count, pos)?
@@ -696,7 +704,7 @@ fn Cg.pick(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
                     let a = f.let("extractvalue %text $got, 0")
                     return Val { ty: .Text, a, b: f.let("extractvalue %text $got, 1"), fixed: true }
                 }
-                if f.scope[i].ty is .Linux && field == "env" {
+                if f.scope[i].ty is .Linux | .Mach && field == "env" {
                     let v = g.expr(mut f, index)?
                     if v.ty is .Text {
                         let got = f.let("call %text @coal.env(ptr ${v.a}, i64 ${v.b})")
@@ -766,9 +774,9 @@ fn Cg.pick(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
 /// Address of one item of the array at `scope[array]`.
 fn Cg.item(mut g: Cg, mut f: Fx, array: u64, index: u64, pos: u64) -> str fails { Bad } {
     let v = g.expr(mut f, index)?
-    let count = f.scope[array].count
-    let i = g.within(mut f, v, "$count", pos)?
-    f.let("getelementptr inbounds [$count x ${mem_ty(f.scope[array].ty)}], ptr ${f.scope[array].a}, i64 0, i64 $i")
+    let (base, count) = g.array(mut f, array)
+    let i = g.within(mut f, v, count, pos)?
+    g.item_at(mut f, array, base, i)
 }
 
 /// The value of `n`, which is going to be a `want`: numbers that are chosen between become that right away.
@@ -964,8 +972,14 @@ fn Cg.aim(mut g: Cg, mut f: Fx, to: u64) -> Dest fails { Bad } {
             b = mb
             ptr = mp
         } else {
-            if f.scope[i].ty is .Linux && extra == "call" && how == TO_PLAIN { return .Call }
+            if f.scope[i].ty is .Linux && extra == "call" && how == TO_PLAIN {
+                if g.mac { bad<()>(pos, "this asks Linux itself, and a Mac has another kernel, so it cannot run there")? }
+                return .Call
+            }
+            if f.scope[i].ty is .Mach && how == TO_PLAIN && extra == "call" { return .Unix }
+            if f.scope[i].ty is .Mach && how == TO_PLAIN && extra == "trap" { return .Trap }
             let parts = f.scope[i].ty is .Record(_) && (f.scope[i].role is .Var | .Value | .Answer || (f.scope[i].role is .Array && how == TO_ITEM))
+            if extra == "length" && f.scope[i].grows && how == TO_PLAIN { return .Local(i) }
             if extra != "" && !parts { bad<()>(pos, "$text has nothing called $extra to send to")? }
             return .Local(i)
         }
@@ -1024,6 +1038,8 @@ fn Cg.apply(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
             g.enter(mut f, b, ptr, d, args, local, through, false, pos)?
         },
         .Call => g.linux_call(mut f, value, pos)?,
+        .Unix => g.linux_call(mut f, value, pos, 33554432)?,
+        .Trap => g.linux_call(mut f, value, pos, 16777216)?,
         .Reg(_, _, _, _) | .Row(_, _) => bad(pos, "a register gives nothing back, so nothing can be sent on")?,
         .Local(i) => {
             if f.scope[i].role is .Array { return g.read_file(mut f, value, i, to)? }
@@ -1034,7 +1050,7 @@ fn Cg.apply(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
 }
 
 /// `(number, a, b, ...) -> linux.call`: texts and arrays go as their address, the answer is what Linux says.
-fn Cg.linux_call(mut g: Cg, mut f: Fx, value: u64, pos: u64) -> Val fails { Bad } {
+fn Cg.linux_call(mut g: Cg, mut f: Fx, value: u64, pos: u64, class: u64 = 0) -> Val fails { Bad } {
     let given: Vec<u64> = [value]
     if g.ast.nodes[value].kind is .Tuple { given = g.ast.nodes[value].kids.clone() }
     if given.len() > 7 { bad<()>(pos, "Linux takes the number of the call and up to 6 things")? }
@@ -1046,7 +1062,8 @@ fn Cg.linux_call(mut g: Cg, mut f: Fx, value: u64, pos: u64) -> Val fails { Bad 
         if k < given.len() {
             // An array of any kind goes as the address of its first item.
             if g.ast.nodes[given[k]].kind is .Name && f.find(g.ast.nodes[given[k]].text) is .Some(i) && f.scope[i].role is .Array {
-                a = f.let("ptrtoint ptr ${f.scope[i].a} to i64")
+                let base = g.array(mut f, i).0
+                a = f.let("ptrtoint ptr $base to i64")
                 how.push(",${regs[k]}")
                 args.push("${if k > 0 { ", " } else { "" }}i64 $a")
                 continue
@@ -1069,15 +1086,25 @@ fn Cg.linux_call(mut g: Cg, mut f: Fx, value: u64, pos: u64) -> Val fails { Bad 
                 _ => bad(pos, "Linux takes numbers and texts, not ${g.show_ty(v.ty)}")?,
             }
         }
+        if k == 0 && class > 0 { a = f.let("add i64 $a, $class") }
         how.push(",${regs[k]}")
         args.push("${if k > 0 { ", " } else { "" }}i64 $a")
     }
-    Val { ty: .Sig(64), a: f.let("call i64 asm sideeffect \"syscall\", \"$how,~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}\"($args)") }
+    let ask = if class == 33554432 { "syscall; jnc 1f; negq %rax; 1:" } else { "syscall" }
+    Val { ty: .Sig(64), a: f.let("call i64 asm sideeffect \"$ask\", \"$how,~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}\"($args)") }
 }
 
 /// Runs door `d` of the place at `ptr`.
 fn Cg.enter(mut g: Cg, mut f: Fx, b: u64, ptr: str, d: u64, args: str, local: bool, through: str, soon: bool, pos: u64) -> Val fails { Bad } {
-    let called = g.door(b, d, soon, pos)?
+    if g.ast.blueprints[b].core && through != "" {
+        if soon && g.ast.blueprints[b].doors[d].output.is_none() {
+            let there = g.hand(b, d, pos)?
+            f.mark(through, true)
+            return g.call(mut f, there, if args == "" { "ptr $ptr" } else { "ptr $ptr, $args" }, pos)?
+        }
+        g.hold(mut f, b, ptr)
+    }
+    let called = g.door(b, d, soon && !(g.ast.blueprints[b].core && through != ""), pos)?
     let all = if args == "" { "ptr $ptr" } else { "ptr $ptr, $args" }
     // Where everything goes soon anyway, only places that can keep something back count.
     if through != "" && ((soon && (!f.soon || g.can_wait(b, 0)?)) || g.door_leaks(b, d, 0)?) { f.mark(through, true) }
@@ -1159,7 +1186,7 @@ fn Cg.failed(mut g: Cg, mut f: Fx, why: str, pos: u64) fails { Bad } {
         f.put("unreachable")
         return
     }
-    if f.shut(0) { g.calls.push((f.name.clone(), "coal.close")) }
+    g.shut(mut f, 0)
     f.fails = true
     f.put("store ptr $why, ptr %why")
     f.jump("failed")

@@ -268,7 +268,7 @@
     +terminals = Terminals(machine, ram)
     +wish = Wish()
     +card = Card(machine, ram, pci)
-    +net = Net(machine, ram, card, time)
+    +net = Net(machine, ram, card)
     +programs = Programs(machine, ram, files, fat, time, terminals, wish, net)
     +desk = Desk(machine, screen, terminals, programs, fat, time, ram)
     +power = Power(machine)

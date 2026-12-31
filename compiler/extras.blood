@@ -1,0 +1,208 @@
+/// What makes working with Coal nicer: `coal doc`, `coal watch`, `coal bench` and testing a whole folder.
+namespace coal
+
+/// A line of a file without what does not matter for reading it.
+fn is_top(line: str) -> bool { line != "" && line.byte(0) != ' ' && line.byte(0) != '}' && !line.starts_with("<-") && !line.starts_with("test ") }
+
+/// What a file offers, as its author wrote it: every name with the comment above it, and the doors of the blueprints.
+pub fn explain_file(text: str) -> str {
+    let out = ""
+    let told: Vec<str> = []
+    let inside = false
+    let first = true
+    for line in text.split("\n") {
+        let bare = line.trim()
+        if bare.starts_with("//") {
+            told.push(if line.byte(0) == ' ' { "    $bare" } else { bare.clone() })
+            continue
+        }
+        if bare == "" || (first && line.starts_with("<-")) {
+            // The words at the top of a file are about all of it.
+            if first && told.len() > 0 { for t in told { out.push("$t\n") } }
+            if told.len() > 0 || bare != "" { first = false }
+            told = []
+            continue
+        }
+        first = false
+        if is_top(line) {
+            inside = line.starts_with("#") && line.ends_with("{")
+            let head = signature(bare)
+            if !line.starts_with("#Main") && !line.starts_with("#Kernel") {
+                out.push("\n")
+                for t in told { out.push("$t\n") }
+                out.push("$head\n")
+            } else { inside = false }
+        } else if inside && line.starts_with("    ") && line.byte(4) != ' ' && is_door(bare) {
+            for t in told { out.push("$t\n") }
+            out.push("    ${signature(bare)}\n")
+        }
+        told = []
+    }
+    out
+}
+
+/// A door starts with its name and an arrow, or only with the arrow.
+fn is_door(t: str) -> bool {
+    let i: u64 = 0
+    while i < t.len() && ((t.byte(i) >= 'a' && t.byte(i) <= 'z') || t.byte(i) == '_' || (t.byte(i) >= '0' && t.byte(i) <= '9')) { i += 1 }
+    let rest = t[i..t.len()].trim()
+    (rest.starts_with("<-") || (i > 0 && rest.starts_with("->"))) && t.contains("{")
+}
+
+/// The part in front of the body.
+fn signature(t: str) -> str {
+    for i in 0..t.len() { if t.byte(i) == '{' && !(i > 0 && t.byte(i - 1) == '\\') { return if t.starts_with("#") || is_door(t) { t[0..i].trim_end() } else { t.clone() } } }
+    t.clone()
+}
+
+/// The first sentence of a file, for the list of all modules.
+pub fn first_words(text: str) -> str {
+    let all = ""
+    for line in text.split("\n") {
+        if !line.starts_with("// ") { break }
+        if all != "" { all.push(" ") }
+        all.push(line[3..line.len()])
+    }
+    for i in 1..all.len() {
+        if all.byte(i) == ' ' && (all.byte(i - 1) == '.' || all.byte(i - 1) == ':') { return all[0..i - 1].clone() }
+    }
+    all
+}
+
+pub fn show_doc(what: str, lib: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Bad } {
+    if what == "" {
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(lib)? { if e.name.ends_with(".coal") { names.push(e.name[0..e.name.len() - 5].clone()) } }
+        for i in 1..names.len() {
+            let k = i
+            while k > 0 && names[k] < names[k - 1] { let t = names[k].clone(); names[k] = names[k - 1].clone(); names[k - 1] = t; k -= 1 }
+        }
+        let out = ""
+        for n in names {
+            let gap = n.clone()
+            while gap.len() < 10 { gap.push(" ") }
+            out.push("$gap${first_words(read_file("$lib/$n.coal")?)}\n")
+        }
+        std.sys.Stdio.write_out("${out}\ncoal doc NAME says more about one of them, or about a file of yours\n")?
+        return 0
+    }
+    let path = what.clone()
+    if !std.sys.Fs.exists(path)? || !path.ends_with(".coal") {
+        let root = root_of("./x")? ?? "."
+        let own = "$root/packages/$what/$what.coal"
+        path = if good_name(what) && std.sys.Fs.exists(own)? { own } else { std.path.join(lib, "$what.coal") }
+        if !good_name(what) || !std.sys.Fs.exists(path)? { fail Bad { pos: 0, msg: "there is no module called $what, coal doc lists all of them" } }
+    }
+    std.sys.Stdio.write_out(explain_file(read_file(path)?))?
+    0
+}
+
+/// Every file with a test in it, below a folder.
+fn with_tests(folder: str, mut out: Vec<str>, deep: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if deep > 12 { return }
+    let names: Vec<(str, bool)> = []
+    for e in std.sys.Fs.list(folder)? {
+        if e.name.starts_with(".") || e.name == "packages" { continue }
+        if e.kind is .Dir | .File { names.push((e.name.clone(), e.kind is .Dir)) }
+    }
+    for i in 1..names.len() {
+        let k = i
+        while k > 0 && names[k].0 < names[k - 1].0 { let t = names[k].clone(); names[k] = names[k - 1].clone(); names[k - 1] = t; k -= 1 }
+    }
+    for n in names {
+        let path = if folder == "." { n.0.clone() } else { std.path.join(folder, n.0) }
+        if n.1 { with_tests(path, mut out, deep + 1)?; continue }
+        if !n.0.ends_with(".coal") { continue }
+        let text = std.sys.Fs.read_text(path) catch { _ => continue }
+        if text.starts_with("test \"") || text.contains("\ntest \"") { out.push(path) }
+    }
+}
+
+/// `coal test FOLDER`: every file in its own program, so that one that breaks does not take the others along.
+pub fn test_folder(folder: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Bad } {
+    let files: Vec<str> = []
+    with_tests(folder, mut files, 0)?
+    if files.len() == 0 { fail Bad { pos: 0, msg: "there is no test in $folder, they look like this: test \"adding\" { must 1 + 1 == 2 }" } }
+    let me = std.sys.Process.self_path()?
+    let broken: Vec<str> = []
+    for f in files {
+        std.sys.Stdio.eprintln("$f")
+        if run_here([me.clone(), "test", f.clone()])? != 0 { broken.push(f.clone()) }
+    }
+    if broken.len() > 0 {
+        std.sys.Stdio.eprintln("${broken.len()} of ${files.len()} files failed: ${std.text.join(broken, ", ")}")
+        return 1
+    }
+    std.sys.Stdio.eprintln("all ${files.len()} files are fine")
+    0
+}
+
+/// `coal watch FILE [ARGS...]`: runs a program again every time one of its files is saved.
+pub fn watch(args: Vec<str>, lib: str) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    let last = looks(args[1], lib)
+    while true {
+        let argv: Vec<str> = [me.clone(), "run"]
+        for i in 1..args.len() { argv.push(args[i].clone()) }
+        let how = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), how)?
+        let running = true
+        let same = true
+        while same {
+            std.sys.Clock.sleep(std.time.Duration { ns: 200000000 })
+            let end: Option<std.sys.Exit> = .None
+            if running { end = child.try_wait() catch { std.sys.IoError { .. } => .None } }
+            if end is .Some(e) {
+                running = false
+                std.sys.Stdio.eprintln("-- ${if e is .Code(0) { "done" } else { "it ended with a mistake" }}, waiting for a change")
+            }
+            let now = looks(args[1], lib)
+            if now != last && now != "" { same = false; last = now }
+        }
+        child.abort()
+        std.sys.Stdio.eprintln("-- again")
+    }
+    0
+}
+
+/// The sum of all files of a program. One that is just being saved may be missing for a moment.
+fn looks(path: str, lib: str) -> str needs { std.sys.Fs } {
+    let sources: Vec<Source> = []
+    // Something wrong in one of them is no reason to stop looking.
+    let _ = try { read_all(path, lib, mut sources)?; true } catch { _ => false }
+    let all: Vec<u8> = []
+    for s in sources { if !s.path.starts_with(lib) { for i in 0..s.text.len() { all.push(s.text.byte(i)) }; all.push(0) } }
+    if sources.len() == 0 { "" } else { sha256(all) }
+}
+
+/// `coal bench FILE [ARGS...]`: how long a program takes, without what it writes.
+pub fn bench(name: str, argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Bad } {
+    let times: Vec<u64> = []
+    let all: u64 = 0
+    while times.len() < 200 && (times.len() < 5 || all < 2000000000) {
+        let cmd = std.sys.argv_command(argv)
+        cmd.stdout = .Null
+        let from = std.perf.now_ns()
+        let r = std.sys.Process.run_status(cmd)?
+        let took = std.perf.now_ns() - from
+        if !(r.status is .Code(0)) { fail Bad { pos: 0, msg: "$name ended with a mistake, so there is nothing to measure\n${r.stderr}" } }
+        all += took
+        times.push(took)
+        let k = times.len() - 1
+        while k > 0 && times[k] < times[k - 1] { let t = times[k]; times[k] = times[k - 1]; times[k - 1] = t; k -= 1 }
+    }
+    std.sys.Stdio.write_out("$name, ${times.len()} times\n    fastest  ${in_ms(times[0])} ms\n    usually  ${in_ms(times[times.len() / 2])} ms\n    slowest  ${in_ms(times[times.len() - 1])} ms\n")?
+    0
+}
+
+fn in_ms(ns: u64) -> str {
+    let r = (ns % 1000000) / 10000
+    "${ns / 1000000}.${if r < 10 { "0" } else { "" }}$r"
+}
+
+test "the documentation of a file" {
+    let t = "// About all of it.\n// and more\n<- io { Out }\n\n// Twice\ndouble <- x:u64 = x * 2\n\n// Counts\n#Count(out) {\n    +n = 0\n    // One more\n    more <- { n + 1 -> n }\n    is -> x:u64 { n -> x }\n}\ntest \"a\" { must true }\n"
+    assert explain_file(t) == "// About all of it.\n// and more\n\n// Twice\ndouble <- x:u64 = x * 2\n\n// Counts\n#Count(out)\n    // One more\n    more <-\n    is -> x:u64\n"
+    assert first_words(t) == "About all of it" && in_ms(1230000) == "1.23"
+}

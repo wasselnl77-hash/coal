@@ -1,0 +1,84 @@
+// A kernel that uses the drivers of the library: what is plugged in, what is on the disks, and is there a network?
+// coal run examples/drivers.coal 8 answers on the serial line, as every kernel under `coal run`.
+<- card { Card }
+<- dev { Serial }
+<- disk { Disk }
+<- fat { Fat, Open }
+<- net { Net }
+<- pci { Pci }
+<- ram { Ram }
+<- usb { Usb }
+
+#Say(serial) <- text { *c : text {
+        ?? serial.status & 0x20
+        c -> serial.data
+} }
+
+#Tour(machine, say, disk, fat, opened:Open, card, net) {
+    disks <- {
+        // Nothing is ever written here: a disk is locked until somebody says -> disk.trust
+        * disk.next_disk {
+            "\(disk.name), \(disk.sectors / 2048) MB\n" -> say
+            ? not disk.fat_part {
+                "    nothing we can read\n" -> say
+                next
+            }
+            -> fat.start
+            0 -> fat.enter
+            * fat.next_file { "    \(fat.found_name)\(fat.found_folder ? "/" ! "") \(fat.found_size)\n" -> say }
+            +there = true
+            "/hello.txt" -> fat.look ! { false -> there }
+            ? there {
+                -> opened.take
+                +at = 0
+                * at < opened.size {
+                    +t = at -> opened.read
+                    t -> say
+                    at + t.length -> at
+                }
+            }
+        }
+    }
+    network <- {
+        -> card.start
+        ? card.there {
+            +until = machine.clock.ms + 5000
+            * net.address == 0 and machine.clock.ms < until {
+                -> net.poll
+                ?? card.arrived != 0 or machine.clock.ms & 15 == 0
+            }
+            +ip = net.address
+            "our address is \(ip >> 24).\(ip >> 16 & 255).\(ip >> 8 & 255).\(ip & 255)\n" -> say
+        }
+    }
+}
+
+#Kernel(machine) {
+    +serial = Serial(machine @ 0x3F8)
+    +say = Say(serial)
+    +ram = Ram(machine)
+    +pci = Pci(machine)
+    +usb = Usb(machine, ram, pci)
+    +disk = Disk(machine, ram, pci, usb)
+    +fat = Fat(disk)
+    +opened = Open(disk, fat)
+    +card = Card(machine, ram, pci)
+    +net = Net(machine, ram, card)
+    +tour = Tour(machine, say, disk, fat, opened, card, net)
+
+    -> pci.scan
+    "\(pci.count) devices, \(ram.all * 4 / 1024) MB of memory\n" -> say
+
+    // Sticks need a moment to wake up
+    -> usb.start
+    +until = machine.clock.ms + 1500
+    * machine.clock.ms < until {
+        -> usb.poll
+        ?? usb.ready or machine.clock.ms & 15 == 0
+    }
+
+    -> tour.disks ! why { why -> say }
+    -> tour.network ! why { why -> say }
+    "that is all\n" -> say
+    !!
+}

@@ -22,6 +22,10 @@ place has to be created before anything can be sent to it. So you can see what e
 - Windows with buttons, menus and text fields, sharp at every scale, bars and panels for a desktop: all drawn by a library
   in Coal.
 - One place waits for programs, connections, keys and time at once. A web server for sixteen guests uses 68 KB of memory.
+- Several cores: a place with `$core` works beside the others, and what two of them would share doesn't compile.
+- Pictures, sound, gzip, and lists that grow. `coal get github.com/somebody/thing` brings code from others, locked to a checksum.
+- Drivers for kernels: NVMe, SATA, USB, network cards and FAT32. Disks they don't know can only be read.
+- Programs for Macs with an Intel processor, and messages for Mach. Never tried on a real one yet.
 - https from the first bit to the last in Coal, without a library from anywhere else.
 - Coal makes its machine code itself, in a few hundredths of a second. Clang can do it too, slower and more thorough.
 - Linux programs contain no C library. Hello is a file of 3 KB and uses 16 KB of memory.
@@ -33,7 +37,7 @@ operating system as a disk image. Nothing else is needed for programs, and QEMU 
 tools is there (`clang-19 lld-19 llvm-19` on Ubuntu 24.04), `coal build` uses it, because its programs are faster.
 
 ```
-tar xf coal-0.5-linux-x86_64.tar.gz && cd coal-0.5
+tar xf coal-0.6-linux-x86_64.tar.gz && cd coal-0.6
 ./install.sh
 coal new mine
 coal run mine/main.coal
@@ -45,8 +49,8 @@ distrobox, write its name into `toolchain/box`.
 The operating system in a window:
 
 ```
-gunzip coal-os-0.5.img.gz
-qemu-system-x86_64 -drive format=raw,file=coal-os-0.5.img -m 32 -nic user,model=e1000
+gunzip coal-os-0.6.img.gz
+qemu-system-x86_64 -drive format=raw,file=coal-os-0.6.img -m 32 -nic user,model=e1000
 ```
 
 It was only ever started in QEMU. Try it on a real computer at your own risk, and only from a USB stick.

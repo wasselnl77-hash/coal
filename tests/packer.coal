@@ -1,0 +1,16 @@
+// For tests/pack.py: p packs what comes in, u unpacks it.
+<- io { Out, Whole }
+<- pack { Pack, Unpack }
+#Main(linux) {
+    +in = Whole[60_000_000](linux @ 0)
+    +out = Out(linux @ 1)
+    ? linux.args[0] == "p" {
+        +p = Pack()
+        in.all -> p.gzip
+        p.all -> out
+    } ! {
+        +u = Unpack(200_000_000)
+        in.all -> u.gzip
+        u.all -> out
+    }
+}

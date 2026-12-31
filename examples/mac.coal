@@ -1,0 +1,23 @@
+// A program for a Mac with an Intel processor: coal build examples/mac.coal, then copy it there and start it.
+// It sends messages to a port of Mach, the kernel inside of macOS, and takes them out again.
+<- io { Out }
+<- mach { Mailbox, Task }
+
+#Main(mach) {
+    +out = Out(mach @ 1)
+    +task = Task(mach)
+    "This is task \(task.itself) with thread \(task.thread) on host \(task.host)\n" -> out
+
+    +box = Mailbox(mach)
+    *i : 3 { ("message \(i)", 100 + i) -> box.send }
+    *i : 3 {
+        +t = box.next
+        "\(box.kind): \(t)\n" -> out
+    }
+    ? not (20 -> box.within) { "and nothing more\n" -> out }
+
+    +start = mach.clock.ms
+    30 -> task.sleep
+    +slept = mach.clock.ms - start
+    "slept well: \(slept >= 30 and slept < 200)\n" -> out
+}

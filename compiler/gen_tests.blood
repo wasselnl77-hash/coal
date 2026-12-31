@@ -65,7 +65,7 @@ test "recursion is refused" {
 }
 
 test "what cannot be there says why" {
-    assert refusal("<- dev @ 1 { Serial }\n").contains("from the internet")
+    assert refusal("<- dev @ 1 { Serial }\n").contains("coal get")
     assert refusal("#Clock() { }\n#Kernel(machine) { !! }\n").contains("already is a word")
     assert kernel("+a = 5\na = 6").contains("there is no assignment")
     assert kernel("leave").contains("no loop")
@@ -364,4 +364,36 @@ test "a blueprint for any type" {
     assert refusal("$b#Main(linux) {\n +a = B[3, text]()\n \"x\" -> a\n}\n").contains("T is meant as text here")
     assert refusal("$b#Main(linux) {\n +a = B[3, 4]()\n}\n").contains("a type goes here")
     assert refusal("$b#Main(linux) {\n +a = B()\n}\n").contains("comes in sizes")
+}
+
+test "arrays that grow" {
+    assert refusal("#Main(linux) {\n +a:u64[..]\n 5 -> a.length\n 7 -> a[4]\n 0 -> a.length\n}\n") == "accepted"
+    let g = "#G {\n +a:u8[..]\n more <- { 5 -> a.length }\n go <- $$heap:0 { -> more }\n fine -> n:u64 $$heap:0 { a.length -> n }\n}\n"
+    assert refusal("$g#Main(linux) {\n +g = G()\n -> g.go\n}\n").contains("promises $$heap:0")
+    assert refusal("${g.replace(" go <- $$heap:0 { -> more }\n", "")}#Main(linux) {\n +g = G()\n -> g.more\n +x = g.fine\n}\n") == "accepted"
+    assert refusal("#Main(linux) $$heap:0 {\n +a:u8[..]\n 5 -> a.length\n}\n").contains("promises $$heap:0")
+    assert refusal("#Main(linux) $$heap:8 { }\n").contains("only $$heap:0")
+    assert refusal("#Kernel(machine) {\n +a:u64[..]\n 5 -> a.length ! { }\n}\n") != "accepted"
+}
+
+test "places with a core of their own" {
+    let w = "#W(x:u64) $$core {\n +n = 0\n <- v:u64 { n + v * x -> n }\n is -> r:u64 { n -> r }\n}\n"
+    assert refusal("$w#Main(linux) {\n +w = W(2)\n 3 ~> w\n <~ w\n}\n") == "accepted"
+    assert refusal("$w#Main(linux) {\n +w = W(2)\n 3 ~> w\n}\n").contains("<~ w")
+    assert refusal("#O {\n +n = 0\n <- v:u64 { v -> n }\n}\n#W(o) $$core { <- v:u64 { v -> o } }\n#Main(linux) {\n +o = O()\n +w = W(o)\n 3 ~> w\n <~ w\n}\n").contains("=>")
+    assert refusal("$w#Kernel(machine) {\n +w = W(2)\n 3 ~> w ! { }\n <~ w ! { }\n}\n") != "accepted"
+}
+
+/// What a program for a Mac is refused for, or "accepted".
+fn mac_refusal(src: str) -> str {
+    try { let _ = compile_all([Source { module: "", path: "program.coal", text: src.clone(), base: 0 }], false, false, true)?; "accepted" } catch { Bad { msg, .. } => msg }
+}
+
+test "programs for a Mac" {
+    assert mac_refusal("#O(file) <- text { text -> file }\n#Main(linux) {\n +o = O(linux @ 1)\n \"hi\" -> o\n}\n") == "accepted"
+    assert mac_refusal("#Main(linux) {\n +r = (39, 0) -> linux.call\n}\n").contains("another kernel")
+    assert mac_refusal("#Main(linux) {\n +n = linux.cores\n}\n").contains("one core")
+    assert mac_refusal("#W $$core {\n +n = 0\n <- v:u64 { v -> n }\n}\n#Main(linux) {\n +w = W()\n 1 ~> w\n <~ w\n}\n").contains("Mac")
+    assert mac_refusal("#Kernel(machine) { !! }\n").contains("own kernel")
+    assert refusal("#Main(mach) {\n +t = (28, 0) -> mach.trap\n +p = (20, 0) -> mach.call\n}\n") == "accepted"
 }

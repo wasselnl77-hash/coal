@@ -1,0 +1,17 @@
+// What a program needs from a Mac: growing memory, arguments, the environment, time, random numbers, files and a status.
+<- io { Out, Lines }
+<- many { Many }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    *round : 3 {
+        +m = Many[u64]()
+        *i : 200_000 { i -> m }
+        "\(m.count) \(m[199_999])\n" -> out
+    }
+    "\(linux.count) \(linux.args[1]) \(linux.env["COAL"])\n" -> out
+    "\(linux.random.next != linux.random.next) \(linux.clock.unix > 1_700_000_000)\n" -> out
+    +in = Lines[100](linux @ 0)
+    * in.next { "<\(in.line)>\n" -> out }
+    !! 7
+}

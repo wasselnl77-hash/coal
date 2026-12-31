@@ -36,6 +36,7 @@ In the shell: `help`, Tab completes names, `keys us` or `keys de`.
 
 ## How it is built
 
-`main.coal` creates everything, from the bottom to the top: `ram`, `pci`, `usb`, `disk`, `fat`, `files`, `card`, `net`,
+`main.coal` creates everything, from the bottom to the top. `ram`, `pci`, `usb`, `disk`, `fat`, `card` and `net` come from the
+library, where every kernel can use them. `files`,
 `screen`, `terminal`, `process`, `programs`, `shell`, `desk`. Each file only gets what it is handed there.
 `test.py` starts five kinds of computers and uses them with keys and mouse.

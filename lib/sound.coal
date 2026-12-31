@@ -1,0 +1,509 @@
+// Playing and recording, without any other library: it talks to the sound server of the desktop (PulseAudio, or PipeWire
+// that speaks like it) itself.
+// +s = Speaker(linux), (48000, 2) -> s.open, samples -> s, -> s.finish      a sample is an i16, the low byte first
+// +m = Microphone(linux), (48000, 1) -> m.open, then m.next is a piece of what it hears
+<- math { sin, pi }
+<- many { Pile }
+<- os { Socket }
+
+none = 0xFFFFFFFF
+
+// One conversation with the sound server
+#SoundServer(linux) {
+    +socket = Socket(linux)
+    +out:u8[4096] = 0
+    +used:u64 = 0
+    +in:u8[16384] = 0
+    +long:u64 = 0
+    +place:u64 = 0
+    +tag:u64 = 0
+    // Which stream is ours, and how many bytes it takes
+    +stream:u64 = none
+    +credit:u64 = 0
+    // Bytes of sound that are still to be read
+    +sound_left:u64 = 0
+    +over = false
+    +complaint:text = ""
+
+    byte <- b:u8 {
+        ? used == 4096 { fail "too much for the sound server at once" }
+        b -> out[used]
+        used + 1 -> used
+    }
+    plain <- n:u64 { *k : 4 { n >> 24 - k * 8 & 255 -> u8 -> byte } }
+    number <- n:u64 {
+        'L' -> byte
+        n -> plain
+    }
+    yes <- b:bool { b ? '1' ! '0' -> u8 -> byte }
+    words <- text {
+        ? text == "" {
+            'N' -> byte
+            done
+        }
+        't' -> byte
+        *b : text { b -> byte }
+        0 -> byte
+    }
+    // What this stream is about, for the volume control of the desktop
+    about <- name:text {
+        'P' -> byte
+        "application.name" -> words
+        name.length + 1 -> number
+        'x' -> byte
+        name.length + 1 -> plain
+        *b : name { b -> byte }
+        0 -> byte
+        'N' -> byte
+    }
+    begin <- what:u64 {
+        20 -> used
+        what -> number
+        tag + 1 -> tag
+        tag -> number
+    }
+    head <- (n:u64, channel:u64) {
+        +all = used
+        0 -> used
+        n -> plain
+        channel -> plain
+        0 -> plain
+        0 -> plain
+        0 -> plain
+        all -> used
+    }
+    end <- {
+        (used - 20, none) -> head
+        out[0..used] -> socket.write
+        -> answer
+    }
+
+    hear <- (at:u64, n:u64) {
+        +have = 0
+        * have < n {
+            +got = (0, socket.number, in[at + have..at + n], n - have) -> linux.call
+            ? got == -4 { next }
+            ? got <= 0 {
+                true -> over
+                fail "the sound server has gone"
+            }
+            have + (got -> u64) -> have
+        }
+    }
+    get -> n:u64 {
+        ? place + 4 > long { fail "the sound server said something strange" }
+        (in[place] -> u64) << 24 | (in[place + 1] -> u64) << 16 | (in[place + 2] -> u64) << 8 | in[place + 3] -> n
+        place + 4 -> place
+    }
+    next_number -> n:u64 {
+        ? place >= long or in[place] != 'L' { fail "the sound server said something strange" }
+        place + 1 -> place
+        get -> n
+    }
+    // The next thing it says. When it is sound, that lies ready in the socket and `sound_left` says how much.
+    news -> what:u64 {
+        (0, 20) -> hear
+        20 -> long
+        0 -> place
+        +size = get
+        +channel = get
+        0 -> what
+        ? channel != none {
+            size -> sound_left
+            none -> what
+            done
+        }
+        ? size > 16384 { fail "the sound server said too much at once" }
+        (0, size) -> hear
+        size -> long
+        0 -> place
+        next_number -> what
+        +about_tag = next_number
+        ? what == 0 {
+            +why = next_number
+            why == 1 ? "the sound server does not let this program in" ! why == 5 ? "there is no such speaker or microphone" ! "the sound server refused this" -> complaint
+        }
+        ? what == 61 {
+            +who = next_number
+            ? who == stream { credit + next_number -> credit }
+        }
+        ? what == 64 or what == 65 {
+            true -> over
+            fail "the sound server ended this"
+        }
+    }
+    answer <- {
+        * {
+            +what = news
+            ? what == 0 { fail complaint }
+            ? what == 2 { leave }
+            // Sound can already come in between, nobody waits for it yet
+            ? what == none {
+                * sound_left > 0 {
+                    +n = sound_left < 16384 ? sound_left ! 16384
+                    (0, n) -> hear
+                    sound_left - n -> sound_left
+                }
+            }
+        }
+    }
+
+    open <- name:text {
+        false -> over
+        0 -> credit
+        0 -> sound_left
+        +way:text = linux.env["PULSE_SERVER"] ! ""
+        ? way.length > 5 { ? way[0..5] == "unix:" { way[5..] -> way } }
+        ? way != "" and way[0] == '/' { way -> socket.local ! { fail "there is no sound server here" } }
+        ! {
+            +folder = linux.env["XDG_RUNTIME_DIR"] ! "/run/user/1000"
+            "\(folder)/pulse/native" -> socket.local ! { fail "there is no sound server here" }
+        }
+        8 -> begin
+        // An old way to speak that every server still knows
+        13 -> number
+        'x' -> byte
+        256 -> plain
+        +start = used
+        *k : 256 { 0 -> byte }
+        // Some servers want to see a file only the user can read
+        +home = linux.env["HOME"] ! ""
+        +path:note[400] = ""
+        ? home.length < 370 { "\(home)/.config/pulse/cookie\0" -> path }
+        +cookie = (2, path, 0x80000) -> linux.call
+        ? cookie >= 0 {
+            +r = (0, cookie, out[start..start + 256], 256) -> linux.call
+            +c = (3, cookie) -> linux.call
+        }
+        -> end
+        9 -> begin
+        name -> about
+        -> end
+    }
+    // How the sound looks, for both directions: 3 is an i16 with the low byte first
+    shape <- (rate:u64, channels:u64) {
+        'a' -> byte
+        3 -> byte
+        channels -> u8 -> byte
+        rate -> plain
+        'm' -> byte
+        channels -> u8 -> byte
+        *k : channels { channels == 1 ? 0 ! k + 1 -> u8 -> byte }
+    }
+    created <- { next_number -> stream }
+    more_credit <- n:u64 { credit + n -> credit }
+    sound <- text {
+        20 -> used
+        (text.length, stream) -> head
+        out[0..20] -> socket.write
+        text -> socket.write
+        credit - text.length -> credit
+    }
+    may_send -> n:u64 { credit -> n }
+    has_sound -> n:u64 { sound_left -> n }
+    took <- n:u64 { sound_left - n -> sound_left }
+    ours -> n:u64 { stream -> n }
+    file -> n:i64 { socket.number -> n }
+    ended -> yes:bool { over -> yes }
+    close <- { -> socket.close }
+}
+
+#Speaker(linux) {
+    +server = SoundServer(linux)
+    +name_is:note[60] = "Coal"
+    +delay_is:u64 = 100
+    +rate_is:u64 = 48000
+    +channels_is:u64 = 2
+    +shown = false
+
+    // What the volume control calls it, and how many milliseconds may wait to be played: little for games, more for
+    // music. Say them before open.
+    name <- text { text -> name_is }
+    delay <- ms:u64 { ms -> delay_is }
+
+    open <- (rate:u64, channels:u64) {
+        ? rate < 1000 or rate > 384000 or channels == 0 or channels > 2 { fail "sound has 1 or 2 channels, and 1000 to 384000 samples a second" }
+        rate -> rate_is
+        channels -> channels_is
+        name_is -> server.open
+        3 -> server.begin
+        (rate, channels) -> server.shape
+        none -> server.number
+        "" -> server.words
+        none -> server.number
+        false -> server.yes
+        rate * channels * 2 * delay_is / 1000 + 4 & 0xFFFFFFFC -> server.number
+        none -> server.number
+        none -> server.number
+        0 -> server.number
+        'v' -> server.byte
+        channels -> u8 -> server.byte
+        *k : channels { 0x10000 -> server.plain }
+        *k : 8 { false -> server.yes }
+        true -> server.yes
+        name_is -> server.about
+        -> server.end
+        -> server.created
+        +index = server.next_number
+        server.next_number -> server.more_credit
+        true -> shown
+    }
+    // Plays it behind what is still waiting, and waits itself when there is too much of that
+    <- samples:text { samples -> play }
+    play <- samples:text {
+        ? not shown { fail "open the speaker first" }
+        ? samples.length % (channels_is * 2) != 0 { fail "this is not a whole number of samples" }
+        +at = 0
+        * at < samples.length {
+            ? server.may_send < 4 {
+                +what = server.news
+                next
+            }
+            +n = samples.length - at
+            ? n > server.may_send { server.may_send & 0xFFFFFFFFFFFFFFFC -> n }
+            ? n > 32768 { 32768 -> n }
+            samples[at..at + n] -> server.sound
+            at + n -> at
+        }
+    }
+    // Bytes it would take right now without waiting
+    room -> n:u64 { server.may_send -> n }
+    // For Wait. When there is news: -> s.listen, then s.room may be more.
+    number -> n:i64 { server.file -> n }
+    listen <- { +what = server.news }
+    // A tone with soft edges, so that nothing cracks
+    beep <- (hz:f64, ms:u64) {
+        +all = rate_is * ms / 1000
+        +soft = rate_is / 200
+        +piece:u8[1920] = 0
+        +used = 0
+        *i : all {
+            +left = i < all - i ? i ! all - i
+            +loud = left < soft ? (left -> f64) / (soft -> f64) ! 1.0
+            +v = (((i -> f64) * hz * 2 * pi / (rate_is -> f64)) -> sin) * loud * 9000 -> i16
+            *c : channels_is {
+                v -> u8 -> piece[used]
+                v >> 8 -> u8 -> piece[used + 1]
+                used + 2 -> used
+            }
+            ? used == 1920 {
+                piece[0..] -> play
+                0 -> used
+            }
+        }
+        piece[0..used] -> play
+    }
+    // Waits until everything was heard
+    finish <- {
+        ? not shown { done }
+        12 -> server.begin
+        server.ours -> server.number
+        -> server.end
+    }
+    close <- {
+        -> server.close
+        false -> shown
+    }
+}
+
+#Microphone(linux) {
+    +server = SoundServer(linux)
+    +name_is:note[60] = "Coal"
+    +source:note[200] = ""
+    +delay_is:u64 = 50
+    +bytes:u8[16384] = 0
+    +got:u64 = 0
+    // Half a sample that came at the end of a piece
+    +rest:u64 = 0
+    +step:u64 = 2
+    +started = false
+
+    name <- text { text -> name_is }
+    delay <- ms:u64 { ms -> delay_is }
+    // Another microphone than the usual one, by the name the system has for it. Say it before open.
+    from <- text { text -> source }
+    // Not a microphone, but everything the computer plays. Say it before open.
+    from_speaker <- { "@DEFAULT_MONITOR@" -> source }
+
+    open <- (rate:u64, channels:u64) {
+        ? rate < 1000 or rate > 384000 or channels == 0 or channels > 2 { fail "sound has 1 or 2 channels, and 1000 to 384000 samples a second" }
+        channels * 2 -> step
+        0 -> rest
+        0 -> got
+        name_is -> server.open
+        5 -> server.begin
+        (rate, channels) -> server.shape
+        none -> server.number
+        source -> server.words
+        none -> server.number
+        false -> server.yes
+        rate * channels * 2 * delay_is / 1000 + 4 & 0xFFFFFFFC -> server.number
+        *k : 7 { false -> server.yes }
+        false -> server.yes
+        true -> server.yes
+        name_is -> server.about
+        none -> server.number
+        -> server.end
+        -> server.created
+        true -> started
+    }
+    // Waits for the next piece and answers it, always whole samples. Good until the next one.
+    next -> samples:text {
+        ? not started { fail "open the microphone first" }
+        *i : rest { bytes[got + i] -> bytes[i] }
+        * {
+            ? server.has_sound == 0 {
+                +what = server.news
+                next
+            }
+            +want = server.has_sound
+            ? want > 16384 - rest { 16384 - rest -> want }
+            +n = (0, server.file, bytes[rest..rest + want], want) -> linux.call
+            ? n == -4 { next }
+            ? n <= 0 { fail "the sound server has gone" }
+            n -> u64 -> server.took
+            rest + (n -> u64) -> rest
+            ? rest < step { next }
+            rest / step * step -> got
+            rest - got -> rest
+            leave
+        }
+        bytes[0..got] -> samples
+    }
+    // For Wait
+    number -> n:i64 { server.file -> n }
+    close <- {
+        -> server.close
+        false -> started
+    }
+}
+
+// How loud a piece of sound is, from 0 to 32768
+loudest <- samples:text -> n:u64 {
+    0 -> n
+    *i : samples.length / 2 {
+        +v = (samples[i * 2] -> u16) | (samples[i * 2 + 1] -> u16) << 8 -> i16 -> i64
+        +size = v < 0 ? -v ! v
+        ? (size -> u64) > n { size -> u64 -> n }
+    }
+}
+
+// Files with sound in them: bytes of the file -> wav.read, then wav.samples, wav.rate and wav.channels. And back:
+// (samples, 48000, 2) -> wav.write, then wav.file.
+#Wav {
+    +pile = Pile()
+    +rate_is:u64 = 0
+    +channels_is:u64 = 0
+
+    rate -> n:u64 { rate_is -> n }
+    channels -> n:u64 { channels_is -> n }
+    samples -> t:text { pile.all -> t }
+    file -> t:text { pile.all -> t }
+    ms -> n:u64 { rate_is == 0 ? 0 ! pile.count / (2 * channels_is) * 1000 / rate_is -> n }
+
+    read <- data:text {
+        -> pile.clear
+        0 -> rate_is
+        ? data.length < 12 { fail "this is not a WAV file" }
+        ? data[0..4] != "RIFF" or data[8..12] != "WAVE" { fail "this is not a WAV file" }
+        +at = 12
+        +kind = 0
+        +bits = 0
+        * at + 8 <= data.length {
+            +name = data[at..at + 4]
+            +n = (data, at + 4, 4) -> small_end
+            at + 8 -> at
+            // Programs that write while they record often don't know how long it gets
+            ? n > data.length - at { data.length - at -> n }
+            ? name == "fmt " {
+                ? n < 16 { fail "this WAV file is broken" }
+                (data, at, 2) -> small_end -> kind
+                (data, at + 2, 2) -> small_end -> channels_is
+                (data, at + 4, 4) -> small_end -> rate_is
+                (data, at + 14, 2) -> small_end -> bits
+                ? kind == 0xFFFE and n >= 26 { (data, at + 24, 2) -> small_end -> kind }
+                ? channels_is == 0 or channels_is > 64 or rate_is == 0 { fail "this WAV file is broken" }
+                ? not (kind == 1 and (bits == 8 or bits == 16 or bits == 24 or bits == 32)) and not (kind == 3 and (bits == 32 or bits == 64)) { fail "this kind of WAV is not known" }
+            }
+            ? name == "data" {
+                ? rate_is == 0 { fail "this WAV file is broken" }
+                +step = bits / 8
+                +whole = n / (step * channels_is) * step * channels_is
+                ? bits == 16 {
+                    data[at..at + whole] -> pile
+                    done
+                }
+                *i : whole / step {
+                    +p = at + i * step
+                    +v:i16 = 0
+                    ? kind == 3 {
+                        +f = bits == 64 ? ((data, p, 8) -> small_end).unbits ! ((data, p, 4) -> small_end -> short_float)
+                        (f >= 1 ? 32767.0 ! f <= -1.0 ? -32768.0 ! f * 32767) -> i16 -> v
+                    } ! { ? bits == 8 { ((data[p] -> i16) - 128) * 256 -> v } ! { (data, p + step - 2, 2) -> small_end -> i16 -> v } }
+                    v -> u8 -> pile.byte
+                    v >> 8 -> u8 -> pile.byte
+                }
+                done
+            }
+            at + n + n % 2 -> at
+        }
+        fail "there is no sound in this WAV file"
+    }
+    small <- (v:u64, n:u64) { *k : n { v >> k * 8 -> u8 -> pile.byte } }
+    write <- (samples:text, rate_now:u64, channels_now:u64) {
+        -> pile.clear
+        rate_now -> rate_is
+        channels_now -> channels_is
+        "RIFF" -> pile
+        (samples.length + 36, 4) -> small
+        "WAVEfmt " -> pile
+        (16, 4) -> small
+        (1, 2) -> small
+        (channels_now, 2) -> small
+        (rate_now, 4) -> small
+        (rate_now * channels_now * 2, 4) -> small
+        (channels_now * 2, 2) -> small
+        (16, 2) -> small
+        "data" -> pile
+        (samples.length, 4) -> small
+        samples -> pile
+    }
+}
+
+small_end <- (data:text, at:u64, n:u64) -> v:u64 {
+    0 -> v
+    *k : n { v | (data[at + k] -> u64) << k * 8 -> v }
+}
+
+// The bits of a decimal number with 32 bits
+short_float <- b:u64 -> f:f64 {
+    +e = b >> 23 & 255
+    // Smaller ones than that nobody hears
+    0.0 -> f
+    ? e > 0 and e < 255 { ((b >> 31) << 63 | (e + 896) << 52 | (b & 0x7FFFFF) << 29).unbits -> f }
+}
+
+test "wav files" {
+    +w = Wav()
+    ("abcdefgh", 8000, 2) -> w.write
+    must w.file.length == 52 and w.file[0..4] == "RIFF"
+    +copy:u8[60] = 0
+    w.file -> copy[0..]
+    copy[0..52] -> w.read
+    must w.samples == "abcdefgh" and w.rate == 8000 and w.channels == 2
+    // The same as 8 bits: 128 is silence
+    8 -> copy[34]
+    128 -> copy[44]
+    255 -> copy[45]
+    0 -> copy[46]
+    copy[0..52] -> w.read
+    must w.samples.length == 16 and w.samples[1] == 0 and w.samples[3] == 127 and w.samples[5] == 128
+    3 -> copy[20]
+    32 -> copy[34]
+    "\0\0\0\x3F" -> copy[44..]
+    copy[0..52] -> w.read
+    must w.samples.length == 4 and w.samples[0] == 255 and w.samples[1] == 63
+    must (w.samples -> loudest) > 16000
+    "nothing" -> w.read ! { 1 -> copy[0] }
+    must copy[0] == 1
+}

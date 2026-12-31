@@ -1,4 +1,4 @@
-// Memory in pages of 4096 bytes. Nobody owns one before it is taken, and it is empty when it is.
+// For a kernel: memory in pages of 4096 bytes. Nobody owns one before it is taken, and it is empty when it is.
 
 #Page(memory) {
     get:u64[512]    <- @0

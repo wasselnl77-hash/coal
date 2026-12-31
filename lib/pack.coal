@@ -1,0 +1,609 @@
+// Making data smaller and bigger again: zip's way (deflate), as in gzip, zlib, PNG and most of the web.
+// +u = Unpack(50_000_000), bytes -> u.gzip, u.all          "text" -> p.gzip, p.all with +p = Pack()
+<- hash { Crc32 }
+<- many { Many, Pile }
+
+long_base:u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+long_more:u8 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+far_base:u16 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+far_more:u8 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+order:u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// Adler-32, the checksum of zlib
+adler <- text -> r:u32 {
+    +a:u64 = 1
+    +b:u64 = 0
+    *c : text {
+        a + c -> a
+        b + a -> b
+        // Both stay far below 64 bits for this long
+        ? b >= 0x7FFFFFFFFFFF0000 {
+            a % 65521 -> a
+            b % 65521 -> b
+        }
+    }
+    (b % 65521) << 16 | a % 65521 -> u32 -> r
+}
+
+// Finds what a row of bits means. Every entry is the thing itself times 16, plus how many bits it took.
+#Codes {
+    +look:u16[32768] = 0
+    +wide:u64 = 0
+    // The lengths of the codes of all things, in their order
+    learn <- longs:text {
+        +count:u16[16] = 0
+        0 -> wide
+        *l : longs {
+            ? l > 15 { fail "the packed data is broken" }
+            count[l] + 1 -> count[l]
+            ? l > wide { l -> wide }
+        }
+        ? wide == 0 { 1 -> wide }
+        +first:u32[17] = 0
+        +left:i64 = 1
+        *i : 1..16 {
+            left * 2 - (count[i] -> i64) -> left
+            ? left < 0 { fail "the packed data is broken" }
+            first[i] + count[i] << 1 -> first[i + 1]
+        }
+        *i : 1 << wide { 0 -> look[i] }
+        *i : longs.length {
+            +l:u64 = longs[i]
+            ? l == 0 { next }
+            // Codes come with their first bit in front, so they stand backwards
+            +c:u64 = first[l]
+            first[l] + 1 -> first[l]
+            +back = 0
+            *k : l {
+                back << 1 | c & 1 -> back
+                c >> 1 -> c
+            }
+            +entry = i << 4 | l -> u16
+            * back < 1 << wide {
+                entry -> look[back]
+                back + ((1 -> u64) << l) -> back
+            }
+        }
+    }
+    bits -> n:u64 { wide -> n }
+    at <- i:u64 -> e:u64 { look[i & 32767] -> e }
+}
+
+// Makes it big again, but never bigger than `most` bytes: some files are made to fill the whole memory.
+#Unpack(most:u64) {
+    +out = Pile()
+    +letters = Codes()
+    +fars = Codes()
+    +crc = Crc32()
+    // Bits that were taken from the data, but not used
+    +hold:u64 = 0
+    +have:u64 = 0
+    +place:u64 = 0
+
+    fill <- data:text {
+        * have <= 56 {
+            ? place < data.length { hold | (data[place] -> u64) << have -> hold }
+            place + 1 -> place
+            have + 8 -> have
+        }
+        // A few bytes past the end are fine as long as nobody uses them
+        ? place > data.length + 8 { fail "the packed data ends too early" }
+    }
+    bits <- (data:text, n:u64) -> r:u64 {
+        ? have < n { data -> fill }
+        hold & ((1 -> u64) << n) - 1 -> r
+        hold >> n -> hold
+        have - n -> have
+    }
+
+    raw <- data:text { (data, 0) -> start }
+    start <- (data:text, from:u64) {
+        -> out.clear
+        0 -> hold
+        0 -> have
+        from -> place
+        +last = false
+        * not last {
+            ((data, 1) -> bits) == 1 -> last
+            +kind = (data, 2) -> bits
+            ? kind == 0 {
+                have % 8 -> drop
+                +n = (data, 16) -> bits
+                +not_n = (data, 16) -> bits
+                ? n ^ not_n != 0xFFFF { fail "the packed data is broken" }
+                place - have / 8 -> place
+                0 -> hold
+                0 -> have
+                ? place + n > data.length { fail "the packed data ends too early" }
+                n -> check
+                data[place..place + n] -> out
+                place + n -> place
+                next
+            }
+            ? kind == 3 { fail "the packed data is broken" }
+            ? kind == 1 { -> plain_codes } ! { data -> own_codes }
+            data -> block
+        }
+        place - have / 8 -> place
+        ? place > data.length { fail "the packed data ends too early" }
+    }
+    drop <- n:u64 {
+        hold >> n -> hold
+        have - n -> have
+    }
+    check <- more:u64 { ? out.count + more > most { fail "this gets bigger than \(most) bytes when it is unpacked" } }
+    plain_codes <- {
+        +l:u8[288] = 8
+        *i : 144..256 { 9 -> l[i] }
+        *i : 256..280 { 7 -> l[i] }
+        l[0..] -> letters.learn
+        +f:u8[30] = 5
+        f[0..] -> fars.learn
+    }
+    own_codes <- data:text {
+        +n = 257 + ((data, 5) -> bits)
+        +m = 1 + ((data, 5) -> bits)
+        +k = 4 + ((data, 4) -> bits)
+        ? n > 286 or m > 30 { fail "the packed data is broken" }
+        +l:u8[320] = 0
+        *i : k { (data, 3) -> bits -> u8 -> l[order[i]] }
+        l[0..19] -> letters.learn
+        *i : 19 { 0 -> l[i] }
+        +i = 0
+        * i < n + m {
+            ? have < 32 { data -> fill }
+            +e = letters[hold & ((1 -> u64) << letters.bits) - 1]
+            ? e == 0 { fail "the packed data is broken" }
+            e & 15 -> drop
+            +s = e >> 4
+            ? s < 16 {
+                s -> u8 -> l[i]
+                i + 1 -> i
+                next
+            }
+            +again:u8 = 0
+            +times = 0
+            ? s == 16 {
+                ? i == 0 { fail "the packed data is broken" }
+                l[i - 1] -> again
+                3 + ((data, 2) -> bits) -> times
+            } ! { ? s == 17 { 3 + ((data, 3) -> bits) -> times } ! { 11 + ((data, 7) -> bits) -> times } }
+            ? i + times > n + m { fail "the packed data is broken" }
+            *t : times { again -> l[i + t] }
+            i + times -> i
+        }
+        ? l[256] == 0 { fail "the packed data is broken" }
+        l[0..n] -> letters.learn
+        l[n..n + m] -> fars.learn
+    }
+    block <- data:text {
+        +mask = ((1 -> u64) << letters.bits) - 1
+        +far_mask = ((1 -> u64) << fars.bits) - 1
+        * {
+            ? have < 48 { data -> fill }
+            +e = letters[hold & mask]
+            ? e == 0 { fail "the packed data is broken" }
+            e & 15 -> drop
+            +s = e >> 4
+            ? s < 256 {
+                ? out.count >= most { 1 -> check }
+                s -> u8 -> out.byte
+                next
+            }
+            ? s == 256 { leave }
+            ? s > 285 { fail "the packed data is broken" }
+            +n = long_base[s - 257] + ((data, long_more[s - 257]) -> bits)
+            ? have < 32 { data -> fill }
+            +d = fars[hold & far_mask]
+            ? d == 0 { fail "the packed data is broken" }
+            d & 15 -> drop
+            ? d >> 4 > 29 { fail "the packed data is broken" }
+            +far = far_base[d >> 4] + ((data, far_more[d >> 4]) -> bits)
+            n -> check
+            (far, n) -> out.again
+        }
+    }
+
+    // With the head and the checksum that belong to a .gz file. There may be several behind each other; this takes the first.
+    gzip <- data:text {
+        ? data.length < 18 or data[0] != 0x1F or data[1] != 0x8B or data[2] != 8 { fail "this is not gzip" }
+        +flags:u64 = data[3]
+        +at = 10
+        ? flags & 4 != 0 { at + 2 + data[at] + ((data[at + 1] -> u64) << 8) -> at }
+        *k : 2 {
+            // The name of the file, then a comment
+            ? flags >> (3 + k) & 1 == 0 { next }
+            * {
+                ? at >= data.length { fail "the packed data ends too early" }
+                at + 1 -> at
+                ? data[at - 1] == 0 { leave }
+            }
+        }
+        ? flags & 2 != 0 { at + 2 -> at }
+        ? at + 8 > data.length { fail "the packed data ends too early" }
+        (data, at) -> start
+        ? place + 8 > data.length { fail "the packed data ends too early" }
+        -> crc.clear
+        out.all -> crc
+        +sum:u32 = 0
+        *k : 4 { sum | (data[place + k] -> u32) << k * 8 -> sum }
+        ? sum != crc.now { fail "the checksum is wrong, something in it changed" }
+    }
+    zlib <- data:text {
+        ? data.length < 6 or data[0] & 15 != 8 or ((data[0] -> u64) << 8 | data[1]) % 31 != 0 or data[1] & 32 != 0 { fail "this is not zlib" }
+        (data, 2) -> start
+        ? place + 4 > data.length { fail "the packed data ends too early" }
+        +sum:u32 = 0
+        *k : 4 { sum << 8 | data[place + k] -> sum }
+        ? sum != (out.all -> adler) { fail "the checksum is wrong, something in it changed" }
+    }
+    all -> t:text { out.all -> t }
+    count -> n:u64 { out.count -> n }
+    // How much of the data belonged to it
+    used -> n:u64 { place -> n }
+    clear <- { -> out.clear }
+}
+
+// Which entry of `long_base` or `far_base` fits
+long_code <- n:u64 -> c:u64 {
+    28 -> c
+    * long_base[c] > n { c - 1 -> c }
+}
+far_code <- n:u64 -> c:u64 {
+    +low = 0
+    +high = 30
+    * high - low > 1 {
+        +mid = (low + high) / 2
+        ? far_base[mid] <= n { mid -> low } ! { mid -> high }
+    }
+    low -> c
+}
+backwards <- (code:u64, n:u64) -> r:u64 {
+    +c = code
+    +b = 0
+    *k : n {
+        b << 1 | c & 1 -> b
+        c >> 1 -> c
+    }
+    b -> r
+}
+
+// How often things come, and from that a short code for the common ones
+#Shares {
+    +times:u32[320] = 0
+    +weight:u32[640] = 0
+    +parent:u16[640] = 0
+    +deep:u8[640] = 0
+    +sorted:u16[320] = 0
+    +long:u8[320] = 0
+    +code:u16[320] = 0
+    <- i:u64 { times[i] + 1 -> times[i] }
+    clear <- { *i : 320 { 0 -> times[i] } }
+    how_often <- i:u64 -> n:u64 { times[i] -> n }
+    // Finds codes for the first `count` things, none longer than `most` bits
+    lay <- (count:u64, most:u64) {
+        *i : count { 0 -> long[i] }
+        +n = 0
+        *i : count {
+            ? times[i] > 0 {
+                i -> u16 -> sorted[n]
+                n + 1 -> n
+            }
+        }
+        // There has to be something, and one thing alone still needs one bit
+        ? n == 0 { 1 -> long[0] }
+        ? n == 1 { 1 -> long[sorted[0]] }
+        ? n > 1 {
+            +gap = 1
+            * gap < n / 3 { gap * 3 + 1 -> gap }
+            * gap > 0 {
+                *i : gap..n {
+                    +x = sorted[i]
+                    +k = i
+                    * k >= gap and times[sorted[k - gap]] > times[x] {
+                        sorted[k - gap] -> sorted[k]
+                        k - gap -> k
+                    }
+                    x -> sorted[k]
+                }
+                gap / 3 -> gap
+            }
+            *i : n { times[sorted[i]] -> weight[i] }
+            // The two lightest become one, again and again. What was made is sorted already.
+            * {
+                +leaf = 0
+                +made = n
+                +end = n
+                * end < 2 * n - 1 {
+                    0 -> weight[end]
+                    *two : 2 {
+                        +take = leaf < n and (made == end or weight[leaf] <= weight[made])
+                        +who = take ? leaf ! made
+                        ? take { leaf + 1 -> leaf } ! { made + 1 -> made }
+                        end -> u16 -> parent[who]
+                        weight[end] + weight[who] -> weight[end]
+                    }
+                    end + 1 -> end
+                }
+                0 -> deep[end - 1]
+                +deepest = 0
+                *back : 1..end {
+                    +i = end - 1 - back
+                    deep[parent[i]] + 1 -> u8 -> deep[i]
+                    ? deep[i] > deepest { deep[i] -> deepest }
+                }
+                ? deepest <= most { leave }
+                *i : n { (weight[i] + 1) / 2 -> weight[i] }
+            }
+            *i : n { deep[i] -> long[sorted[i]] }
+        }
+        +next:u32[17] = 0
+        +so_far:u32[17] = 0
+        *i : count { ? long[i] > 0 { so_far[long[i]] + 1 -> so_far[long[i]] } }
+        *i : 1..16 { next[i] + so_far[i] << 1 -> next[i + 1] }
+        *i : count {
+            ? long[i] == 0 { next }
+            (next[long[i]], long[i]) -> backwards -> u16 -> code[i]
+            next[long[i]] + 1 -> next[long[i]]
+        }
+    }
+    bits <- i:u64 -> n:u64 { long[i] -> n }
+    says <- i:u64 -> c:u64 { code[i] -> c }
+}
+
+// Makes it smaller: "text" -> p.gzip, then p.all
+#Pack {
+    +out = Pile()
+    +crc = Crc32()
+    +letters = Shares()
+    +fars = Shares()
+    +lengths = Shares()
+    // Where three bytes like these stood the last time, and where before that. 0 is nowhere, everything else one more.
+    +heads:u32[32768] = 0
+    +before:u32[32768] = 0
+    // 0 and a byte, or how long times 65536 plus how far back
+    +tokens:u32[32768] = 0
+    +token_count:u64 = 0
+    +extra_bits:u64 = 0
+    +hold:u64 = 0
+    +have:u64 = 0
+
+    put <- (v:u64, n:u64) {
+        hold | v << have -> hold
+        have + n -> have
+        * have >= 8 {
+            hold & 255 -> u8 -> out.byte
+            hold >> 8 -> hold
+            have - 8 -> have
+        }
+    }
+    note_down <- token:u32 {
+        token -> tokens[token_count]
+        token_count + 1 -> token_count
+        +long:u64 = token >> 16
+        ? long == 0 {
+            token -> letters
+            done
+        }
+        +l = long -> long_code
+        +f = token & 65535 -> far_code
+        257 + l -> letters
+        f -> fars
+        extra_bits + long_more[l] + far_more[f] -> extra_bits
+    }
+    // The tokens so far, which stand for data[from..to]
+    flush <- (data:text, from:u64, to:u64, last:bool) {
+        256 -> letters
+        (286, 15) -> letters.lay
+        (30, 15) -> fars.lay
+        +n = 286
+        * n > 257 and (n - 1 -> letters.bits) == 0 { n - 1 -> n }
+        +m = 30
+        * m > 1 and (m - 1 -> fars.bits) == 0 { m - 1 -> m }
+        // The lengths themselves, with a short way to write repetitions
+        +both:u8[316] = 0
+        *i : n { i -> letters.bits -> u8 -> both[i] }
+        *i : m { i -> fars.bits -> u8 -> both[n + i] }
+        +words:u16[316] = 0
+        +w = 0
+        -> lengths.clear
+        +i = 0
+        * i < n + m {
+            +times = 1
+            * i + times < n + m and both[i + times] == both[i] and times < 138 { times + 1 -> times }
+            +word:u64 = both[i]
+            ? both[i] == 0 and times >= 3 {
+                times < 11 ? 17 | (times - 3) << 8 ! 18 | (times - 11) << 8 -> word
+            } ! {
+                ? i > 0 and times >= 3 and both[i] == both[i - 1] {
+                    ? times > 6 { 6 -> times }
+                    16 | (times - 3) << 8 -> word
+                } ! { 1 -> times }
+            }
+            word -> u16 -> words[w]
+            w + 1 -> w
+            word & 255 -> lengths
+            i + times -> i
+        }
+        (19, 7) -> lengths.lay
+        +k = 19
+        * k > 4 and (order[k - 1] -> lengths.bits) == 0 { k - 1 -> k }
+        // Whether all of that is worth it
+        +cost = extra_bits + 17 + k * 3 + w * 9
+        *s : 286 { cost + (s -> letters.how_often) * (s -> letters.bits) -> cost }
+        *s : 30 { cost + (s -> fars.how_often) * (s -> fars.bits) -> cost }
+        ? cost / 8 > to - from + 8 { (data[from..to], last) -> as_it_is }
+        ! {
+            ((last ? 1 ! 0) | 4, 3) -> put
+            (n - 257, 5) -> put
+            (m - 1, 5) -> put
+            (k - 4, 4) -> put
+            *s : k { (order[s] -> lengths.bits, 3) -> put }
+            *s : w {
+                +word:u64 = words[s] & 255
+                (word -> lengths.says, word -> lengths.bits) -> put
+                ? word >= 16 { (words[s] >> 8, word == 16 ? 2 ! word == 17 ? 3 ! 7) -> put }
+            }
+            *t : token_count {
+                +token = tokens[t]
+                +long:u64 = token >> 16
+                ? long == 0 {
+                    (token -> letters.says, token -> letters.bits) -> put
+                    next
+                }
+                +l = long -> long_code
+                (257 + l -> letters.says, 257 + l -> letters.bits) -> put
+                (long - long_base[l], long_more[l]) -> put
+                +far:u64 = token & 65535
+                +f = far -> far_code
+                (f -> fars.says, f -> fars.bits) -> put
+                (far - far_base[f], far_more[f]) -> put
+            }
+            (256 -> letters.says, 256 -> letters.bits) -> put
+        }
+        0 -> token_count
+        0 -> extra_bits
+        -> letters.clear
+        -> fars.clear
+    }
+    as_it_is <- (data:text, last:bool) {
+        +at = 0
+        * {
+            +n = data.length - at < 65535 ? data.length - at ! 65535
+            (last and at + n == data.length ? 1 ! 0, 3) -> put
+            ? have > 0 { (0, 8 - have) -> put }
+            (n, 16) -> put
+            (n ^ 0xFFFF, 16) -> put
+            data[at..at + n] -> out
+            at + n -> at
+            ? at == data.length { leave }
+        }
+    }
+    squeeze <- data:text {
+        *i : 32768 { 0 -> heads[i] }
+        +from = 0
+        +i = 0
+        * i < data.length {
+            +long = 0
+            +far = 0
+            ? i + 3 < data.length {
+                +key = ((data[i] -> u64) << 16 | (data[i + 1] -> u64) << 8 | data[i + 2]) * 2654435761 >> 17 & 32767
+                +look:u64 = heads[key]
+                +room = data.length - i < 258 ? data.length - i ! 258
+                *tries : 48 {
+                    ? look == 0 or i - (look - 1) > 32768 { leave }
+                    +at = look - 1
+                    ? data[at + long] == data[i + long] {
+                        +n = 0
+                        * n < room and data[at + n] == data[i + n] { n + 1 -> n }
+                        ? n > long {
+                            n -> long
+                            i - at -> far
+                            ? n == room { leave }
+                        }
+                    }
+                    +older:u64 = before[at & 32767]
+                    ? older >= look { leave }
+                    older -> look
+                }
+            }
+            // Three bytes from far away take more room than three bytes
+            ? long < 3 or (long == 3 and far > 4096) {
+                data[i] -> note_down
+                1 -> long
+            } ! { long << 16 | far -> u32 -> note_down }
+            *k : long {
+                ? i + k + 3 >= data.length { leave }
+                +key = ((data[i + k] -> u64) << 16 | (data[i + k + 1] -> u64) << 8 | data[i + k + 2]) * 2654435761 >> 17 & 32767
+                heads[key] -> before[i + k & 32767]
+                i + k + 1 -> u32 -> heads[key]
+            }
+            i + long -> i
+            ? token_count == 32768 {
+                (data, from, i, false) -> flush
+                i -> from
+            }
+        }
+        (data, from, data.length, true) -> flush
+        ? have > 0 { (0, 8 - have) -> put }
+    }
+
+    raw <- data:text {
+        -> out.clear
+        ? data.length > 4_000_000_000 { fail "this is too much to pack at once" }
+        data -> squeeze
+    }
+    gzip <- data:text {
+        -> out.clear
+        ? data.length > 4_000_000_000 { fail "this is too much to pack at once" }
+        "\x1F\x0B\x08\0\0\0\0\0\0\x03" -> out
+        0x8B -> out[1]
+        data -> squeeze
+        -> crc.clear
+        data -> crc
+        +sum = crc.now
+        *k : 4 { sum >> k * 8 & 255 -> u8 -> out.byte }
+        *k : 4 { data.length >> k * 8 & 255 -> u8 -> out.byte }
+    }
+    zlib <- data:text {
+        -> out.clear
+        ? data.length > 4_000_000_000 { fail "this is too much to pack at once" }
+        "x\x01" -> out
+        data -> squeeze
+        +sum = data -> adler
+        *k : 4 { sum >> 24 - k * 8 & 255 -> u8 -> out.byte }
+    }
+    all -> t:text { out.all -> t }
+    count -> n:u64 { out.count -> n }
+    clear <- { -> out.clear }
+}
+
+test "there and back" {
+    +p = Pack()
+    +u = Unpack(1_000_000)
+    *n : 40 {
+        +t = Pile()
+        *i : n * n * 40 { (i * i * 7 + i / 9) % (n + 2) + 60 -> u8 -> t.byte }
+        t.all -> p.gzip
+        p.all -> u.gzip
+        must u.all == t.all
+        t.all -> p.zlib
+        p.all -> u.zlib
+        must u.all == t.all
+        t.all -> p.raw
+        p.all -> u.raw
+        must u.all == t.all
+    }
+    must p.count < 30_000
+}
+
+test "what was damaged is noticed" {
+    +p = Pack()
+    +u = Unpack(1000)
+    "hello hello hello hello" -> p.gzip
+    +t:u8[60] = 0
+    p.all -> t[0..]
+    t[0..p.count] -> u.gzip
+    must u.all == "hello hello hello hello"
+    +caught = 0
+    *i : 10..p.count {
+        t[i] ^ 1 -> t[i]
+        +fine = true
+        t[0..p.count] -> u.gzip ! {
+            caught + 1 -> caught
+            false -> fine
+        }
+        // Some bits change nothing, but then nothing is different
+        ? fine { must u.all == "hello hello hello hello" }
+        t[i] ^ 1 -> t[i]
+    }
+    must caught > 10
+    t[0..p.count - 9] -> u.gzip ! { 0 -> caught }
+    must caught == 0
+    +long = Pile()
+    *i : 2000 { "a" -> long }
+    long.all -> p.raw
+    +why:note[80] = ""
+    p.all -> u.raw ! reason { reason -> why }
+    must why == "this gets bigger than 1000 bytes when it is unpacked"
+}

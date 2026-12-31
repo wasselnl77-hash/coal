@@ -1,0 +1,26 @@
+// Looks at PNG pictures: coal run examples/desktop/picture.coal photo.png
+<- io { Whole }
+<- letters { normal }
+<- picture { Picture }
+<- ui { Ui }
+<- view { View }
+<- window { Window, esc_key }
+
+#Main(linux) {
+    ? linux.count == 0 { fail "which picture? coal run examples/desktop/picture.coal photo.png" }
+    +in = Whole[200_000_000](linux @ linux.args[0])
+    +p = Picture(100_000_000)
+    in.all -> p.read
+
+    +w = Window[1920, 1200](linux)
+    (p.wide < 320 ? 320 ! p.wide, (p.high < 200 ? 200 ! p.high) + 40) -> w.resizable
+    linux.args[0] -> w.open
+    +ui = Ui(w)
+    +v = View(w, p)
+    * ui.next {
+        -> ui.clear
+        (0, 0, w.wide_now, w.high_now - 40) -> v.fit
+        (12, w.high_now - 30, normal, 0x8C8C8C, "\(p.wide) x \(p.high)") -> w.write
+        ? esc_key -> ui.key_is { leave }
+    }
+}

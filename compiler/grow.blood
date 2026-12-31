@@ -1,0 +1,240 @@
+/// Arrays that grow, `+items:u64[..]`, and what has to happen when a place ends.
+///
+/// Every growing array gets a stretch of addresses as big as all memory of the computer. Linux only hands out the pages
+/// that are used, so nothing ever has to move, and a text that looks into the array stays where it is.
+namespace coal
+
+pub const GROW_CALLS: [(str, str); 1] = [("coal.grow", "memset")]
+
+/// Where the items are, how many there are, and how many bytes the stretch has.
+pub const GROWN: str = "{ ptr, i64, i64 }"
+
+pub const GROW_RUNTIME: str = r#"
+@coal.why.full = private constant { i64, [29 x i8] } { i64 29, [29 x i8] c"there is not that much memory" }
+
+; Makes the array n items long. What is new is empty, what is cut off goes back to the system.
+define internal ptr @coal.grow(ptr %a, i64 %n, i64 %size) noinline nounwind {
+entry:
+  %info = alloca [16 x i64]
+  %cp = getelementptr inbounds { ptr, i64, i64 }, ptr %a, i32 0, i32 1
+  %rp = getelementptr inbounds { ptr, i64, i64 }, ptr %a, i32 0, i32 2
+  %had = load i64, ptr %rp
+  %none = icmp eq i64 %had, 0
+  br i1 %none, label %first, label %have
+first:
+  %ia = ptrtoint ptr %info to i64
+  %ir = call i64 @coal.sys(i64 99, i64 %ia, i64 0, i64 0)
+  %ramp = getelementptr inbounds [16 x i64], ptr %info, i64 0, i64 4
+  %ram = load i64, ptr %ramp
+  %swapp = getelementptr inbounds [16 x i64], ptr %info, i64 0, i64 8
+  %swap = load i64, ptr %swapp
+  %unitp = getelementptr inbounds [16 x i64], ptr %info, i64 0, i64 13
+  %unit = load i32, ptr %unitp
+  %unit64 = zext i32 %unit to i64
+  %both = add i64 %ram, %swap
+  %all = mul i64 %both, %unit64
+  %pages = and i64 %all, -4096
+  br label %ask
+ask:
+  %want = phi i64 [ %pages, %first ], [ %less, %smaller ]
+  %got = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 9, i64 0, i64 %want, i64 3, i64 16418, i64 -1, i64 0)
+  %bad = icmp ugt i64 %got, -4096
+  br i1 %bad, label %smaller, label %mine
+smaller:
+  %half = lshr i64 %want, 1
+  %less = and i64 %half, -4096
+  %out = icmp eq i64 %less, 0
+  br i1 %out, label %full, label %ask
+mine:
+  %base1 = inttoptr i64 %got to ptr
+  store ptr %base1, ptr %a
+  store i64 %want, ptr %rp
+  br label %have
+have:
+  %room = load i64, ptr %rp
+  %most = udiv i64 %room, %size
+  %over = icmp ugt i64 %n, %most
+  br i1 %over, label %full, label %fits
+full:
+  ret ptr @coal.why.full
+fits:
+  %was = load i64, ptr %cp
+  %cut = icmp ult i64 %n, %was
+  br i1 %cut, label %shorter, label %done
+shorter:
+  ; Behind the last item everything is always empty.
+  %base = load ptr, ptr %a
+  %from = mul i64 %n, %size
+  %to = mul i64 %was, %size
+  %much = sub i64 %to, %from
+  %fp = getelementptr inbounds i8, ptr %base, i64 %from
+  %few = icmp ult i64 %much, 65536
+  br i1 %few, label %wipe, label %back
+wipe:
+  %w = call ptr @memset(ptr %fp, i32 0, i64 %much)
+  br label %done
+back:
+  %up = add i64 %from, 4095
+  %page = and i64 %up, -4096
+  %rim = sub i64 %page, %from
+  %w2 = call ptr @memset(ptr %fp, i32 0, i64 %rim)
+  %ba = ptrtoint ptr %base to i64
+  %pa = add i64 %ba, %page
+  %rest = sub i64 %to, %page
+  %gone = call i64 @coal.sys(i64 28, i64 %pa, i64 %rest, i64 4)
+  br label %done
+done:
+  store i64 %n, ptr %cp
+  ret ptr null
+}
+
+define internal void @coal.let_go(ptr %a) noinline nounwind {
+  %rp = getelementptr inbounds { ptr, i64, i64 }, ptr %a, i32 0, i32 2
+  %room = load i64, ptr %rp
+  %none = icmp eq i64 %room, 0
+  br i1 %none, label %done, label %go
+go:
+  %base = load ptr, ptr %a
+  %ba = ptrtoint ptr %base to i64
+  %r = call i64 @coal.sys(i64 11, i64 %ba, i64 %room, i64 0)
+  store { ptr, i64, i64 } zeroinitializer, ptr %a
+  br label %done
+done:
+  ret void
+}
+"#
+
+/// `+items:Thing[..]`: starts with nothing in it.
+fn Cg.create_growing(mut g: Cg, mut f: Fx, name: str, ty: Ty, depth: u64, pos: u64) fails { Bad } {
+    if !g.linux { bad<()>(pos, "a kernel has nobody to ask for more memory, so an array there has a fixed size: +$name:u8[100] = 0")? }
+    if !sendable(ty) { bad<()>(pos, "$name cannot be made of ${g.show_ty(ty)}")? }
+    let slot = g.ground(mut f, Kept { name: name.clone(), ty, count: 0, grows: true })?
+    f.put("store $GROWN zeroinitializer, ptr $slot")
+    f.scope.push(Local { name: name.clone(), role: .Array, ty, a: slot, depth, grows: true, ends: true })
+}
+
+/// Where the items of the array at `scope[i]` start, and how many there are.
+fn Cg.array(g: Cg, mut f: Fx, i: u64) -> (str, str) {
+    let at = f.scope[i].a.clone()
+    if !f.scope[i].grows { return (at, "${f.scope[i].count}") }
+    let base = f.let("load ptr, ptr $at")
+    let cp = f.let("getelementptr inbounds $GROWN, ptr $at, i32 0, i32 1")
+    (base, f.let("load i64, ptr $cp"))
+}
+
+/// The address of item number `k`, which is known to be there.
+fn Cg.item_at(g: Cg, mut f: Fx, i: u64, base: str, k: str) -> str {
+    let ty = mem_ty(f.scope[i].ty)
+    if f.scope[i].grows { return f.let("getelementptr inbounds $ty, ptr $base, i64 $k") }
+    f.let("getelementptr inbounds [${f.scope[i].count} x $ty], ptr $base, i64 0, i64 $k")
+}
+
+/// `200 -> items.length`
+fn Cg.resize(mut g: Cg, mut f: Fx, value: u64, i: u64, pos: u64) fails { Bad } {
+    let v = g.expr(mut f, value)?
+    let n = g.fit(mut f, v, .Int(64), pos)?
+    let past = f.let("getelementptr ${mem_ty(f.scope[i].ty)}, ptr null, i64 1")
+    let size = f.let("ptrtoint ptr $past to i64")
+    let at = f.scope[i].a.clone()
+    let why = f.let("call ptr @coal.grow(ptr $at, i64 ${n.a}, i64 $size)")
+    g.calls.push((f.name.clone(), "coal.grow"))
+    g.check(mut f, why, pos)?
+}
+
+// ---------------------------------------------------------------- ending
+
+/// Whether something has to be done when a place of blueprint `b` ends. It has to be compiled already.
+fn Cg.mortal(g: Cg, b: u64) -> bool {
+    if g.ast.blueprints[b].core { return true }
+    for k in g.state[b] {
+        if k.grows { return true }
+        if k.ty is .Place(x) | .Group(x) { if g.mortal(x) { return true } }
+    }
+    false
+}
+
+/// `Name.end`: stops its thread, then gives back what it remembers, the last thing first.
+fn Cg.ender(mut g: Cg, b: u64) -> str {
+    let bp = g.ast.blueprints[b].name.clone()
+    let func = "$bp.end"
+    if g.funcs.contains(func) { return func }
+    g.funcs.insert(func.clone(), Called { func: func.clone() })
+    let f = Fx { name: func.clone() }
+    if g.ast.blueprints[b].core {
+        let at = f.let("getelementptr inbounds %$bp, ptr %self, i32 0, i32 ${g.core_at[b]}")
+        f.put("call void @coal.fire(ptr $at)")
+        g.calls.push((func.clone(), "coal.fire"))
+    }
+    let needs = g.ast.blueprints[b].needs.len()
+    let s = g.state[b].len()
+    while s > 0 {
+        s -= 1
+        let k = g.state[b][s].clone()
+        let dead = Local { name: k.name.clone(), role: .Var, ty: k.ty, a: "", count: k.count, grows: k.grows, ends: true }
+        if !g.dies(dead) { continue }
+        dead.a = f.let("getelementptr inbounds %$bp, ptr %self, i32 0, i32 ${needs + s}")
+        g.bury(mut f, dead)
+    }
+    f.put("ret void")
+    g.out.push("define internal void @$func(ptr %self) ${g.attrs()} {\nentry:\n${f.entry}  br label %start\nstart:\n${f.body}}\n\n")
+    func
+}
+
+fn Cg.dies(g: Cg, l: Local) -> bool {
+    if !l.ends { return false }
+    if l.grows { return true }
+    match l.ty { .Place(b) | .Group(b) => g.mortal(b), _ => false }
+}
+
+/// Ends what lies at `l.a`.
+fn Cg.bury(mut g: Cg, mut f: Fx, l: Local) {
+    if l.grows {
+        f.put("call void @coal.let_go(ptr ${l.a})")
+        g.calls.push((f.name.clone(), "coal.let_go"))
+        return
+    }
+    if l.ty is .Place(b) {
+        let func = g.ender(b)
+        f.put("call void @$func(ptr ${l.a})")
+        g.calls.push((f.name.clone(), func))
+        return
+    }
+    let .Group(b) = l.ty else { return }
+    let whole = g.group_ty(b, l.count)
+    let (k, next, past) = f.count_to("0", "${l.count}")
+    let alive = f.let("getelementptr inbounds $whole, ptr ${l.a}, i32 0, i32 1, i64 $k")
+    let who = f.let("getelementptr inbounds $whole, ptr ${l.a}, i32 0, i32 2, i64 $k")
+    g.bury_member(mut f, b, alive, who)
+    f.jump(next)
+    f.start(past)
+}
+
+/// Ends someone in a group, if there is someone.
+fn Cg.bury_member(mut g: Cg, mut f: Fx, b: u64, alive: str, who: str) {
+    if !g.mortal(b) { return }
+    let here = f.let("load i8, ptr $alive")
+    let there = f.let("icmp ne i8 $here, 0")
+    let yes = f.label("there")
+    let on = f.label("on")
+    f.put("br i1 $there, label %$yes, label %$on")
+    f.start(yes)
+    let func = g.ender(b)
+    f.put("call void @$func(ptr $who)")
+    g.calls.push((f.name.clone(), func))
+    f.jump(on)
+    f.start(on)
+}
+
+/// Ends everything that was created from `from` on, the last one first: files are closed, memory goes back, threads stop.
+fn Cg.shut(mut g: Cg, mut f: Fx, from: u64) {
+    let i = f.scope.len()
+    while i > from {
+        i -= 1
+        let l = f.scope[i].clone()
+        if g.dies(l) { g.bury(mut f, l) }
+        if l.opened != "" {
+            f.put("call void @coal.close(i32 ${l.opened})")
+            g.calls.push((f.name.clone(), "coal.close"))
+        }
+    }
+}

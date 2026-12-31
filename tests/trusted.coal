@@ -1,0 +1,58 @@
+// For tests/drivers.py: tries to write on a disk Coal did not make, before and after trusting it.
+<- dev { Serial }
+<- disk { Disk }
+<- fat { Fat, Open }
+<- pci { Pci }
+<- ram { Ram }
+<- usb { Usb }
+
+#Say(serial) <- text { *c : text {
+        ?? serial.status & 0x20
+        c -> serial.data
+} }
+
+#Work(say, disk, fat, opened:Open) {
+    write <- (path:text, text) {
+        path -> fat.look
+        -> opened.take
+        -> opened.empty
+        +at = 0
+        * at < text.length { at + ((at, text[at..]) -> opened.write) -> at }
+        0 -> opened.close
+        -> disk.settle
+    }
+    <- {
+        ? not disk.next_disk { fail "no disk" }
+        ? not disk.fat_part { fail "no FAT32" }
+        -> fat.start
+        ("/hello.txt", "changed too early\n") -> write ! why { "refused: \(why)\n" -> say }
+        -> disk.trust
+        ("/new.txt", 0) -> fat.create
+        +much:u8[3000] = 'n'
+        ("/new.txt", much[0..3000]) -> write
+        ("/hello.txt", "changed by us\n") -> write
+        "written\n" -> say
+    }
+}
+
+#Kernel(machine) {
+    +serial = Serial(machine @ 0x3F8)
+    +say = Say(serial)
+    +ram = Ram(machine)
+    +pci = Pci(machine)
+    +usb = Usb(machine, ram, pci)
+    +disk = Disk(machine, ram, pci, usb)
+    +fat = Fat(disk)
+    +opened = Open(disk, fat)
+    +work = Work(say, disk, fat, opened)
+    -> pci.scan
+    -> usb.start
+    +until = machine.clock.ms + 1500
+    * machine.clock.ms < until {
+        -> usb.poll
+        ?? usb.ready or machine.clock.ms & 15 == 0
+    }
+    -> work ! why { why -> say }
+    "that is all\n" -> say
+    !!
+}

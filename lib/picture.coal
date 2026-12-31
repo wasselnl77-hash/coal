@@ -1,0 +1,376 @@
+// Pictures: +p = Picture(20_000_000), bytes of a PNG -> p.read, then p.wide, p.high and (x, y) -> p.dot.
+// Every dot is one number, 0xAARRGGBB: how much of it is there, red, green, blue. 0xFF000000 is black.
+<- hash { Crc32 }
+<- many { Pile }
+<- pack { Pack, Unpack }
+
+mark = "PNG\r\n\x1A\n"
+
+big_end <- (data:text, at:u64) -> n:u64 { (data[at] -> u64) << 24 | (data[at + 1] -> u64) << 16 | (data[at + 2] -> u64) << 8 | data[at + 3] -> n }
+
+// The rule of Paeth: whichever neighbour is closest to left + up - corner
+guess <- (left:i32, up:i32, corner:i32) -> r:u8 {
+    +p = left + up - corner
+    +a = p > left ? p - left ! left - p
+    +b = p > up ? p - up ! up - p
+    +c = p > corner ? p - corner ! corner - p
+    (a <= b and a <= c ? left ! b <= c ? up ! corner) -> u8 -> r
+}
+
+// Mixes two colors, `much` of 255 parts of the second one, and how much is there of each counts
+over <- (under:u32, above:u32) -> r:u32 {
+    +a = above >> 24
+    +b = under >> 24
+    +rest = b * (255 - a) / 255
+    +all = a + rest
+    0 -> r
+    ? all > 0 {
+        +red = ((above >> 16 & 255) * a + (under >> 16 & 255) * rest) / all
+        +green = ((above >> 8 & 255) * a + (under >> 8 & 255) * rest) / all
+        +blue = ((above & 255) * a + (under & 255) * rest) / all
+        all << 24 | red << 16 | green << 8 | blue -> r
+    }
+}
+
+// No picture gets more than `most` dots
+#Picture(most:u64) {
+    +dots:u32[..]
+    +w:u64 = 0
+    +h:u64 = 0
+    +packed = Pile()
+    +unpack = Unpack(most * 8 + 8_000_000)
+    +pack = Pack()
+    +crc = Crc32()
+    +palette:u32[256] = 0
+    // Goes up with every change, so whoever shows it knows when to look again
+    +change:u64 = 0
+    +rows:u8[..]
+
+    wide -> n:u64 { w -> n }
+    high -> n:u64 { h -> n }
+    version -> n:u64 { change -> n }
+    // An empty one, all dots like this
+    make <- (wide_is:u64, high_is:u64, color:u32) {
+        ? wide_is == 0 or high_is == 0 { fail "a picture without any dots is none" }
+        ? wide_is > most or high_is > most / wide_is { fail "this picture is too big, \(wide_is) x \(high_is)" }
+        change + 1 -> change
+        wide_is -> w
+        high_is -> h
+        0 -> dots.length
+        w * h -> dots.length
+        ? color != 0 { *i : w * h { color -> dots[i] } }
+    }
+    dot <- (x:u64, y:u64) -> color:u32 { x < w and y < h ? dots[y * w + x] ! 0 -> color }
+    put <- (x:u64, y:u64, color:u32) {
+        ? x < w and y < h { color -> dots[y * w + x] }
+        change + 1 -> change
+    }
+    // Like `put`, but what is half there is mixed with what was there before
+    mix <- (x:u64, y:u64, color:u32) {
+        ? x < w and y < h { (dots[y * w + x], color) -> over -> dots[y * w + x] }
+        change + 1 -> change
+    }
+    // What it looks like at x, y when it is drawn `to_w` wide and `to_h` high. Smaller ones take the middle of all dots.
+    scaled <- (x:u64, y:u64, to_w:u64, to_h:u64) -> color:u32 {
+        0 -> color
+        ? x >= to_w or y >= to_h or w == 0 { done }
+        ? to_w < w or to_h < h {
+            +x0 = x * w / to_w
+            +y0 = y * h / to_h
+            +x1 = (x + 1) * w / to_w
+            +y1 = (y + 1) * h / to_h
+            +a = 0
+            +r = 0
+            +g = 0
+            +b = 0
+            +n = 0
+            *j : y0..(y1 > y0 ? y1 ! y0 + 1) {
+                *i : x0..(x1 > x0 ? x1 ! x0 + 1) {
+                    +c:u64 = dots[j * w + i]
+                    +there = c >> 24
+                    a + there -> a
+                    r + (c >> 16 & 255) * there -> r
+                    g + (c >> 8 & 255) * there -> g
+                    b + (c & 255) * there -> b
+                    n + 1 -> n
+                }
+            }
+            ? a > 0 { ((a / n) << 24 | (r / a) << 16 | (g / a) << 8 | b / a) -> u32 -> color }
+            done
+        }
+        ? to_w == w and to_h == h {
+            dots[y * w + x] -> color
+            done
+        }
+        // Between four dots, in 256 steps
+        +fx = ((x * 2 + 1) * w * 128 / to_w -> i64) - 128
+        +fy = ((y * 2 + 1) * h * 128 / to_h -> i64) - 128
+        +px = fx < 0 ? 0 ! fx
+        +py = fy < 0 ? 0 ! fy
+        +i = px / 256 -> u64
+        +j = py / 256 -> u64
+        +sx = px % 256 -> u64
+        +sy = py % 256 -> u64
+        +i2 = i + 1 < w ? i + 1 ! i
+        +j2 = j + 1 < h ? j + 1 ! j
+        +a = 0
+        +r = 0
+        +g = 0
+        +b = 0
+        *k : 4 {
+            +c:u64 = dots[(k < 2 ? j ! j2) * w + (k % 2 == 0 ? i ! i2)]
+            +much = (k < 2 ? 256 - sy ! sy) * (k % 2 == 0 ? 256 - sx ! sx) * (c >> 24)
+            a + much -> a
+            r + (c >> 16 & 255) * much -> r
+            g + (c >> 8 & 255) * much -> g
+            b + (c & 255) * much -> b
+        }
+        ? a > 0 { (a / 65536 << 24 | (r / a) << 16 | (g / a) << 8 | b / a) -> u32 -> color }
+    }
+
+    // Takes the bytes of a PNG file of any kind
+    read <- data:text {
+        ? data.length < 45 or data[0] != 0x89 or data[1..8] != mark or data[12..16] != "IHDR" { fail "this is not a PNG picture" }
+        +wide_is = (data, 16) -> big_end
+        +high_is = (data, 20) -> big_end
+        +deep:u64 = data[24]
+        +kind:u64 = data[25]
+        +woven = data[28] == 1
+        ? data[26] != 0 or data[27] != 0 or data[28] > 1 { fail "this kind of PNG is not known" }
+        +channels = kind == 0 or kind == 3 ? 1 ! kind == 2 ? 3 ! kind == 4 ? 2 ! kind == 6 ? 4 ! 0
+        +small = deep == 1 or deep == 2 or deep == 4
+        ? channels == 0 or not (deep == 8 or (deep == 16 and kind != 3) or (small and channels == 1)) { fail "this kind of PNG is not known" }
+        (wide_is, high_is, 0) -> make
+        -> packed.clear
+        *i : 256 { 0xFF000000 -> palette[i] }
+        +colors = 0
+        // One color that means nothing is there
+        +has_hole = false
+        +hole:u16[3] = 0
+        +at = 8
+        +over_now = false
+        * not over_now {
+            ? at + 12 > data.length { fail "the picture ends too early" }
+            +n = (data, at) -> big_end
+            ? n > data.length - at - 12 { fail "the picture ends too early" }
+            +name = data[at + 4..at + 8]
+            +body = data[at + 8..at + 8 + n]
+            -> crc.clear
+            data[at + 4..at + 8 + n] -> crc
+            ? crc.now != ((data, at + 8 + n) -> big_end) { fail "the checksum is wrong, something in the picture changed" }
+            at + 12 + n -> at
+            ? name == "IDAT" { body -> packed }
+            ? name == "IEND" { true -> over_now }
+            ? name == "PLTE" {
+                ? n > 768 or n % 3 != 0 { fail "the colors of this picture are broken" }
+                n / 3 -> colors
+                *i : colors { 0xFF000000 | (body[i * 3] -> u32) << 16 | (body[i * 3 + 1] -> u32) << 8 | body[i * 3 + 2] -> palette[i] }
+            }
+            ? name == "tRNS" {
+                ? kind == 3 {
+                    ? n > 256 { fail "the colors of this picture are broken" }
+                    *i : n { palette[i] & 0xFFFFFF | (body[i] -> u32) << 24 -> palette[i] }
+                }
+                ? kind == 0 and n == 2 {
+                    true -> has_hole
+                    (body[0] -> u16) << 8 | body[1] -> hole[0]
+                }
+                ? kind == 2 and n == 6 {
+                    true -> has_hole
+                    *i : 3 { (body[i * 2] -> u16) << 8 | body[i * 2 + 1] -> hole[i] }
+                }
+            }
+        }
+        ? kind == 3 and colors == 0 { fail "the colors of this picture are missing" }
+        packed.all -> unpack.zlib
+        -> packed.clear
+        +step = channels * deep < 8 ? 1 ! channels * deep / 8
+        // One row above that is all zeros, and the row that is being read
+        +from = 0
+        *pass : woven ? 7 ! 1 {
+            +x0 = woven ? first_x[pass] ! 0
+            +y0 = woven ? first_y[pass] ! 0
+            +dx = woven ? step_x[pass] ! 1
+            +dy = woven ? step_y[pass] ! 1
+            ? x0 >= w or y0 >= h { next }
+            +pw = (w - x0 + dx - 1) / dx
+            +ph = (h - y0 + dy - 1) / dy
+            +long = (pw * channels * deep + 7) / 8
+            ? (long + 1) * ph > unpack.count - from { fail "the picture ends too early" }
+            0 -> rows.length
+            long * 2 -> rows.length
+            *y : ph {
+                +raw = unpack.all[from..from + long + 1]
+                from + long + 1 -> from
+                +old = y % 2 == 0 ? long ! 0
+                +new = long - old
+                raw[1..] -> rows[new..new + long]
+                ? raw[0] == 1 { *i : step..long { rows[new + i] + rows[new + i - step] -> rows[new + i] } }
+                ? raw[0] == 2 { *i : long { rows[new + i] + rows[old + i] -> rows[new + i] } }
+                ? raw[0] == 3 {
+                    *i : long {
+                        +left:u32 = i < step ? 0 ! rows[new + i - step]
+                        rows[new + i] + ((left + rows[old + i]) / 2 -> u8) -> rows[new + i]
+                    }
+                }
+                ? raw[0] == 4 {
+                    *i : long {
+                        +left:u8 = i < step ? 0 ! rows[new + i - step]
+                        +corner:u8 = i < step ? 0 ! rows[old + i - step]
+                        rows[new + i] + ((left -> i32, rows[old + i] -> i32, corner -> i32) -> guess) -> rows[new + i]
+                    }
+                }
+                ? raw[0] > 4 { fail "the picture is broken" }
+                *x : pw {
+                    +to = (y0 + y * dy) * w + x0 + x * dx
+                    +i = new + x * step
+                    ? kind == 6 and deep == 8 {
+                        (rows[i + 3] -> u32) << 24 | (rows[i] -> u32) << 16 | (rows[i + 1] -> u32) << 8 | rows[i + 2] -> dots[to]
+                        next
+                    }
+                    ? small {
+                        +bit = x * deep
+                        +v = (rows[new + bit / 8] -> u32) >> 8 - deep - bit % 8 & ((1 -> u32) << deep) - 1
+                        ? kind == 3 {
+                            palette[v] -> dots[to]
+                            next
+                        }
+                        +g = v * 255 / (((1 -> u32) << deep) - 1)
+                        +there:u32 = has_hole and v == hole[0] ? 0 ! 0xFF000000
+                        there | g << 16 | g << 8 | g -> dots[to]
+                        next
+                    }
+                    ? kind == 3 {
+                        palette[rows[i]] -> dots[to]
+                        next
+                    }
+                    // Of 16 bits the first 8 are enough to look at
+                    +bytes = deep / 8
+                    +r:u32 = rows[i]
+                    +g:u32 = channels < 3 ? rows[i] ! rows[i + bytes]
+                    +b:u32 = channels < 3 ? rows[i] ! rows[i + bytes * 2]
+                    +a:u32 = channels % 2 == 0 ? rows[i + bytes * (channels - 1)] ! 255
+                    ? has_hole {
+                        +same = true
+                        *c : channels {
+                            +v:u32 = rows[i + c * bytes]
+                            ? deep == 16 { v << 8 | rows[i + c * 2 + 1] -> v }
+                            ? v != hole[c] { false -> same }
+                        }
+                        ? same { 0 -> a }
+                    }
+                    a << 24 | r << 16 | g << 8 | b -> dots[to]
+                }
+            }
+        }
+        -> unpack.clear
+        0 -> rows.length
+    }
+    // The other way: afterwards the PNG file is in p.png
+    write <- {
+        ? w == 0 { fail "there is no picture yet" }
+        +whole = true
+        *i : w * h {
+            ? dots[i] >> 24 != 255 {
+                false -> whole
+                leave
+            }
+        }
+        +n = whole ? 3 ! 4
+        -> packed.clear
+        // Every row says which way makes it small: as it is, or only what is different from the row above or the dot before
+        0 -> rows.length
+        w * n * 3 -> rows.length
+        +long = w * n
+        *y : h {
+            *x : w {
+                +c = dots[y * w + x]
+                +i = long * 2 + x * n
+                c >> 16 -> u8 -> rows[i]
+                c >> 8 -> u8 -> rows[i + 1]
+                c -> u8 -> rows[i + 2]
+                ? n == 4 { c >> 24 -> u8 -> rows[i + 3] }
+            }
+            +best = 0
+            +least = 0xFFFFFFFFFFFFFFFF
+            *way : 3 {
+                +sum = 0
+                *i : long {
+                    +v = rows[long * 2 + i]
+                    ? way == 1 { v - (i < n ? 0 ! rows[long * 2 + i - n]) -> v }
+                    ? way == 2 { v - rows[long + i] -> v }
+                    sum + (v < 128 ? v ! 256 - v) -> sum
+                }
+                ? sum < least {
+                    sum -> least
+                    way -> best
+                }
+            }
+            best -> u8 -> packed.byte
+            *i : long {
+                +v = rows[long * 2 + i]
+                ? best == 1 { v - (i < n ? 0 ! rows[long * 2 + i - n]) -> v }
+                ? best == 2 { v - rows[long + i] -> v }
+                v -> packed.byte
+            }
+            rows[long * 2..long * 3] -> rows[long..long * 2]
+        }
+        packed.all -> pack.zlib
+        -> packed.clear
+        "?" -> packed
+        0x89 -> packed[0]
+        mark -> packed
+        +head:u8[13] = 0
+        *k : 4 {
+            w >> 24 - k * 8 -> u8 -> head[k]
+            h >> 24 - k * 8 -> u8 -> head[4 + k]
+        }
+        8 -> head[8]
+        (n == 3 ? 2 ! 6) -> head[9]
+        ("IHDR", head[0..]) -> part
+        ("IDAT", pack.all) -> part
+        ("IEND", "") -> part
+        -> pack.clear
+    }
+    part <- (name:text, body:text) {
+        *k : 4 { body.length >> 24 - k * 8 -> u8 -> packed.byte }
+        name -> packed
+        body -> packed
+        -> crc.clear
+        name -> crc
+        body -> crc
+        *k : 4 { crc.now >> 24 - k * 8 -> u8 -> packed.byte }
+    }
+    png -> t:text { packed.all -> t }
+}
+
+first_x = [0, 4, 0, 2, 0, 1, 0]
+first_y = [0, 0, 4, 0, 2, 0, 1]
+step_x = [8, 8, 4, 4, 2, 2, 1]
+step_y = [8, 8, 8, 4, 4, 2, 2]
+
+test "there and back" {
+    +p = Picture(100_000)
+    +q = Picture(100_000)
+    *n : 1..20 {
+        (n * 7, n * 3, 0) -> p.make
+        *y : p.high { *x : p.wide { (x, y, (x * 9 ^ y * 31) * 0x10305 | (n % 2 == 0 ? 0xFF000000 ! x * 5 & 255 << 24) -> u32) -> p.put } }
+        -> p.write
+        p.png -> q.read
+        must q.wide == p.wide and q.high == p.high
+        *y : p.high { *x : p.wide { must ((x, y) -> p.dot) == ((x, y) -> q.dot) } }
+    }
+}
+
+test "in other sizes" {
+    +p = Picture(100)
+    (2, 1, 0xFF000000) -> p.make
+    (1, 0, 0xFFFFFFFF) -> p.put
+    must ((0, 0, 1, 1) -> p.scaled) == 0xFF7F7F7F
+    must ((0, 0, 4, 2) -> p.scaled) == 0xFF000000 and ((3, 1, 4, 2) -> p.scaled) == 0xFFFFFFFF
+    must ((1, 0, 4, 2) -> p.scaled) == 0xFF3F3F3F
+    (0, 0, 0x80FF0000) -> p.mix
+    must ((0, 0) -> p.dot) == 0xFF800000
+    (11, 10, 0) -> p.make ! { (1, 1, 5) -> p.make }
+    must ((0, 0) -> p.dot) == 5
+}

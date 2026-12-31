@@ -1,4 +1,4 @@
-// What is plugged in. A device is a number: bus, slot and function put together.
+// For a kernel: what is plugged in. A device is a number: bus, slot and function put together.
 
 #Config(port) {
     pick:u32  -> @0

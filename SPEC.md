@@ -1,4 +1,4 @@
-# Coal 0.5
+# Coal 0.6
 
 What the language is, exactly. To learn it, read `docs/GUIDE.md`. Files end in `.coal`, the command is `coal`.
 
@@ -163,12 +163,42 @@ it doesn't compile.
 
 `$stack:128` behind a door is a promise about everything it uses, measured on the finished machine code. If it can't be
 kept, there is no program. A kernel's own stack is made as big as was proven to be needed.
-There is no heap. `$heap:0` may be written and is always true.
+`$heap:0` promises that nothing in here can grow, and is checked as well. Without arrays that grow there is no heap at all.
+
+## Arrays that grow
+
+`+items:Thing[..]` starts empty. `n -> items.length` makes it longer or shorter; what is new is empty. Everything else works as
+with other arrays, and reaching past the end is noticed the same way.
+
+- It never moves, so what points into it stays right while it grows. Making it shorter gives the memory back.
+- Longer fails with `there is not that much memory` when there is none, so this can be caught.
+- It ends with its block or its place. Only Linux and Mac programs have them, a kernel has pages (`ram`).
+
+## Places with a core of their own
+
+`#Worker(x) $core { }` runs beside everything else, on a thread of its own. Nothing else about it changes:
+
+- `x ~> worker` copies the message into its queue (64 KB, or `$queue:n`) and goes on at once. It works through them in order.
+- `<~ worker` waits until it is done, and reports its first failure. Leaving without it doesn't compile.
+- `x -> worker` and asking it something first wait until it is done.
+- Two of them can never touch the same thing. What a worker needs is copied (numbers, fixed text) or handed over for good with
+  `=>`, together with everything behind it. Anything that would be shared doesn't compile.
+- A record with `text` in it can't be sent, because the text would still belong to the sender. A `note` can.
+- `+crew:Worker[8]` is a group as always, `*w : crew { x ~> w }`, `<~ crew`. `linux.cores` says how many cores there are.
+- Only for Linux programs.
 
 ## Imports
 
 `<- dev { Serial, Vga }` looks for `dev.coal` next to the file, then in the library. `<- parts/bar { X }` and `<- ../bar { X }` start
 at the folder of the file. A file never finds itself. Imports bring blueprints, records, calculations and fixed values, never access, and what is not used adds nothing. Two files can use the same names.
+
+**Packages.** `coal get github.com/somebody/thing` puts the `.coal` files of a git repository into `packages/thing`, and
+`coal get github.com/somebody/thing@v1.2 other_name` takes a version and another name. Then `<- thing { X }` means `thing.coal` in there,
+and `<- thing/part { X }` any other file. What a package needs itself comes along.
+
+`coal.lock` keeps source, commit and a SHA-256 sum. It belongs into your git, `packages` doesn't have to: `coal get` alone brings
+back exactly what the lock says. A package that was changed, here or where it comes from, is refused. Nothing in a package is
+run while it is fetched. The compiler never goes to the internet by itself.
 
 ## A Linux program
 
@@ -185,6 +215,20 @@ at the folder of the file. A file never finds itself. Imports bring blueprints, 
 | `linux.env[i]`, `linux.env_count` | all of them, like `HOME=/home/ada` |
 | `linux.clock.ms`, `linux.clock.unix` | time that only goes forward, and seconds since 1970 |
 | `linux.random.next` | a random `u64` |
+
+## A program for a Mac
+
+`coal build FILE --mac` makes a program for Macs with an Intel processor out of a `#Main(linux)`, as long as nothing in it asks
+Linux itself: files, arguments, the environment, time, random numbers and growing arrays work, windows and the network don't.
+
+`#Main(mach)` is only for Macs. It has the same things under the name `mach`, and also
+
+| | |
+|---|---|
+| `(28, 0) -> mach.trap` | asks Mach, the kernel inside: a number and up to six values |
+| `(20, 0) -> mach.call` | asks the Unix around it. Below zero it is a mistake |
+
+`lib/mach.coal` has `Mailbox`, a port that messages are sent to, and `Task`. Apple does not promise that these numbers stay the same.
 
 ## A kernel
 
@@ -225,8 +269,11 @@ All of them together can be 1 GB. A program that could need more than 7 MB of st
 
 ## What is not there
 
-- One processor core, x86-64 only, and no protection between places except the one the compiler checks.
-- No heap, no recursion, no arrays in records, no decimal numbers in kernels.
+- x86-64 only, and no protection between places except the one the compiler checks. Kernels and Mac programs have one core.
+- No recursion, no arrays in records, no decimal numbers in kernels.
+- Programs for a Mac were never started on one. They run on `tests/mac.c`, which loads them and answers like Apple's kernel does, as
+  far as its source says. Macs with Apple's own processors would have to translate them, and nobody has tried.
+- `picture` reads PNG and nothing else. `sound` needs PulseAudio or PipeWire, and its files are WAV with 16 bits.
 - Windows need a Wayland desktop, and the font has Latin letters only. The clipboard only takes text. Bars and what floats
   need `wlr-layer-shell`, which GNOME does not have. A window is drawn at most three times as big, and twice when it can
   have more than a million dots; the desktop does the rest, and that is less sharp.
@@ -235,7 +282,8 @@ All of them together can be 1 GB. A program that could need more than 7 MB of st
   ask whether a certificate was called back. No expert has checked it.
 - Without Clang, long calculations take longer, see the README. Both ways follow the same rules, and random programs are
   compared to make sure.
-- No imports from the internet. Drivers are not part of the language, `os/` has some to copy from.
+- The drivers in the library know NVMe, SATA, IDE, USB sticks, keyboards and mice, Intel's old network cards and FAT32. No Wi-Fi, no
+  graphics cards.
 - UEFI only starts disk images of kernels that use `machine.info`, and only with Secure Boot switched off.
 - With Clang, Linux programs are built for the processor they are built on, and may not start on an older one. `--any` avoids that.
 - Everything was tested in QEMU. Nobody has started it on a real computer yet.

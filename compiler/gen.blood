@@ -27,12 +27,26 @@ struct Cg {
     busy_consts: Vec<str> = []
     calls: Vec<(str, str)> = []
     limits: Vec<Limit> = []
+    /// Who promised `$heap:0`.
+    still: Vec<Limit> = []
     linux: bool = false
     /// Whether `~>` appears anywhere; without it no place carries a queue.
     bundles: bool = false
     /// Every mistake so far, and names that do not exist because of one.
     mistakes: Vec<Bad> = []
     lost: Vec<str> = []
+    /// #Main has created something that may work on its own, so nothing is new for sure any more.
+    started: bool = false
+    /// Functions that several cores may run at once: big things there lie on the stack. And who has big things elsewhere.
+    on_stack: Vec<str> = []
+    big_in: Vec<str> = []
+    /// For a Mac, and whether it says so itself with `#Main(mach)`.
+    mac: bool = false
+    mach: bool = false
+    /// Some blueprint has `$core`. Which field knows its thread, and the messages that can reach one.
+    crewed: bool = false
+    core_at: Vec<u64> = []
+    takes: Vec<str> = []
     wrong_consts: Vec<str> = []
 }
 
@@ -121,6 +135,7 @@ fn Cg.show_ty(g: Cg, t: Ty) -> str {
         .Clock => "the clock",
         .Random => "random",
         .Linux => "linux",
+        .Mach => "mach",
         .Place(i) => "a ${g.ast.blueprints[i].name}",
         .Group(i) => "a group of ${g.ast.blueprints[i].name}",
         .Record(i) => "a ${g.ast.records[i].name}",
@@ -187,6 +202,7 @@ fn Cg.room(mut g: Cg) {
     g.fields.push([])
     g.state.push([])
     g.queue_at.push(0)
+    g.core_at.push(0)
     g.leaks.push(0)
 }
 
@@ -221,6 +237,7 @@ fn Cg.type_named(mut g: Cg, name: str, sizes: Vec<u64>, me: Option<u64>, pos: u6
     if name == "machine" { found = .Some(.Machine) }
     if name == "file" { found = .Some(.File) }
     if name == "linux" { found = .Some(.Linux) }
+    if name == "mach" { found = .Some(.Mach) }
     if name == "clock" { found = .Some(.Clock) }
     if name == "random" { found = .Some(.Random) }
     if g.find_record(name) is .Some(r) { found = .Some(.Record(r)) }
@@ -401,7 +418,7 @@ fn Cg.kept_ty(g: Cg, k: Kept) -> str {
     match k.ty {
         .Place(b) => "%${g.ast.blueprints[b].name}",
         .Group(b) => g.group_ty(b, k.count),
-        _ => if k.count > 0 { "[${k.count} x ${mem_ty(k.ty)}]" } else { mem_ty(k.ty) },
+        _ => if k.grows { GROWN.clone() } else if k.count > 0 { "[${k.count} x ${mem_ty(k.ty)}]" } else { mem_ty(k.ty) },
     }
 }
 
@@ -505,7 +522,7 @@ fn Cg.make(mut g: Cg, mut f: Fx, name: str, node: u64, dest: str, b: u64) -> Loc
             a = f.scope[i].a.clone()
         } else if want is .Port | .Memory | .File {
             let like = if want is .File { "linux @ 1 or linux @ \"notes.txt\"" } else { "machine @ 0x3F8" }
-            let root: Ty = if want is .File { .Linux } else { .Machine }
+            let root: Ty = if want is .File { if g.mach { .Mach } else { .Linux } } else { .Machine }
             if !(g.ast.nodes[arg].kind is .At) { bad<()>(arg_pos, "$made needs ${g.show_ty(want)}, like $like")? }
             let owner = g.ast.nodes[arg].kids[0]
             let owner_name = g.ast.nodes[owner].text.clone()
@@ -571,15 +588,16 @@ fn Cg.make(mut g: Cg, mut f: Fx, name: str, node: u64, dest: str, b: u64) -> Loc
                 arg_name = "=> $arg_name"
             }
             if local.uses.contains(arg_name) { bad<()>(arg_pos, "$made gets $arg_name twice")? }
+            if g.ast.blueprints[b].core { g.alone(f, b, arg, hands, arg_pos)? }
             local.uses.push(arg_name)
             a = ptr
         } else if want is .Machine {
             let is_machine = g.ast.nodes[arg].kind is .Name && f.find(g.ast.nodes[arg].text) is .Some(i) && f.scope[i].ty is .Machine
             if !is_machine { bad<()>(arg_pos, "$made needs the machine itself")? }
             a = "null"
-        } else if want is .Linux {
-            let is_linux = g.ast.nodes[arg].kind is .Name && f.find(g.ast.nodes[arg].text) is .Some(i) && f.scope[i].ty is .Linux
-            if !is_linux { bad<()>(arg_pos, "$made needs linux")? }
+        } else if want is .Linux | .Mach {
+            let is_it = g.ast.nodes[arg].kind is .Name && f.find(g.ast.nodes[arg].text) is .Some(i) && f.scope[i].ty == want
+            if !is_it { bad<()>(arg_pos, "$made needs ${g.show_ty(want)}")? }
             a = "0"
         } else {
             let v = g.expr_for(mut f, arg, want)?
@@ -666,6 +684,7 @@ fn Cg.made_by(mut g: Cg, f: Fx, node: u64) -> u64 fails { Bad } {
 
 /// Bytes something takes, roughly.
 fn Cg.weight(g: Cg, k: Kept) -> u64 {
+    if k.grows { return 24 }
     let one: u64 = match k.ty {
         .Place(b) | .Group(b) => {
             let sum: u64 = 0
@@ -698,15 +717,16 @@ fn Cg.ground(mut g: Cg, mut f: Fx, k: Kept) -> str fails { Bad } {
     }
     // Big things never lie on the stack of a Linux program. No door leads back to itself, so there is only ever one
     // of each, and it can have a fixed place. Linux hands that memory out as zeros, page by page, when it is used.
-    if g.linux {
+    if g.linux && !g.on_stack.contains(f.name) {
         let size = g.weight(k)
         if size >= 16384 {
             if g.big + size >= 0x40000000 { fail Bad { pos: g.at, msg: "with ${k.name} this program needs more than 1 GB at once" } }
             g.big += size
             g.bigs += 1
+            g.big_in.push(f.name.clone())
             g.data.push("@big.${g.bigs} = internal global $ty zeroinitializer, align 16\n")
             // What #Main creates outside of loops is created once, everything else may find old things there.
-            f.put("store i8 ${if f.root && f.loops.len() == 0 { "0" } else { "1" }}, ptr @coal.dirty")
+            f.put("store i8 ${if f.root && f.loops.len() == 0 && !g.started { "0" } else { "1" }}, ptr @coal.dirty")
             return "@big.${g.bigs}"
         }
     }
@@ -794,6 +814,8 @@ fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
         let dest = g.ground(mut f, Kept { name: name.clone(), ty: .Place(b), count: 0 })?
         let local = g.make(mut f, name, kid, dest, b)?
         local.quiet = !g.holds_back(b, 0)?
+        local.ends = true
+        if f.root && g.mortal(b) { g.started = true }
         f.scope.push(move local)
         if g.born_leaking(b, 0)? { f.mark(name, true) }
         return
@@ -811,6 +833,11 @@ fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     else if second || first > 1 { bad<()>(pos, "$wanted has no size of its own, so one number in brackets is enough")? }
     if sized {
         let size = g.ast.nodes[n].kids[if has_size { 1 + first } else { 1 }]
+        if g.ast.nodes[size].kind is .Grows {
+            if !(g.ast.nodes[kid].kind is .Nothing) { bad<()>(pos, "$name starts empty and grows later: +$name:$wanted[..], then 10 -> $name.length")? }
+            let of = if wanted == "" { bad(pos, "say what $name is made of: +$name:u8[..]")? } else { g.type_named(full, own, f.me, pos)? }
+            return g.create_growing(mut f, name, of, depth, pos)?
+        }
         if !(g.ast.nodes[size].kind is .Nothing) {
             count = g.known_number(size, f.me)?
             counted = true
@@ -834,7 +861,8 @@ fn Cg.create(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
         f.jump(next)
         f.start(past)
         if g.linux { g.calls.push((f.name.clone(), "memset")) }
-        f.scope.push(Local { name, role: .Group, ty: .Group(b), a: dest, count, depth })
+        if f.root && g.mortal(b) { g.started = true }
+        f.scope.push(Local { name, role: .Group, ty: .Group(b), a: dest, count, depth, ends: true })
         return
     }
     if !(ty is .Lit) && !sendable(ty) { bad<()>(pos, "$name cannot be ${g.show_ty(ty)}")? }
@@ -993,13 +1021,14 @@ fn Cg.send(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
             if asked && through != "" { f.mark(through, true) }
         },
         .Local(i) => g.send_local(mut f, value, i, to, asked, soon)?,
+        .Unix | .Trap => bad(pos, "the kernel answers: +r = (...) -> $name.${g.ast.nodes[to].extra}")?,
         .Call => bad(pos, "Linux answers, below zero if something went wrong: +r = (...) -> linux.call")?,
         .Row(b, reg) => {
             if asked { bad<()>(pos, "memory gets everything right away, use ->")? }
             let r = g.register(mut f, b, "%self", reg, .None, pos, true)?
             if r.readable { bad<()>(pos, "$reg can only be read, its arrow is <-")? }
             let base = f.let("inttoptr i64 ${r.base} to ptr")
-            g.copy_to(mut f, value, base, r.count, to)?
+            g.copy_to(mut f, value, base, "${r.count}", to)?
         },
     }
 }
@@ -1183,7 +1212,8 @@ fn Cg.send_local(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64, asked: bool,
             g.keep(mut f, x, spot)
             return
         }
-        if how == TO_PLAIN { bad<()>(pos, "$name is ${f.scope[i].count} items, pick one like $name[0], or $name[0..] to copy a text in")? }
+        if how == TO_PLAIN && part == "length" && f.scope[i].grows { return g.resize(mut f, value, i, pos)? }
+        if how == TO_PLAIN { bad<()>(pos, "$name is ${if f.scope[i].grows { "many" } else { "${f.scope[i].count}" }} items, pick one like $name[0], or $name[0..] to copy a text in")? }
         return g.copy_in(mut f, value, i, to)?
     }
     if how != TO_PLAIN { bad<()>(pos, "$name is not an array")? }
@@ -1230,18 +1260,18 @@ fn Cg.send_local(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64, asked: bool,
 fn Cg.copy_in(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64) fails { Bad } {
     let pos = g.ast.nodes[to].pos
     if f.scope[i].ty != Ty.Int(8) { bad<()>(pos, "text only fits into an array of u8")? }
-    let base = f.scope[i].a.clone()
-    g.copy_to(mut f, value, base, f.scope[i].count, to)?
+    let (base, count) = g.array(mut f, i)
+    g.copy_to(mut f, value, base, count, to)?
 }
 
 /// The same for any row of `count` bytes at `base`.
-fn Cg.copy_to(mut g: Cg, mut f: Fx, value: u64, base: str, count: u64, to: u64) fails { Bad } {
+fn Cg.copy_to(mut g: Cg, mut f: Fx, value: u64, base: str, count: str, to: u64) fails { Bad } {
     let pos = g.ast.nodes[to].pos
     let kids = g.ast.nodes[to].kids.clone()
     let v = g.expr(mut f, value)?
     let x = g.fit(mut f, v, .Text, pos)?
     let to_end: Option<u64> = if kids.len() > 1 { .Some(kids[1]) } else { .None }
-    let (at, room) = g.cut(mut f, base, "$count", kids[0], to_end, pos)?
+    let (at, room) = g.cut(mut f, base, count, kids[0], to_end, pos)?
     let ok = f.let("icmp ${if to_end.is_some() { "eq" } else { "ule" }} i64 ${x.b}, $room")
     let good = f.label("fits")
     let out = f.label("toolong")
@@ -1261,8 +1291,7 @@ fn Cg.read_file(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64) -> Val fails 
     let v = g.expr(mut f, value)?
     if !(v.ty is .File) { bad<()>(pos, "an array only answers a file: +got = file -> ${f.scope[i].name}")? }
     if f.scope[i].ty != Ty.Int(8) { bad<()>(pos, "files are bytes, so they need an array of u8")? }
-    let at = f.scope[i].a.clone()
-    let len = "${f.scope[i].count}"
+    let (at, len) = g.array(mut f, i)
     if how != TO_PLAIN {
         if how == TO_ITEM { bad<()>(pos, "say how much may come in: ${f.scope[i].name}[0..10]")? }
         let end: Option<u64> = if kids.len() > 1 { .Some(kids[1]) } else { .None }
@@ -1360,6 +1389,13 @@ fn Cg.settler(mut g: Cg, b: u64) -> str fails { Bad } {
     let f = Fx { name: func.clone() }
     let slot = f.slot("ptr")
     f.put("store ptr null, ptr $slot")
+    if g.ast.blueprints[b].core {
+        let at = f.let("getelementptr inbounds %$bp, ptr %self, i32 0, i32 ${g.core_at[b]}")
+        let c = f.let("load ptr, ptr $at")
+        let first = f.let("call ptr @coal.settled(ptr $c)")
+        g.calls.push((func.clone(), "coal.settled"))
+        f.keep_first(slot, first)
+    }
     let needs = g.ast.blueprints[b].needs.len()
     for k in 0..needs {
         let ty = g.need_ty(b, k)?
@@ -1420,7 +1456,7 @@ fn Ast.sends_soon(a: Ast, n: u64, own: Vec<str>) -> bool {
 
 /// Whether something can wait inside of blueprint `b` itself, not only in what it was handed.
 fn Cg.holds_back(mut g: Cg, b: u64, deep: u64) -> bool fails { Bad } {
-    if deep > 64 || g.has_queue(b)? { return true }
+    if deep > 64 || g.ast.blueprints[b].core || g.has_queue(b)? { return true }
     let todo = g.ast.blueprints[b].init.clone()
     while todo.len() > 0 {
         let n = todo.pop() ?? 0
@@ -1434,7 +1470,7 @@ fn Cg.holds_back(mut g: Cg, b: u64, deep: u64) -> bool fails { Bad } {
 
 /// Whether anything sent to blueprint `b` can end up in a queue: it writes to a file, or something it needs or holds does.
 fn Cg.can_wait(mut g: Cg, b: u64, deep: u64) -> bool fails { Bad } {
-    if deep > 64 || g.has_queue(b)? { return true }
+    if deep > 64 || g.ast.blueprints[b].core || g.has_queue(b)? { return true }
     for k in 0..g.ast.blueprints[b].needs.len() {
         if g.need_ty(b, k)? is .Place(other) { if g.can_wait(other, deep + 1)? { return true } }
     }
@@ -1555,8 +1591,9 @@ fn Cg.end(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     if f.scope[i].pending { bad<()>(pos, "things may still be on the way to $name, wait for them with <~ $name")? }
     if kids.len() > 0 {
         if !(f.scope[i].role is .Group) { bad<()>(pos, "$name is not a group")? }
-        let (_, alive, _) = g.member_at(mut f, i, kids[0], pos)?
+        let (b, alive, who) = g.member_at(mut f, i, kids[0], pos)?
         let used = f.scope[i].a.clone()
+        g.bury_member(mut f, b, alive, who)
         f.leave_group(alive, used)
         return
     }
@@ -1564,14 +1601,18 @@ fn Cg.end(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
     if f.scope[i].alive != "" {
         let alive = f.scope[i].alive.clone()
         let used = f.scope[i].used.clone()
+        let who = f.scope[i].a.clone()
+        if f.scope[i].ty is .Place(b) { g.bury_member(mut f, b, alive, who) }
         f.leave_group(alive, used)
     } else {
         if f.scope[i].depth != f.depth { bad<()>(pos, "$name can only end in the block that created it")? }
         for other in f.scope {
             if other.uses.contains(name) { bad<()>(pos, "$name cannot end yet, ${other.name} still uses it")? }
         }
-        if f.scope[i].opened != "" {
-            f.put("call void @coal.close(i32 ${f.scope[i].opened})")
+        let l = f.scope[i].clone()
+        if g.dies(l) { g.bury(mut f, l) }
+        if l.opened != "" {
+            f.put("call void @coal.close(i32 ${l.opened})")
             g.calls.push((f.name.clone(), "coal.close"))
         }
     }
@@ -1595,7 +1636,7 @@ fn Fx.leave_group(mut f: Fx, alive: str, used: str) {
 /// Leaves the scopes from `keep` on: nothing may still be on the way, and their files are closed.
 fn Cg.go_out(mut g: Cg, mut f: Fx, keep: u64, pos: u64) fails { Bad } {
     f.all_arrived(keep, pos)?
-    if f.shut(keep) { g.calls.push((f.name.clone(), "coal.close")) }
+    g.shut(mut f, keep)
 }
 
 /// Writes a statement. When it has a mistake, that is noted and the next one is looked at.
@@ -1675,7 +1716,10 @@ fn Cg.statement(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
                     let v = g.expr(mut f, kids[0])?
                     status = g.fit(mut f, v, .Int(64), pos)?.a.clone()
                 }
-                f.put("call void asm sideeffect \"syscall\", \"{ax},{di},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}\"(i64 231, i64 $status)")
+                if g.mac {
+                    let _ = f.let("call i64 @coal.sys(i64 231, i64 $status, i64 0, i64 0)")
+                    g.calls.push((f.name.clone(), "coal.sys"))
+                } else { f.put("call void asm sideeffect \"syscall\", \"{ax},{di},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}\"(i64 231, i64 $status)") }
                 f.put("unreachable")
                 return
             }
@@ -1801,8 +1845,15 @@ fn Cg.statement(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
                     g.strings += 1
                     why = "@.why${g.strings}"
                     g.data.push("$why = internal global { i64, [256 x i8] } zeroinitializer\n")
+                    if g.crewed && !g.mac {
+                        // Two cores may fail here at the same time.
+                        let normal = why.clone()
+                        why = f.let("call ptr @coal.whyroom(ptr $normal)")
+                        g.calls.push((f.name.clone(), "coal.whyroom"))
+                    }
+                    let into = f.let("getelementptr inbounds i8, ptr $why, i64 8")
                     let much = f.let("call i64 @llvm.umin.i64(i64 ${v.b}, i64 256)")
-                    f.put("call void @coal.move(ptr getelementptr inbounds (i8, ptr $why, i64 8), ptr ${v.a}, i64 $much)")
+                    f.put("call void @coal.move(ptr $into, ptr ${v.a}, i64 $much)")
                     f.put("store i64 $much, ptr $why")
                     g.calls.push((f.name.clone(), "coal.move"))
                 }
@@ -1856,7 +1907,8 @@ fn Cg.loop_through(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
                 count = g.fit(mut f, v, .Int(64), pos)?.a.clone()
             }
             if f.scope[i].role is .Array { array = .Some(i) }
-            if group.is_some() || array.is_some() { count = "${f.scope[i].count}" }
+            if group.is_some() { count = "${f.scope[i].count}" }
+            if array.is_some() { count = g.array(mut f, i).1 }
         }
         if g.table_of(f, list)? is .Some(t) {
             count = "${t.count}"
@@ -1898,7 +1950,8 @@ fn Cg.loop_through(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
         local.used = f.scope[s].a.clone()
     } else if array is .Some(s) {
         let ty = f.scope[s].ty
-        let at = f.let("getelementptr inbounds [$count x ${mem_ty(ty)}], ptr ${f.scope[s].a}, i64 0, i64 $i")
+        let base = g.array(mut f, s).0
+        let at = g.item_at(mut f, s, base, i)
         let v = f.load(ty, at)
         if ty is .Note(_) { v.local = f.scope[s].depth > 0 }
         local.take(v)
@@ -1997,7 +2050,7 @@ fn Cg.catch_block(mut g: Cg, mut f: Fx, n: u64) fails { Bad } {
 
 fn Cg.need_local(g: Cg, mut f: Fx, name: str, ty: Ty, a: str, b: str, pos: u64) fails { Bad } {
     if f.find(name).is_some() { bad<()>(pos, "$name is needed twice")? }
-    let role: Role = if ty is .Place(_) { .Place } else if ty is .Linux | .Machine { .Machine } else { .Value }
+    let role: Role = if ty is .Place(_) { .Place } else if ty is .Linux | .Mach | .Machine { .Machine } else { .Value }
     f.scope.push(Local { name: name.clone(), role, ty, a: a.clone(), b: b.clone(), fixed: true })
 }
 
@@ -2038,6 +2091,17 @@ fn Cg.written_creator(mut g: Cg, b: u64, pos: u64) -> Called fails { Bad } {
             f.put("store ptr null, ptr $why")
         }
     }
+    if g.ast.blueprints[b].core {
+        if g.mac { bad<()>(g.ast.blueprints[b].pos, "places with a core of their own are only for Linux so far, not for a Mac")? }
+        if !g.linux { bad<()>(g.ast.blueprints[b].pos, "a kernel runs on one core, so nothing in it can have one of its own")? }
+        g.core_at[b] = g.fields[b].len()
+        g.fields[b].push("ptr")
+        if !f.done {
+            let at = f.let("getelementptr inbounds %$bp, ptr %self, i32 0, i32 ${g.core_at[b]}")
+            f.put("store ptr null, ptr $at")
+        }
+    }
+    if g.ast.blueprints[b].still { g.still.push(Limit { func: "$bp.new", label: "creating $bp", max: 0, pos: g.ast.blueprints[b].pos }) }
     let limited = g.ast.blueprints[b].init_stack
     if limited is .Some(max) { g.limits.push(Limit { func: "$bp.new", label: "creating $bp", max, pos: g.ast.blueprints[b].pos }) }
     g.finish(mut f, params, if limited.is_some() { "noinline " } else { "" })
@@ -2105,8 +2169,8 @@ fn Cg.written_door(mut g: Cg, b: u64, d: u64, soon: bool, pos: u64) -> Called fa
     for s in 0..g.state[b].len() {
         let kept = g.state[b][s].clone()
         let a = f.let("getelementptr inbounds %$bp, ptr %self, i32 0, i32 ${needs + s}")
-        let role: Role = match kept.ty { .Place(_) => .Place, .Group(_) => .Group, _ => if kept.count > 0 { .Array } else { .Var } }
-        f.scope.push(Local { name: kept.name.clone(), role, ty: kept.ty, a, count: kept.count })
+        let role: Role = match kept.ty { .Place(_) => .Place, .Group(_) => .Group, _ => if kept.count > 0 || kept.grows { .Array } else { .Var } }
+        f.scope.push(Local { name: kept.name.clone(), role, ty: kept.ty, a, count: kept.count, grows: kept.grows })
     }
     let inputs = g.ast.blueprints[b].doors[d].inputs.clone()
     let params = g.take_in(mut f, inputs, .Some(b))?
@@ -2115,6 +2179,7 @@ fn Cg.written_door(mut g: Cg, b: u64, d: u64, soon: bool, pos: u64) -> Called fa
     let body = g.ast.blueprints[b].doors[d].body
     g.block(mut f, body)?
     if !f.done && f.answer.is_some() && !f.answered { bad<()>(g.ast.blueprints[b].doors[d].pos, "$label does not answer on every path")? }
+    if g.ast.blueprints[b].doors[d].still { g.still.push(Limit { func: func.clone(), label: label.clone(), max: 0, pos: g.ast.blueprints[b].doors[d].pos }) }
     let limited = g.ast.blueprints[b].doors[d].stack
     if limited is .Some(max) { g.limits.push(Limit { func: func.clone(), label, max, pos: g.ast.blueprints[b].doors[d].pos }) }
     // Text that comes in could lie inside the place itself when it was answered by it before.
@@ -2130,7 +2195,7 @@ fn Cg.written_door(mut g: Cg, b: u64, d: u64, soon: bool, pos: u64) -> Called fa
 fn Cg.root(mut g: Cg, b: u64) fails { Bad } {
     let pos = g.ast.blueprints[b].pos
     let bp = g.ast.blueprints[b].name.clone()
-    let needs: Ty = if g.linux { .Linux } else { .Machine }
+    let needs: Ty = if g.mach { .Mach } else if g.linux { .Linux } else { .Machine }
     let shape = if g.linux { "#Main(linux)" } else { "#Kernel(machine)" }
     if g.ast.blueprints[b].doors.len() > 0 || g.ast.blueprints[b].regs.len() > 0 {
         bad<()>(pos, "$bp takes no messages and has no registers")?
@@ -2149,6 +2214,7 @@ fn Cg.root(mut g: Cg, b: u64) fails { Bad } {
     }
     f.start("finish")
     f.put(if g.linux { "ret i32 0" } else { "ret void" })
+    if g.ast.blueprints[b].still { g.still.push(Limit { func: name.clone(), label: bp.clone(), max: 0, pos }) }
     if g.ast.blueprints[b].init_stack is .Some(max) { g.limits.push(Limit { func: name.clone(), label: bp, max, pos }) }
     let gives = if g.linux { "i32" } else { "void" }
     g.out.push("define $gives @$name() noinline ${g.attrs()} {\nentry:\n${f.entry}  br label %start\nstart:\n${f.body}}\n\n")
@@ -2171,15 +2237,14 @@ fn Cg.test_runner(mut g: Cg) fails { Bad } {
     g.out.push("define i32 @main() noinline nounwind {\n$main  %bad = load i32, ptr @coal.bad\n  ret i32 %bad\n}\n\n")
 }
 
-/// Whether a blueprint is handed the machine, itself or through a place it needs.
-fn Cg.wants_machine(mut g: Cg, b: u64, deep: u64 = 0) -> bool fails { Bad } {
+/// Whether a blueprint is handed the machine (or linux, or mach), itself or through a place it needs.
+fn Cg.wants(mut g: Cg, b: u64, what: Ty, deep: u64 = 0) -> bool fails { Bad } {
     // Two that need each other
     if deep > g.ast.blueprints.len() { return false }
     for k in 0..g.ast.blueprints[b].needs.len() {
         match g.need_ty(b, k)? {
-            .Machine => return true,
-            .Place(other) => if other != b && g.wants_machine(other, deep + 1)? { return true },
-            _ => {},
+            .Place(other) => if other != b && g.wants(other, what, deep + 1)? { return true },
+            t => if t == what { return true },
         }
     }
     false
@@ -2195,8 +2260,17 @@ fn Cg.look_at_const(mut g: Cg, c: u64, pos: u64) fails { Bad } {
 }
 
 /// Checks a joined program and writes its IR.
-pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false, only_look: bool = false) -> Program fails { Bad } {
-    let g = Cg { ast: move ast, sources: sources.clone(), funcs: Map.new(), tables: Map.new() }
+pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false, only_look: bool = false, mac: bool = false) -> Program fails { Bad } {
+    let first = written(ast.clone(), sources, tests, only_look, [], mac)?
+    if first.crowded.len() == 0 { return first }
+    // Big things usually lie in one fixed place. Where several cores can be at once, everybody needs their own.
+    let again: Vec<str> = first.crowded.clone()
+    written(move ast, sources, tests, only_look, again, mac)?
+}
+
+fn written(move ast: Ast, sources: Vec<Source>, tests: bool, only_look: bool, on_stack: Vec<str>, mac: bool) -> Program fails { Bad } {
+    let g = Cg { ast: move ast, sources: sources.clone(), funcs: Map.new(), tables: Map.new(), on_stack: on_stack.clone(), mac }
+    for b in g.ast.blueprints { if b.core { g.crewed = true } }
     let count = g.ast.blueprints.len()
     for _ in 0..count { g.room() }
     for n in g.ast.nodes { if n.kind is .Send && n.num == 1 { g.bundles = true } }
@@ -2207,6 +2281,13 @@ pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false, only_l
     let module = only_look && main.is_none() && kernel.is_none()
     g.linux = main.is_some() || tests || module
     let root = if main.is_some() { main } else { kernel }
+    // Only a Mac has Mach in it, so whoever wants that says where the program is going.
+    if main is .Some(m) && g.ast.blueprints[m].needs.len() == 1 {
+        let p: view Param = g.ast.blueprints[m].needs[0]
+        g.mach = p.name == "mach" || p.ty == "mach"
+        if g.mach { g.mac = true }
+    }
+    if g.mac && !g.linux { bad<()>(0, "a Mac starts its own kernel, only a #Main can be a program for it")? }
     if root.is_none() && !tests && !module { bad<()>(0, "nothing starts here, a program needs #Kernel(machine) { } or #Main(linux) { }")? }
     if tests && g.ast.tests.len() == 0 { bad<()>(0, "there are no tests in here, write one like this: test \"adds up\" { must 1 + 1 == 2 }")? }
     g.lay_out()?
@@ -2222,7 +2303,9 @@ pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false, only_l
     for b in 0..count {
         if root == Option.Some(b) || g.ast.blueprints[b].takes.len() > 0 { continue }
         // A Linux program has no machine to hand out, so nobody can ever create this one there.
-        if g.linux && g.wants_machine(b)? { continue }
+        if g.linux && g.wants(b, .Machine)? { continue }
+        // The same for what belongs to the other system.
+        if !module && ((!g.mach && g.wants(b, .Mach)?) || (g.mac && g.wants(b, .Linux)?) || (g.mac && g.ast.blueprints[b].core)) { continue }
         let pos = g.ast.blueprints[b].pos
         let _ = g.creator(b, pos) catch { e => { g.note(e); continue } }
         for d in 0..g.ast.blueprints[b].doors.len() {
@@ -2262,9 +2345,28 @@ pub fn generate(move ast: Ast, sources: Vec<Source>, tests: bool = false, only_l
         if args { ir.push(ARGS_RUNTIME) }
         if tests { ir.push(TEST_RUNTIME) }
         for c in LINUX_CALLS { g.calls.push((c.0.clone(), c.1.clone())) }
+        if g.crewed && !g.mac {
+            ir.push(CREW_RUNTIME)
+            ir.push(g.turn())
+            for c in CREW_CALLS { g.calls.push((c.0.clone(), c.1.clone())) }
+        }
+        if g.out.contains("@coal.cores") { ir.push(CORES_RUNTIME) }
+        if g.out.contains("@coal.grow") || g.out.contains("@coal.let_go") {
+            ir.push(GROW_RUNTIME)
+            for c in GROW_CALLS { g.calls.push((c.0.clone(), c.1.clone())) }
+        }
     } else {
         ir.push(KERNEL_RUNTIME.replace("ATTRS", KERNEL_ATTRS))
         for c in KERNEL_CALLS { g.calls.push((c.0.clone(), c.1.clone())) }
     }
-    Program { ir, calls: std.mem.take(mut g.calls), limits: std.mem.take(mut g.limits), linux: g.linux, draws: !g.linux && g.out.contains("@coal.info") }
+    if g.mac {
+        ir = for_mac(ir)?
+        for who in MAC_ASKS { g.calls.push((who.clone(), "coal.sys")) }
+        g.calls.push(("coal.sys", "memset"))
+    }
+    for s in g.still {
+        if g.below(s.func).contains("coal.grow") { bad<()>(s.pos, "${s.label} promises $$heap:0, but something in it can grow")? }
+    }
+    let crowded = if g.crewed && !g.mac { g.crowded() } else { [] }
+    Program { ir, mac: g.mac, crowded, crew: g.takes.len() > 0, calls: std.mem.take(mut g.calls), limits: std.mem.take(mut g.limits), linux: g.linux, draws: !g.linux && g.out.contains("@coal.info") }
 }

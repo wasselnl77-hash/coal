@@ -1,0 +1,122 @@
+// Mach, the kernel inside of every Mac. It has ports: things are sent to them, and whoever owns a port takes them out.
+// So a port is a place. #Main(mach) makes a program for Macs with an Intel processor:
+// +box = Mailbox(mach), -> box.open, "hello" -> box, box.next is "hello"
+
+// The numbers of the traps, see osfmk/mach/syscall_sw.h in Apple's XNU
+trap_allocate = 10
+trap_deallocate = 12
+trap_new_port = 16
+trap_drop_right = 18
+trap_change_refs = 19
+trap_thread = 27
+trap_task = 28
+trap_host = 29
+trap_message = 31
+trap_wait_until = 90
+
+// What may be sent at once
+most = 4000
+
+// A port of our own. Messages wait in it until they are taken out.
+#Mailbox(mach) {
+    +task_is:u64 = 0
+    +box:u32[1] = 0
+    // The head has 24 bytes: what kind of rights travel along, how long it is, to whom, for the answer, a voucher, a
+    // number. Then in our messages 4 bytes that say how long the text is, and behind it what the kernel adds.
+    +bytes:u8[4128] = 0
+    +long:u64 = 0
+    +number_is:u64 = 0
+    +answer_to:u64 = 0
+
+    put <- (at:u64, v:u64) { *k : 4 { v >> k * 8 -> u8 -> bytes[at + k] } }
+    get <- at:u64 -> v:u64 { (bytes[at] -> u64) | (bytes[at + 1] -> u64) << 8 | (bytes[at + 2] -> u64) << 16 | (bytes[at + 3] -> u64) << 24 -> v }
+
+    open <- {
+        ? box[0] != 0 { done }
+        (trap_task, 0) -> mach.trap -> u64 -> task_is
+        // 1 is the right to take messages out
+        ? ((trap_new_port, task_is, 1, box) -> mach.trap) != 0 { fail "Mach has no port left" }
+    }
+    // The name of the port in this program, for other calls
+    name -> n:u64 { box[0] -> n }
+
+    // Goes into our own port
+    <- text { (text, 0) -> send }
+    // The same with a number that says what kind of message it is
+    send <- (text, kind:u64) {
+        -> open
+        // 20 makes a right to send out of the right to receive
+        (box[0], 20, text, kind) -> deliver
+    }
+    // To a port somebody else owns, when we have the right to send there
+    send_to <- (who:u64, text, kind:u64) { (who, 19, text, kind) -> deliver }
+    deliver <- (who:u64, right:u64, text, kind:u64) {
+        ? text.length > most { fail "this is too long for one message" }
+        +all = 28 + (text.length + 3 & 0xFFFFFFFFFFFFFFFC)
+        (0, right) -> put
+        (4, all) -> put
+        (8, who) -> put
+        (12, 0) -> put
+        (16, 0) -> put
+        (20, kind) -> put
+        (24, text.length) -> put
+        text -> bytes[28..]
+        // 1 sends
+        +r = (trap_message, bytes, 1, all, 0, 0, 0) -> mach.trap
+        ? r != 0 { fail "Mach did not take the message" }
+    }
+    // Waits for the next message, but not longer than this. Then `text`, `kind` and `from` tell about it.
+    within <- ms:u64 -> yes:bool { (2 | 0x100, ms) -> take -> yes }
+    take <- (how:u64, ms:u64) -> yes:bool {
+        -> open
+        0 -> long
+        +r = (trap_message, bytes, how, 0, bytes.length, box[0], ms) -> mach.trap
+        r == 0 -> yes
+        // 0x10004003: the time is over
+        ? r != 0 {
+            ? r != 0x10004003 { fail "Mach could not take a message out" }
+            done
+        }
+        20 -> get -> number_is
+        8 -> get -> answer_to
+        +size = 4 -> get
+        // Others may write their messages in another way, then the text is everything behind the head
+        ? size >= 28 and size <= bytes.length {
+            24 -> get -> long
+            ? long > size - 28 { size - 28 -> long }
+        }
+    }
+    next -> t:text {
+        +got = (2, 0) -> take
+        bytes[28..28 + long] -> t
+    }
+    text_is -> t:text { bytes[28..28 + long] -> t }
+    kind -> n:u64 { number_is -> n }
+    from -> n:u64 { answer_to -> n }
+    close <- {
+        // Taking one away from the right to receive ends the port
+        ? box[0] != 0 { +r = (trap_change_refs, task_is, box[0], 1, -1) -> mach.trap }
+        0 -> box[0]
+    }
+}
+
+// This program as Mach sees it
+#Task(mach) {
+    +spot:u64[1] = 0
+    itself -> n:u64 { (trap_task, 0) -> mach.trap -> u64 -> n }
+    thread -> n:u64 { (trap_thread, 0) -> mach.trap -> u64 -> n }
+    host -> n:u64 { (trap_host, 0) -> mach.trap -> u64 -> n }
+    // Memory from the kernel, in whole pages. It is empty.
+    memory <- size:u64 -> address:u64 {
+        0 -> spot[0]
+        ? ((trap_allocate, itself, spot, size, 1) -> mach.trap) != 0 { fail "Mach has no memory left" }
+        spot[0] -> address
+    }
+    give_back <- (address:u64, size:u64) { ? ((trap_deallocate, itself, address, size) -> mach.trap) != 0 { fail "this memory was not ours" } }
+    sleep <- ms:u64 {
+        // On Intel its clock counts in nanoseconds
+        +now:u64[3] = 0
+        +r = (116, now, 0, now.address + 16) -> mach.call
+        +w = (trap_wait_until, now[2] + ms * 1_000_000) -> mach.trap
+    }
+}

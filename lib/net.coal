@@ -1,8 +1,7 @@
-// The internet: ARP, IP, ICMP, UDP and TCP, and DHCP to get an address. For programs that connect somewhere;
+// The internet for a kernel, a program on Linux takes `web` or `os`: ARP, IP, ICMP, UDP and TCP, and DHCP to get an address. For programs that connect somewhere;
 // nobody can connect to us.
 <- ram { Page, Ram }
 <- card { Card, Frame }
-<- time { Time }
 
 stream = 1
 packets = 2
@@ -17,7 +16,7 @@ broken = 3
 // Bytes that may wait to be read, in pages of their own
 window = 16384
 
-#Net(machine, ram, card, time) {
+#Net(machine, ram, card) {
     +my_ip:u64 = 0
     +mask:u64 = 0
     +gateway:u64 = 0
@@ -77,9 +76,9 @@ window = 16384
         (at + 2, mac & 0xFFFFFFFF) -> f.four
     }
     ask_who <- ip:u64 {
-        ? asked_ip == ip and time.ms < asked_time + 500 { done }
+        ? asked_ip == ip and machine.clock.ms < asked_time + 500 { done }
         ip -> asked_ip
-        time.ms -> asked_time
+        machine.clock.ms -> asked_time
         +at = card.room
         +f = Frame(machine @ at)
         (at, 0, 0xFFFFFFFFFFFF) -> put_mac
@@ -130,7 +129,7 @@ window = 16384
 
     // Sends the piece of connection i, again if needed. Flags: 1 end, 2 start, 8 push, 16 confirm.
     send_piece <- i:u64 {
-        time.ms -> piece_time[i]
+        machine.clock.ms -> piece_time[i]
         +f = Frame(machine @ card.room)
         +flags = piece_flags[i]
         +head = flags & 2 != 0 ? 24 ! 20
@@ -167,7 +166,7 @@ window = 16384
 
     // ---- DHCP
     ask_address <- request:bool {
-        time.ms -> lease_time
+        machine.clock.ms -> lease_time
         +at = card.room
         +f = Frame(machine @ at)
         *i : 300 { (34 + i, 0) -> f.one }
@@ -389,15 +388,15 @@ window = 16384
             (at, card.size) -> got
             -> card.next
         }
-        ? lease == 0 or (lease < 3 and time.ms > lease_time + 3000) {
+        ? lease == 0 or (lease < 3 and machine.clock.ms > lease_time + 3000) {
             1 -> lease
             machine.random.next & 0xFFFFFFFF -> ticket
             false -> ask_address
         }
         *i : 8 {
             ? kinds[i] != stream or states[i] == closed { next }
-            ? piece_flags[i] != 0 and time.ms > piece_time[i] + (300 << (tries[i] > 5 ? 5 ! tries[i])) {
-                ? piece_time[i] != 0 or time.ms & 63 == 0 { tries[i] + 1 -> tries[i] }
+            ? piece_flags[i] != 0 and machine.clock.ms > piece_time[i] + (300 << (tries[i] > 5 ? 5 ! tries[i])) {
+                ? piece_time[i] != 0 or machine.clock.ms & 63 == 0 { tries[i] + 1 -> tries[i] }
                 ? tries[i] > 8 {
                     broken -> states[i]
                     1 -> ended[i]

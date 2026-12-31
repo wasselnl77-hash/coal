@@ -1,17 +1,24 @@
 /// The `coal` command.
 namespace coal
 
-pub const VERSION: str = "0.5"
+pub const VERSION: str = "0.6"
 
 const USAGE: str = r#"coal run FILE [ARGS...]     build it and run it; a kernel runs 3 seconds in QEMU, or say how many
 coal open FILE              boot a kernel in a window you can type in
-coal test FILE              run the tests in it
+coal test FILE              run the tests in it, or in every file of a folder
+coal watch FILE [ARGS...]   run it again whenever one of its files is saved
+coal bench FILE [ARGS...]   how long it takes
 coal build FILE [-o OUT]    make a Linux program or a kernel; --any: for every 64-bit PC, not just this one
+                            --mac: for a Mac with an Intel processor
 coal image FILE [-o OUT]    make a disk image with the kernel for a USB stick; --with DIR puts files on it
                             both take --clang for Clang's slower and more thorough work, or --own for Coal's
 coal check FILE             only look for mistakes
 coal fmt FILE...            tidy up the indentation
 coal new NAME [KIND]        start a new project in a folder; kinds are window and kernel
+coal doc [NAME]             what is in a module of the library, or in a file of yours
+coal get SOURCE [NAME]      take a package from the internet, like github.com/somebody/thing or .../thing@v1.2
+coal get                    bring all packages that coal.lock names
+coal drop NAME              throw a package away
 coal ir FILE                show the LLVM code
 coal version
 "#
@@ -88,7 +95,7 @@ fn tool(argv: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std
     // `argv_command` throws standard output away unless told otherwise.
     cmd.stdout = .Capture
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => fail ToolFailed { tool: name, text: "it is not installed. Kernels need QEMU to run, and --clang needs Clang 19 (clang, ld.lld, llvm-readobj)\n" },
+        std.sys.IoError { .. } => fail ToolFailed { tool: name.clone(), text: if name == "git" { "it is not installed, and packages are fetched with it\n" } else { "it is not installed. Kernels need QEMU to run, and --clang needs Clang 19 (clang, ld.lld, llvm-readobj)\n" } },
     }
     if !(out.status is .Code(0)) { fail ToolFailed { tool: name, text: "${out.stdout}${out.stderr}" } }
     out.stdout.clone()
@@ -132,6 +139,10 @@ fn proven(p: Program, frames: Map<str, u64>) -> Map<str, u64> fails { Bad } {
 fn fits(p: Program, frames: Map<str, u64>) fails { Bad } {
     let seen: Map<str, u64> = Map.new()
     let most = deepest("main", frames, p.calls, mut seen)?
+    if p.crew {
+        let deep = deepest("coal.work", frames, p.calls, mut seen)?
+        if deep > 7000000 { fail Bad { pos: 0, msg: "a place with $$core may use $deep bytes of stack, and there are only 8 MB for each" } }
+    }
     if most > 7000000 { fail Bad { pos: 0, msg: "this program may use $most bytes of stack, and there are only 8 MB" } }
 }
 
@@ -156,7 +167,7 @@ fn workshop(file: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.
 /// The same without anything from outside: Coal writes the machine code itself.
 fn build_own(p: Program, out: str) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
     let u = native.read(p.ir)?
-    let bytes = u.program()?
+    let bytes = u.program(p.mac)?
     fits(p, proven(p, u.frames())?)?
     // A new file that takes the place of the old one, because a program that is running right now cannot be written over.
     let seed = std.sys.Fs.temp_seed(out)
@@ -301,6 +312,8 @@ fn read_all(path: str, lib: str, mut sources: Vec<Source>)
     needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
     sources.push(Source { module: "", path: path.clone(), text: read_file(path)?, base: 0 })
     let i: u64 = 0
+    let root = root_of(path)?
+    let checked: Vec<str> = []
     while i < sources.len() {
         let here = std.path.parent(sources[i].path) ?? "."
         let found = parse(sources[i].text, sources[i].base)?
@@ -311,6 +324,24 @@ fn read_all(path: str, lib: str, mut sources: Vec<Source>)
             // A program called json.coal that imports json means the one in the library.
             let own = sources[i - 1].path == "${imp.module}.coal" || sources[i - 1].path.ends_with("/${imp.module}.coal")
             let from = if !own && std.sys.Fs.exists(near)? { near } else { shared }
+            // <- thing means packages/thing/thing.coal, <- thing/part means packages/thing/part.coal
+            if from == shared && root is .Some(r) {
+                let first = imp.module.split("/")[0].clone()
+                let there = "$r/packages/${if first == imp.module { "$first/$first" } else { imp.module.clone() }}.coal"
+                let known = false
+                for p in lock_in(r)? { if p.name == first { known = true } }
+                if known {
+                    if !checked.contains(first) {
+                        check_package(r, first) catch {
+                            Bad { msg, .. } => fail Bad { pos: imp.pos, msg },
+                            std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind },
+                        }
+                        checked.push(first.clone())
+                    }
+                    if !std.sys.Fs.exists(there)? { fail Bad { pos: imp.pos, msg: "the package $first has no ${if first == imp.module { "$first.coal, take one of its files: <- $first/NAME" } else { imp.module.clone() }}" } }
+                    from = straight(there)
+                }
+            }
             let have = false
             for s in sources { if s.path == from && s.module != "" { have = true } }
             let name = if from == shared { imp.module.clone() } else { module_name(std.path.parent(straight(path)) ?? ".", from, std.sys.Fs.exists(shared)?) }
@@ -384,18 +415,25 @@ fn start_project(name: str, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     0
 }
 
-fn work(args: Vec<str>, wish: str, clang: bool, mut sources: Vec<Source>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ToolFailed, Bad } {
+/// `then` is the program that Coal turns into afterwards.
+fn work(args: Vec<str>, wish: str, clang: bool, mut sources: Vec<Source>, mut then: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ToolFailed, Bad } {
     let verb = args[0].clone()
-    let file = args[1].clone()
+    let file = if args.len() > 1 { args[1].clone() } else { "" }
+    if verb == "doc" { return show_doc(file, std.path.join(home()?, "lib"))? }
     if verb == "new" { return start_project(file, if args.len() > 2 { args[2].clone() } else { "" })? }
+    if verb == "get" { return get_packages(args, std.path.join(home()?, "lib"))? }
+    if verb == "drop" { return drop_package(file)? }
+    if verb == "watch" { return watch(args, std.path.join(home()?, "lib"))? }
+    if verb == "test" && args.len() == 2 && is_folder(file) { return test_folder(file)? }
     if verb == "fmt" {
         let files: Vec<str> = []
         for i in 1..args.len() { files.push(args[i].clone()) }
         return tidy(files)?
     }
     read_all(file, std.path.join(home()?, "lib"), mut sources)?
-    let p = compile_all(sources, verb == "test", verb == "check")?
+    let for_mac = args.contains("--mac") && (verb == "build" || verb == "check")
+    let p = compile_all(sources, verb == "test", verb == "check", for_mac)?
     if verb == "ir" {
         std.sys.Stdio.write_out(p.ir)?
         return 0
@@ -404,7 +442,7 @@ fn work(args: Vec<str>, wish: str, clang: bool, mut sources: Vec<Source>) -> u8
         std.sys.Stdio.write_out("$file: ok\n")?
         return 0
     }
-    let base = if verb == "run" || verb == "test" || verb == "open" { workshop(file)? }
+    let base = if verb == "run" || verb == "test" || verb == "open" || verb == "bench" { workshop(file)? }
         else if file.ends_with(".coal") { file[0..file.len() - 5].clone() } else { file.clone() }
     let out = if p.linux { base.clone() } else { "$base.elf" }
     if verb == "test" { out = "$base.test" }
@@ -412,7 +450,7 @@ fn work(args: Vec<str>, wish: str, clang: bool, mut sources: Vec<Source>) -> u8
     let with: Option<str> = .None
     let any = false
     // Clang takes longer and makes faster programs, so it is for the ones that stay.
-    let own = !clang || (verb != "build" && verb != "image")
+    let own = !clang || (verb != "build" && verb != "image" && verb != "bench")
     if wish != "" { own = wish != "0" }
     if verb == "build" || verb == "image" || verb == "test" {
         let i: u64 = 2
@@ -421,6 +459,7 @@ fn work(args: Vec<str>, wish: str, clang: bool, mut sources: Vec<Source>) -> u8
             if args[i] == "-o" && more { out = args[i + 1].clone() }
             else if args[i] == "--with" && more && verb == "image" { with = .Some(args[i + 1].clone()) }
             else if args[i] == "--any" && verb == "build" { any = true; i -= 1 }
+            else if args[i] == "--mac" && verb == "build" { i -= 1 }
             else if args[i] == "--own" { own = true; i -= 1 }
             else if args[i] == "--clang" { own = false; i -= 1 }
             else { fail Bad { pos: 0, msg: "I don't know what ${args[i]} means here" } }
@@ -431,8 +470,9 @@ fn work(args: Vec<str>, wish: str, clang: bool, mut sources: Vec<Source>) -> u8
     if verb == "image" || verb == "open" {
         if p.linux { fail Bad { pos: 0, msg: "this is a Linux program, only a #Kernel can start on its own" } }
     }
+    if p.mac && verb != "build" { fail Bad { pos: 0, msg: "this is a program for a Mac, so it can only be built here: coal build $file" } }
     if p.linux {
-        if own { build_own(p, out)? } else { build_linux(p, out, any)? }
+        if own || p.mac { build_own(p, out)? } else { build_linux(p, out, any)? }
         if verb == "build" {
             std.sys.Stdio.eprintln("built $out")
             return 0
@@ -440,11 +480,18 @@ fn work(args: Vec<str>, wish: str, clang: bool, mut sources: Vec<Source>) -> u8
         // Everything behind the file belongs to the program.
         let argv: Vec<str> = [if out.contains("/") { out.clone() } else { "./$out" }]
         for i in 2..args.len() { argv.push(args[i].clone()) }
+        if verb == "bench" { return bench(file, argv)? }
+        // Only the program stays, so that signals reach it and nothing waits beside it.
+        if verb == "run" {
+            for a in argv { then.push(a.clone()) }
+            return 0
+        }
         let status = run_here(argv)?
         // The program that ran the tests is of no use to anyone afterwards.
         if verb == "test" && std.sys.Fs.exists(out)? { std.sys.Fs.remove(out)? }
         return status
     }
+    if verb == "bench" { fail Bad { pos: 0, msg: "a kernel never ends, so it cannot be measured like this" } }
     // What draws needs its disk, everything else starts faster without one.
     let disk = verb == "image" || (verb == "open" && p.draws)
     let elf = if disk { "$out.elf" } else { out.clone() }
@@ -482,15 +529,18 @@ fn work(args: Vec<str>, wish: str, clang: bool, mut sources: Vec<Source>) -> u8
     0
 }
 
-const VERBS: [str; 9] = ["run", "open", "test", "build", "image", "check", "fmt", "new", "ir"]
+const VERBS: [str; 14] = ["run", "open", "test", "build", "image", "check", "fmt", "new", "ir", "doc", "get", "drop", "watch", "bench"]
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.list(path)?; true } catch { _ => false } }
+
+pub fn main() -> u8 needs { std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() == 1 && (args[0] == "version" || args[0] == "--version") {
         std.sys.Stdio.eprintln("Coal $VERSION")
         return 0
     }
-    let known = false
+    // These two also mean something alone.
+    let known = args.len() == 1 && (args[0] == "doc" || args[0] == "get")
     if args.len() >= 2 { for v in VERBS { if args[0] == v { known = true } } }
     if !known {
         std.sys.Stdio.eprintln(USAGE)
@@ -498,7 +548,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     }
     let sources: Vec<Source> = []
     let clang = has_clang() catch { std.sys.IoError { .. } => false }
-    work(args, std.sys.Env.var("COAL_OWN") ?? "", clang, mut sources) catch {
+    let then: Vec<str> = []
+    let code = work(args, std.sys.Env.var("COAL_OWN") ?? "", clang, mut sources, mut then) catch {
         Bad { pos, msg, more } => {
             std.sys.Stdio.eprintln(if sources.len() == 0 { msg } else { explain(sources, Bad { pos, msg, more }).trim_end() })
             1
@@ -506,4 +557,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         ToolFailed { tool, text } => { std.sys.Stdio.eprintln("$tool failed:\n$text"); 3 },
         std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("cannot use $path: ${kind.message()}"); 3 },
     }
+    if then.len() > 0 {
+        let env = std.sys.Env.snapshot()
+        std.sys.exec_replace(then[0], then, env) catch { _ => {} }
+        // Where that is not possible, Coal waits for it.
+        return run_here(then) catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("cannot use $path: ${kind.message()}"); 3 } }
+    }
+    code
 }

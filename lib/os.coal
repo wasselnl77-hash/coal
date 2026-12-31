@@ -375,6 +375,20 @@ ip_number <- text -> n:u64 {
             fail "nobody answers there"
         }
     }
+    // Something on this computer that listens at a path, like the sound server
+    local <- path:text {
+        -> close
+        +address:u8[110] = 0
+        ? path.length > 107 or path.length == 0 { fail "this path is too long" }
+        1 -> address[0]
+        path -> address[2..]
+        (41, 1, 0x80001, 0) -> linux.call -> fd
+        ? fd < 0 { fail "there is no way to talk to other programs" }
+        ? ((42, fd, address[0..], 110) -> linux.call) < 0 {
+            -> close
+            fail "nobody answers there"
+        }
+    }
     write <- text {
         +at = 0
         * at < text.length {

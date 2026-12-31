@@ -691,6 +691,8 @@ glyph <- code:u64 -> n:u64 {
     }
     // How many dots a length has on the screen
     dots_for <- n:u64 -> d:u64 { (n * scale + 60) / 120 -> d }
+    // The row of the screen where the row y of what is drawn on starts, for `fill` and `blend`
+    row_for <- y:u64 -> d:u64 { y + origin -> dots_for -> d }
     // How big it can be drawn, with the room there is
     can_be <- want:u64 -> s:u64 {
         +step = viewport == 0 ? 120 ! 5

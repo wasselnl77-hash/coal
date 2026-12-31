@@ -1,0 +1,41 @@
+// Sound: coal run examples/sound.coal beep          three tones
+//        coal run examples/sound.coal play a.wav    plays a file
+//        coal run examples/sound.coal record a.wav  five seconds from the microphone into a file
+<- io { Out, Whole }
+<- many { Pile }
+<- sound { Microphone, Speaker, Wav, loudest }
+
+#Saved(file) <- text { text -> file }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +what = linux.count > 0 ? linux.args[0] ! "beep"
+    ? what == "record" and linux.count > 1 {
+        +m = Microphone(linux)
+        (48000, 1) -> m.open
+        +pile = Pile()
+        "listening ...\n" -> out
+        * pile.count < 48000 * 2 * 5 { m.next -> pile }
+        +wav = Wav()
+        (pile.all, 48000, 1) -> wav.write
+        +file = Saved(linux @ linux.args[1])
+        wav.file -> file
+        "\(linux.args[1]): \(wav.ms / 1000) seconds, the loudest is \((pile.all -> loudest) * 100 / 32768)%\n" -> out
+        !!
+    }
+    +s = Speaker(linux)
+    ? what == "play" and linux.count > 1 {
+        +in = Whole[200_000_000](linux @ linux.args[1])
+        +wav = Wav()
+        in.all -> wav.read
+        "\(wav.ms / 1000) seconds, \(wav.rate) samples a second, \(wav.channels == 1 ? "mono" ! "stereo")\n" -> out
+        (wav.rate, wav.channels) -> s.open
+        wav.samples -> s
+    } ! {
+        (48000, 1) -> s.open
+        (440.0, 150) -> s.beep
+        (554.4, 150) -> s.beep
+        (659.3, 300) -> s.beep
+    }
+    -> s.finish
+}

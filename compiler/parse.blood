@@ -4,7 +4,7 @@ namespace coal
 @derive(Copy, Eq, Show)
 pub enum Kind {
     // values
-    Num, Dec, Bool, Text, Mix, Show, Name, Field, Index, Slice, At, Neg, Bin, Not, Apply, Make, Hand, Choose, Or, List, Tuple, Nothing,
+    Num, Dec, Bool, Text, Mix, Show, Name, Field, Index, Slice, At, Neg, Bin, Not, Apply, Make, Hand, Choose, Or, List, Tuple, Nothing, Grows,
     // where something is sent
     To,
     // statements
@@ -64,6 +64,8 @@ pub struct Door {
     pub output: Option<Param>
     pub body: u64
     pub stack: Option<u64>
+    /// `$heap:0`
+    pub still: bool = false
 }
 
 pub struct Blueprint {
@@ -80,9 +82,12 @@ pub struct Blueprint {
     /// Statements that run once, at creation.
     pub init: Vec<u64>
     pub init_stack: Option<u64>
+    pub still: bool = false
     pub doors: Vec<Door>
     /// Bytes that may wait here before they are sent off (`$queue`).
     pub queue: u64
+    /// It works on a core of its own (`$core`).
+    pub core: bool = false
 }
 
 pub enum Given { Num(u64), Type(Ty) }
@@ -220,13 +225,17 @@ fn Parser.answer(mut p: Parser) -> Option<Param> fails { Bad } {
     .None
 }
 
-/// `$stack:128 $heap:0 $queue:4096`; answers the stack limit and the queue size.
-fn Parser.costs(mut p: Parser) -> (Option<u64>, Option<u64>) fails { Bad } {
+/// `$stack:128 $heap:0 $queue:4096 $core`; answers the stack limit, the queue size, whether it wants a core and
+/// whether it promises that nothing grows.
+fn Parser.costs(mut p: Parser) -> (Option<u64>, Option<u64>, Option<u64>, bool) fails { Bad } {
     let stack: Option<u64> = .None
     let queue: Option<u64> = .None
+    let core: Option<u64> = .None
+    let still = false
     while p.take("$$") {
         let pos = p.pos()
-        let what = p.name("after $$: stack, heap or queue")?
+        let what = p.name("after $$: stack, heap, queue or core")?
+        if what == "core" { core = .Some(pos); continue }
         p.need(":", "before the limit")?
         if !p.is_kind(.Num) { fail Bad { pos: p.pos(), msg: "a limit is a number of bytes" } }
         let n = p.toks[p.at].num
@@ -236,9 +245,13 @@ fn Parser.costs(mut p: Parser) -> (Option<u64>, Option<u64>) fails { Bad } {
             if n == 0 || n > 16777216 { fail Bad { pos, msg: "a queue has 1 to 16777216 bytes" } }
             queue = .Some(n)
         }
-        else if what != "heap" { fail Bad { pos, msg: "only stack, heap and queue can be limited" } }
+        else if what == "heap" {
+            if n != 0 { fail Bad { pos, msg: "only $$heap:0 can be promised: nothing in here grows" } }
+            still = true
+        }
+        else { fail Bad { pos, msg: "only stack, heap and queue can be limited, and $$core gives a place a core of its own" } }
     }
-    (stack, queue)
+    (stack, queue, core, still)
 }
 
 pub fn type_bits(name: str) -> u64 {
@@ -614,7 +627,7 @@ fn Parser.param_rest(mut p: Parser) -> (str, Vec<u64>, Option<u64>) fails { Bad 
     if p.take(":") {
         ty = p.name("for the type")?
         if p.take("[") {
-            if p.sym("]") { first.push(p.how_many()?) } else { first = p.sizes()? }
+            if p.sym("]") || p.sym("..") { first.push(p.how_many()?) } else { first = p.sizes()? }
             if p.take("[") { second = .Some(p.how_many()?) }
         }
     }
@@ -623,7 +636,7 @@ fn Parser.param_rest(mut p: Parser) -> (str, Vec<u64>, Option<u64>) fails { Bad 
 
 /// `5]`, or only `]` when the list decides.
 fn Parser.how_many(mut p: Parser) -> u64 fails { Bad } {
-    let n: u64 = if p.sym("]") { p.add(Node { kind: .Nothing, pos: p.pos() }) } else { p.expr(1)? }
+    let n: u64 = if p.take("..") { p.add(Node { kind: .Grows, pos: p.pos() }) } else if p.sym("]") { p.add(Node { kind: .Nothing, pos: p.pos() }) } else { p.expr(1)? }
     p.need("]", "after how many")?
     n
 }
@@ -791,8 +804,9 @@ fn Parser.door(mut p: Parser, mut queue: u64) -> Door fails { Bad } {
     let output = p.answer()?
     let costs = p.costs()?
     if costs.1 is .Some(q) { queue = q }
+    if costs.2 is .Some(at) { fail Bad { pos: at, msg: "$$core belongs to the whole place: #Name(...) $$core { }" } }
     let body = p.block()?
-    Door { name, pos, inputs, output, body, stack: costs.0 }
+    Door { name, pos, inputs, output, body, stack: costs.0, still: costs.3 }
 }
 
 fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
@@ -828,7 +842,9 @@ fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
     }
     let first_costs = p.costs()?
     b.init_stack = first_costs.0
+    b.still = first_costs.3
     if first_costs.1 is .Some(q) { b.queue = q }
+    b.core = first_costs.2.is_some()
     p.need("{", "to open the blueprint")?
     while !p.sym("}") {
         if p.is_kind(.End) { fail Bad { pos, msg: "this blueprint is never closed, a } is missing" } }
@@ -929,7 +945,7 @@ fn Parser.top(mut p: Parser, mut a: Ast) fails { Bad } {
         }
         module.push(p.name("of the module")?)
         while p.take("/") { module.push("/${p.name("of the module")?}") }
-        if p.sym("@") { return p.no("Coal does not load code from the internet, put the file next to yours")? }
+        if p.sym("@") { return p.no("versions are not said here but when a package is fetched: coal get github.com/somebody/thing@v1.2")? }
         let names: Vec<(str, u64)> = []
         p.need("{", "and the names you want from it")?
         while !p.sym("}") {

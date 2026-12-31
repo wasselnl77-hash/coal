@@ -374,7 +374,7 @@ test "programs of their own" {
     -> run.quiet
     "sh" -> run
     "-c" -> run
-    "sleep 0.05; test $(ps -o sid= -p $$) = $$ && touch /tmp/coal-launch-test" -> run
+    "sleep 0.05; read -r a b c d e own rest < /proc/$$/stat; test $own = $$ && touch /tmp/coal-launch-test" -> run
     -> run.launch
     must not run.running and run.number < 0
     "sh" -> look

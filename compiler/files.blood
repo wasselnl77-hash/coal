@@ -119,7 +119,7 @@ fn explain_one(sources: Vec<Source>, b: Bad) -> str {
     "${s.path}:${s.line}:${s.column}: ${b.msg}\n    ${s.text}\n    $mark^\n"
 }
 
-pub const OWN_WORDS: [str; 11] = ["f64", "text", "note", "bool", "port", "memory", "file", "clock", "machine", "linux", "random"]
+pub const OWN_WORDS: [str; 12] = ["f64", "text", "note", "bool", "port", "memory", "file", "clock", "machine", "linux", "mach", "random"]
 
 pub fn own_word(name: str) -> bool {
     for w in OWN_WORDS { if w == name { return true } }
@@ -247,7 +247,7 @@ pub fn join(sources: Vec<Source>, move asts: Vec<Ast>) -> Ast fails { Bad } {
 }
 
 /// Compiles files that are already read; the first one is where the program starts.
-pub fn compile_all(sources: Vec<Source>, tests: bool = false, only_look: bool = false) -> Program fails { Bad } {
+pub fn compile_all(sources: Vec<Source>, tests: bool = false, only_look: bool = false, mac: bool = false) -> Program fails { Bad } {
     let asts: Vec<Ast> = []
     let wrong: Vec<(u64, str)> = []
     for s in sources {
@@ -261,7 +261,7 @@ pub fn compile_all(sources: Vec<Source>, tests: bool = false, only_look: bool = 
     if wrong.len() > 0 {
         fail together(wrong)
     }
-    generate(join(sources, move asts)?, sources, tests, only_look)?
+    generate(join(sources, move asts)?, sources, tests, only_look, mac)?
 }
 
 /// Compiles a program that is a single text.

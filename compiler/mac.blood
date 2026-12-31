@@ -1,0 +1,132 @@
+/// Programs for Apple's kernel: `#Main(mach)`, or `coal build --mac` for a `#Main(linux)` that asks Linux nothing itself.
+///
+/// The kernel of a Mac is Mach with a Unix around it. Both are asked with `syscall`, and the number says which one is
+/// meant: 0x1000000 and up is Mach, 0x2000000 and up is Unix. When Unix refuses, it sets the carry flag.
+namespace coal
+
+/// What the runtime wants from Linux, said in the way of a Mac.
+pub const MAC_SYS: str = r#"define internal i64 @coal.bsd(i64 %n, i64 %a, i64 %b, i64 %c) alwaysinline nounwind {
+  %r = call i64 asm sideeffect "syscall; jnc 1f; negq %rax; 1:", "={ax},{ax},{di},{si},{dx},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 %n, i64 %a, i64 %b, i64 %c)
+  ret i64 %r
+}
+
+define internal i64 @coal.sys(i64 %n, i64 %a, i64 %b, i64 %c) noinline nounwind {
+entry:
+  %tv = alloca [4 x i64]
+  switch i64 %n, label %never [
+    i64 0, label %read
+    i64 1, label %write
+    i64 2, label %open
+    i64 3, label %close
+    i64 11, label %back
+    i64 28, label %wipe
+    i64 35, label %sleep
+    i64 99, label %memory
+    i64 228, label %time
+    i64 231, label %exit
+    i64 318, label %random
+  ]
+never:
+  ret i64 -78
+read:
+  %r0 = call i64 @coal.bsd(i64 33554435, i64 %a, i64 %b, i64 %c)
+  ret i64 %r0
+write:
+  %r1 = call i64 @coal.bsd(i64 33554436, i64 %a, i64 %b, i64 %c)
+  ret i64 %r1
+open:
+  %how = and i64 %b, 3
+  %new = and i64 %b, 64
+  %new2 = shl i64 %new, 3
+  %empty = and i64 %b, 512
+  %empty2 = shl i64 %empty, 1
+  %f1 = or i64 %how, %new2
+  %f2 = or i64 %f1, %empty2
+  %flags = or i64 %f2, 16777216
+  %r2 = call i64 @coal.bsd(i64 33554437, i64 %a, i64 %flags, i64 %c)
+  ret i64 %r2
+close:
+  %r3 = call i64 @coal.bsd(i64 33554438, i64 %a, i64 0, i64 0)
+  ret i64 %r3
+back:
+  %r11 = call i64 @coal.bsd(i64 33554505, i64 %a, i64 %b, i64 0)
+  ret i64 %r11
+wipe:
+  %wp = inttoptr i64 %a to ptr
+  %w = call ptr @memset(ptr %wp, i32 0, i64 %b)
+  ret i64 0
+sleep:
+  %r35 = call i64 @coal.bsd(i64 33554662, i64 0, i64 0, i64 1)
+  ret i64 0
+memory:
+  ; As much room for one growing array as anybody will need
+  %ip = inttoptr i64 %a to ptr
+  %i4 = getelementptr inbounds [16 x i64], ptr %ip, i64 0, i64 4
+  store i64 68719476736, ptr %i4
+  %i8 = getelementptr inbounds [16 x i64], ptr %ip, i64 0, i64 8
+  store i64 0, ptr %i8
+  %i13 = getelementptr inbounds [16 x i64], ptr %ip, i64 0, i64 13
+  store i64 1, ptr %i13
+  ret i64 0
+time:
+  %ta = ptrtoint ptr %tv to i64
+  %absp = getelementptr inbounds [4 x i64], ptr %tv, i64 0, i64 2
+  %aa = ptrtoint ptr %absp to i64
+  %t = call i64 @coal.bsd(i64 33554548, i64 %ta, i64 0, i64 %aa)
+  %out = inttoptr i64 %b to ptr
+  %outn = getelementptr inbounds [2 x i64], ptr %out, i64 0, i64 1
+  %wall = icmp eq i64 %a, 0
+  br i1 %wall, label %date, label %steady
+date:
+  %s = load i64, ptr %tv
+  store i64 %s, ptr %out
+  %up = getelementptr inbounds [4 x i64], ptr %tv, i64 0, i64 1
+  %u = load i32, ptr %up
+  %u64 = zext i32 %u to i64
+  %un = mul i64 %u64, 1000
+  store i64 %un, ptr %outn
+  ret i64 0
+steady:
+  %abs = load i64, ptr %absp
+  %as = udiv i64 %abs, 1000000000
+  %am = mul i64 %as, 1000000000
+  %an = sub i64 %abs, %am
+  store i64 %as, ptr %out
+  store i64 %an, ptr %outn
+  ret i64 0
+exit:
+  %e = call i64 @coal.bsd(i64 33554433, i64 %a, i64 0, i64 0)
+  unreachable
+random:
+  %g = call i64 @coal.bsd(i64 33554932, i64 %a, i64 %b, i64 0)
+  %gone = icmp eq i64 %g, 0
+  %r318 = select i1 %gone, i64 %b, i64 %g
+  ret i64 %r318
+}
+"#
+
+const MAC_ASKS: [str; 12] = ["coal.stop", "coal.die", "coal.write", "coal.read", "coal.open", "coal.close", "coal.time", "coal.random", "coal.rest", "coal.grow", "coal.let_go", "main"]
+
+/// The runtime of a Linux program, turned into one for a Mac.
+fn for_mac(ir: str) -> str fails { Bad } {
+    let from = find_in(ir, "define internal i64 @coal.sys(")
+    let rest = ir[from..ir.len()].clone()
+    let end = find_in(rest, "\n}\n")
+    let out = ir[0..from].clone()
+    out.push(MAC_SYS)
+    out.push(rest[end + 3..rest.len()])
+    // The way out, a name that is too long, and asking for memory with six values
+    out.replace("movl $231, %eax", "movl $33554433, %eax").replace("    i64 36, label %e36", "    i64 63, label %e36")
+        .replace("%got = call i64 asm sideeffect \"syscall\"", "%got = call i64 asm sideeffect \"syscall; jnc 1f; negq %rax; 1:\"")
+        .replace("(i64 9, i64 0, i64 %want, i64 3, i64 16418, i64 -1, i64 0)", "(i64 33554629, i64 0, i64 %want, i64 3, i64 4162, i64 -1, i64 0)")
+}
+
+fn find_in(text: str, part: str) -> u64 {
+    let n = part.len()
+    let i: u64 = 0
+    while i + n <= text.len() {
+        if text.byte(i) == part.byte(0) && text[i..i + n] == part { return i }
+        i += 1
+    }
+    text.len()
+}

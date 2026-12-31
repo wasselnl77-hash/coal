@@ -2,4 +2,5 @@ Package {
     name: "coal"
     version: "0.1.0"
     entry: "coal.main"
+    ffi: .Some { value: Ffi { symbols: ["std.sys.ProcSys"] } }
 }

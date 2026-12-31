@@ -686,10 +686,111 @@ that. With `https://`, the server has to prove who it is with a certificate the 
 The encryption is written in Coal: TLS 1.3 and 1.2. It was tested against OpenSSL and with changed, cut off and forged
 conversations, but no expert has looked at it. Take it for pages and downloads, and nothing that would hurt you in the wrong hands.
 
+## As much as you like
+
+`+line:u8[80]` has room for 80 and not one more. When nobody knows how much is coming, leave the number open: `+all:u64[..]`
+starts empty, and `n -> all.length` makes it as long as you want. The library has lists, texts and names that do this by themselves:
+
+```coal
+<- io { Out }
+<- many { Index, Many }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +numbers = Many[u64]()
+    *i : 100_000 { i * i -> numbers }
+    "\(numbers.count) numbers, the last is \(numbers[99_999])\n" -> out
+
+    +ages = Index[u8]()
+    ("Ada", 36) -> ages
+    ("Linus", 21) -> ages
+    "Ada is \(ages["Ada"])\n" -> out
+}
+```
+```text
+100000 numbers, the last is 9999800001
+Ada is 36
+```
+
+`many` also has `Pile` for a text without an end and `Shelf` for many texts. In a kernel, `data` has the same with a fixed size.
+
+## Several cores
+
+A place with `$core` behind its name works beside everything else, on a core of its own. You send to it with `~>` and go on, and
+wait with `<~` when you need what it found:
+
+```coal
+<- io { Out }
+
+#Counter $core {
+    +found = 0
+    <- (from:u64, to:u64) { *n : from..to { ? n % 7 == 0 and n % 11 == 0 { found + 1 -> found } } }
+    how_many -> n:u64 { found -> n }
+}
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +crew:Counter[4]
+    *i : 4 { Counter() -> crew }
+    *i : 100 { (i * 10_000, (i + 1) * 10_000) ~> crew[i % 4] }
+    <~ crew
+    +all = 0
+    *c : crew { all + c.how_many -> all }
+    "\(all)\n" -> out
+}
+```
+```text
+12988
+```
+
+Two of them can never get in each other's way: what a worker needs is copied or handed over for good with `=>`, and everything
+else doesn't compile. `linux.cores` says how many cores there are. It pays off for work that takes longer than sending it.
+
+## Pictures and sound
+
+`picture` reads and writes PNG, and `view` shows one in a window, in any size:
+
+```coal
+<- io { Out }
+<- picture { Picture }
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +p = Picture(1_000_000)
+    (64, 64, 0xFF000000) -> p.make
+    *i : 64 { (i, i, 0xFFFF8000) -> p.put }
+    -> p.write
+    "\(p.wide) x \(p.high) dots in \(p.png.length < 1000 ? "less" ! "more") than 1000 bytes\n" -> out
+}
+```
+```text
+64 x 64 dots in less than 1000 bytes
+```
+
+`examples/desktop/picture.coal` is a small picture viewer. `sound` plays and records, see `examples/sound.coal`:
+
+```coal
+<- sound { Speaker }
+
+#Main(linux) {
+    ? linux.count == 0 { !! }
+    +s = Speaker(linux)
+    (48000, 1) -> s.open
+    (440.0, 300) -> s.beep
+    -> s.finish
+}
+```
+
 ## Several files
 
 `<- shapes { area }` looks for `shapes.coal` next to the file, then in the library. `<- parts/shapes { area }` looks into a
 folder, `<- ../shared/shapes { area }` into one above.
+
+Code of others comes with `coal get github.com/somebody/thing`, and then `<- thing { X }` finds it. Put `coal.lock` into your git: it
+makes sure that everybody gets exactly the same.
+
+While you work, `coal watch main.coal` runs the program again whenever you save, `coal test .` runs the tests of a whole folder,
+`coal bench main.coal` says how long it takes, and `coal doc many` shows what is in a module.
 
 ## A kernel
 
@@ -740,6 +841,9 @@ A device you write yourself is only its registers:
 hello from the serial port
 ```
 
+The library has drivers for bigger ones: memory, disks, USB, network cards and FAT32. `examples/drivers.coal` looks at every disk of a
+computer with them. A disk that `coal image` didn't make can only be read, until you say `-> disk.trust`.
+
 `examples/small-os/` is a small system built like this, and `os/` a big one with windows, files and a network.
 
 ## The library
@@ -758,6 +862,10 @@ hello from the serial port
 | `float` | `Shown` and `Reader`: decimal numbers to text and back, exactly |
 | `num` | `max min abs between gcd power root ones is_prime`, `number signed hex` from text, `Decimal Hex` to text |
 | `text` | `trim word after_word part find contains starts ends compare upper lower`, and `Line` to build a text |
+| `many` | `Many Pile Shelf Index`: the same without an end, and texts that grow |
+| `picture`, `view` | `Picture`: reads and writes PNG, and `View` shows it in a window |
+| `sound` | `Speaker`, `Microphone`, and `Wav` for files |
+| `pack` | `Pack` and `Unpack`: gzip, zlib and what is inside of them |
 | `data` | `List Queue Map Book` for things of any type, `Texts Bits`, all with a fixed size |
 | `window` | `Window`: dots, lines, text, mouse, keys, popups and the clipboard on a Linux desktop, also as a bar or floating |
 | `ui` | `Ui`: buttons, choices, lists, menus, sliders, checks, text fields and passwords for it |
@@ -771,5 +879,7 @@ hello from the serial port
 | `seal`, `aes` | `Seal` and `Aes`: hide text and notice changes (ChaCha20-Poly1305, AES-128-GCM) |
 | `curve`, `mod` | `Secret` for keys with somebody far away, `Curve` for signatures, `Mod`: big numbers modulo another one |
 | `dev` | `Serial Vga Cursor Window Keyboard Letters Calendar Pci` for kernels |
+| `ram`, `pci`, `disk`, `usb`, `card`, `net`, `fat` | drivers for kernels: `Ram Pci Disk Usb Card Net Fat Open` |
+| `mach` | `Mailbox` and `Task`: ports and messages of the kernel in a Mac |
 
 The files in `lib/` are short and have their tests at the end, which are also examples.

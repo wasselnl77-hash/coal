@@ -1,0 +1,246 @@
+// Things that hold as much as you put in. The ones in data.coal have a fixed room, these grow while memory is left.
+// Nothing ever moves when they grow, and what is not used takes no memory. Only for Linux programs.
+
+// A list: 5 -> many, many[0], 7 -> many[0], many.count, *x : many { }
+#Many[Thing] {
+    +items:Thing[..]
+    +used:u64 = 0
+    <- x:Thing {
+        ? used == items.length { (used < 32 ? 64 ! used * 2) -> items.length }
+        x -> items[used]
+        used + 1 -> used
+    }
+    at <- i:u64 -> x:Thing {
+        ? i >= used { fail "the list is not that long" }
+        items[i] -> x
+    }
+    set <- (i:u64, x:Thing) {
+        ? i >= used { fail "the list is not that long" }
+        x -> items[i]
+    }
+    pop -> x:Thing {
+        ? used == 0 { fail "the list is empty" }
+        used - 1 -> used
+        items[used] -> x
+    }
+    // Takes out the one at i, everything behind it moves up
+    drop <- i:u64 {
+        ? i >= used { fail "the list is not that long" }
+        used - 1 -> used
+        *k : i..used { items[k + 1] -> items[k] }
+    }
+    find <- x:Thing -> i:u64 {
+        *k : used {
+            ? items[k] == x {
+                k -> i
+                done
+            }
+        }
+        fail "it is not in the list"
+    }
+    count -> n:u64 { used -> n }
+    clear <- {
+        0 -> used
+        0 -> items.length
+    }
+    // Smallest first
+    sort <- {
+        +gap = 1
+        * gap < used / 3 { gap * 3 + 1 -> gap }
+        * gap > 0 {
+            *i : gap..used {
+                +x:Thing = items[i]
+                +k = i
+                * k >= gap and items[k - gap] > x {
+                    items[k - gap] -> items[k]
+                    k - gap -> k
+                }
+                x -> items[k]
+            }
+            gap / 3 -> gap
+        }
+    }
+    // Biggest first, after sort
+    turn <- {
+        *i : used / 2 {
+            +x:Thing = items[i]
+            items[used - 1 - i] -> items[i]
+            x -> items[used - 1 - i]
+        }
+    }
+}
+
+// A text without an end: "a \(5)" -> pile, then pile.all. Bytes from a file go in with (file, 0) of whoever has it.
+#Pile {
+    +bytes:u8[..]
+    +used:u64 = 0
+    // Room for this many more
+    ready <- n:u64 {
+        ? used + n > bytes.length {
+            +long = bytes.length < 2048 ? 4096 ! bytes.length * 2
+            (long < used + n ? used + n ! long) -> bytes.length
+        }
+    }
+    <- text.. {
+        text.length -> ready
+        text -> bytes[used..used + text.length]
+        used + text.length -> used
+    }
+    byte <- c:u8 {
+        1 -> ready
+        c -> bytes[used]
+        used + 1 -> used
+    }
+    all -> t:text { bytes[0..used] -> t }
+    at <- i:u64 -> c:u8 {
+        ? i >= used { fail "there are not that many bytes" }
+        bytes[i] -> c
+    }
+    set <- (i:u64, c:u8) {
+        ? i >= used { fail "there are not that many bytes" }
+        c -> bytes[i]
+    }
+    // Copies what stands `far` bytes back, also when that is what it is just writing
+    again <- (far:u64, n:u64) {
+        ? far == 0 or far > used { fail "there is nothing that far back" }
+        n -> ready
+        ? far >= n { bytes[used - far..used - far + n] -> bytes[used..used + n] }
+        ! { *k : n { bytes[used + k - far] -> bytes[used + k] } }
+        used + n -> used
+    }
+    // Keeps only the first n bytes
+    cut <- n:u64 { ? n < used { n -> used } }
+    count -> n:u64 { used -> n }
+    clear <- {
+        0 -> used
+        0 -> bytes.length
+    }
+}
+
+// Many texts: "a" -> shelf, shelf[0], *t : shelf { }
+#Shelf {
+    +pile = Pile()
+    +ends = Many[u64]()
+    <- text {
+        text -> pile
+        pile.count -> ends
+    }
+    at <- i:u64 -> t:text {
+        +from = i == 0 ? 0 ! ends[i - 1]
+        +to = ends[i]
+        pile.all[from..to] -> t
+    }
+    find <- text -> i:u64 {
+        *k : ends.count {
+            ? (k -> at) == text {
+                k -> i
+                done
+            }
+        }
+        fail "this text is not in there"
+    }
+    count -> n:u64 { ends.count -> n }
+    clear <- {
+        -> pile.clear
+        -> ends.clear
+    }
+}
+
+// Things under names: ("Ada", 36) -> index, index["Ada"], then name_of and nth to walk through it
+#Index[Thing] {
+    +names = Shelf()
+    +values:Thing[..]
+    // Where to look for a name: 0 is free, otherwise its number plus 1. A quarter of it stays free.
+    +spots:u32[..]
+    +used:u64 = 0
+
+    spot <- name:text -> i:u64 {
+        +h:u64 = 14695981039346656037
+        *c : name { (h ^ c) * 1099511628211 -> h }
+        (h ^ h >> 32) % spots.length -> i
+        * spots[i] != 0 {
+            ? names[spots[i] - 1] == name { leave }
+            (i + 1) % spots.length -> i
+        }
+    }
+    wider <- {
+        +long = spots.length == 0 ? 64 ! spots.length * 2
+        0 -> spots.length
+        long -> spots.length
+        *k : used { k + 1 -> u32 -> spots[names[k] -> spot] }
+        long -> values.length
+    }
+    <- (name:text, value:Thing) { (name, value) -> set }
+    set <- (name:text, value:Thing) {
+        ? (used + 1) * 4 > spots.length * 3 { -> wider }
+        +i = name -> spot
+        ? spots[i] == 0 {
+            name -> names
+            used + 1 -> used
+            used -> u32 -> spots[i]
+        }
+        value -> values[spots[i] - 1]
+    }
+    has <- name:text -> yes:bool {
+        ? used == 0 {
+            false -> yes
+            done
+        }
+        spots[name -> spot] != 0 -> yes
+    }
+    at <- name:text -> value:Thing {
+        ? not (name -> has) { fail "this name is not in there" }
+        values[spots[name -> spot] - 1] -> value
+    }
+    name_of <- i:u64 -> name:text { names[i] -> name }
+    nth <- i:u64 -> value:Thing {
+        ? i >= used { fail "there are not that many names" }
+        values[i] -> value
+    }
+    count -> n:u64 { used -> n }
+}
+
+Score = (name:note[20], points:u32)
+
+test "many" {
+    +m = Many[Score]()
+    *i : 10_000 { ("p\(i)", 10_000 - i -> u32) -> m }
+    must m.count == 10_000 and m[9999].name == "p9999"
+    -> m.sort
+    must m[0].name == "p0" and m[2].name == "p10"
+    ("x", 1) -> m[1]
+    must (("x", 1) -> Score -> m.find) == 1
+    1 -> m.drop
+    must m.count == 9999 and m[1].name == "p10"
+    -> m.clear
+    must m.count == 0
+    m[0] -> m ! { ("a", 1) -> m }
+    must m.pop.name == "a"
+}
+
+test "pile" {
+    +p = Pile()
+    *i : 5000 { "\(i)," -> p }
+    must p.count == 23_890 and p.all[0..6] == "0,1,2," and p.all[p.count - 5..] == "4999,"
+    -> p.clear
+    "ab" -> p
+    (2, 7) -> p.again
+    (1, 3) -> p.again
+    must p.all == "ababababaaaa" and p.count == 12
+    (13, 1) -> p.again ! { "!" -> p }
+    must p[12] == '!'
+}
+
+test "shelf and index" {
+    +s = Shelf()
+    *i : 3000 { "text \(i)" -> s }
+    must s.count == 3000 and s[0] == "text 0" and s[2999] == "text 2999"
+    must ("text 77" -> s.find) == 77
+    +x = Index[u64]()
+    must not ("a" -> x.has)
+    *i : 20_000 { ("n\(i)", i * 2) -> x }
+    must x["n19999"] == 39_998 and x["n0"] == 0 and x.count == 20_000
+    ("n5", 1) -> x
+    must x["n5"] == 1 and x.count == 20_000 and (5 -> x.name_of) == "n5"
+    must not ("n20000" -> x.has)
+}

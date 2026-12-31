@@ -1,0 +1,583 @@
+/// Places that work on a core of their own: `#Worker(x) $core { }`.
+///
+/// `~>` puts a copy of the message into a ring in memory, and the thread of the place takes it out there. `<~` waits until
+/// the ring is empty, and so does everything else that is sent or asked, before it runs on the thread of whoever asks. So a
+/// place is only ever used by one core at a time, and the compiler refuses to share what it was handed.
+namespace coal
+
+pub const CREW_CALLS: [(str, str); 18] = [
+    ("coal.core", "coal.work"), ("coal.work", "coal.turn"), ("coal.work", "coal.futex"),
+    ("coal.room", "coal.hire"), ("coal.room", "coal.until"), ("coal.room", "coal.post"), ("coal.post", "coal.futex"),
+    ("coal.until", "coal.futex"), ("coal.still", "coal.until"), ("coal.settled", "coal.still"), ("coal.settled", "coal.whyroom"),
+    ("coal.settled", "memcpy"), ("coal.fire", "coal.room"), ("coal.fire", "coal.post"), ("coal.fire", "coal.futex"),
+    ("coal.hire", "memset"), ("coal.room", "memset"), ("coal.settled", "coal.move")]
+
+/// What stands at the start of the memory of a worker. Behind this page come the ring, a page nobody may touch, and the stack.
+///   0 how many bytes were ever put in     64 how many were taken out     128 whether the worker sleeps
+/// 192 what someone waits for              256 the place   264 the first failure   272 size of the ring   280 of everything
+/// 288 the thread, 0 when it is over       296 next room for a reason, 12 of them from 320 on
+pub const CREW_RUNTIME: str = r#"
+@coal.brought = internal global { i64, [256 x i8] } zeroinitializer
+@coal.why.thread = private constant { i64, [36 x i8] } { i64 36, [36 x i8] c"the system has no thread left for it" }
+
+define internal i64 @coal.futex(ptr %at, i64 %what, i64 %n) noinline nounwind {
+  %a = ptrtoint ptr %at to i64
+  %r = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 202, i64 %a, i64 %what, i64 %n, i64 0, i64 0, i64 0)
+  ret i64 %r
+}
+
+; Room for the reason of a failure. Every thread has its own.
+define internal ptr @coal.whyroom(ptr %normal) noinline nounwind {
+  %slot = alloca i64
+  store i64 0, ptr %slot
+  %sa = ptrtoint ptr %slot to i64
+  %r = call i64 @coal.sys(i64 158, i64 4099, i64 %sa, i64 0)
+  %mine = load volatile i64, ptr %slot
+  %main = icmp eq i64 %mine, 0
+  br i1 %main, label %plain, label %own
+plain:
+  ret ptr %normal
+own:
+  %c = inttoptr i64 %mine to ptr
+  %np = getelementptr inbounds i8, ptr %c, i64 296
+  %n = load i64, ptr %np
+  %n2 = add i64 %n, 1
+  %k = urem i64 %n2, 12
+  store i64 %k, ptr %np
+  %off = mul i64 %n, 264
+  %rooms = getelementptr inbounds i8, ptr %c, i64 320
+  %room = getelementptr inbounds i8, ptr %rooms, i64 %off
+  ret ptr %room
+}
+
+; Starts the thread of a place.
+define internal { ptr, ptr } @coal.hire(ptr %self, i64 %ring) noinline nounwind {
+entry:
+  %all = alloca i64
+  %old = alloca i64
+  %stack0 = add i64 %ring, 8192
+  %total = add i64 %stack0, 8388608
+  %got = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 9, i64 0, i64 %total, i64 3, i64 16418, i64 -1, i64 0)
+  %bad = icmp ugt i64 %got, -4096
+  br i1 %bad, label %none, label %mine
+none:
+  ret { ptr, ptr } { ptr @coal.why.thread, ptr null }
+mine:
+  %c = inttoptr i64 %got to ptr
+  %guard0 = add i64 %got, %ring
+  %guard = add i64 %guard0, 4096
+  %g = call i64 @coal.sys(i64 10, i64 %guard, i64 4096, i64 0)
+  %selfp = getelementptr inbounds i8, ptr %c, i64 256
+  store ptr %self, ptr %selfp
+  %ringp = getelementptr inbounds i8, ptr %c, i64 272
+  store i64 %ring, ptr %ringp
+  %totalp = getelementptr inbounds i8, ptr %c, i64 280
+  store i64 %total, ptr %totalp
+  %end = getelementptr inbounds i8, ptr %c, i64 %total
+  %fp = getelementptr inbounds i8, ptr %end, i64 -16
+  store ptr @coal.work, ptr %fp
+  %ap = getelementptr inbounds i8, ptr %end, i64 -8
+  store ptr %c, ptr %ap
+  %tidp = getelementptr inbounds i8, ptr %c, i64 288
+  %tid = ptrtoint ptr %tidp to i64
+  %sp = ptrtoint ptr %fp to i64
+  ; Signals belong to whoever started the program.
+  store i64 -1, ptr %all
+  %alla = ptrtoint ptr %all to i64
+  %olda = ptrtoint ptr %old to i64
+  %m1 = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 14, i64 2, i64 %alla, i64 %olda, i64 8, i64 0, i64 0)
+  %t = call i64 asm sideeffect "syscall; testq %rax, %rax; jnz 1f; popq %rax; popq %rdi; callq *%rax; 1:", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 56, i64 4001536, i64 %sp, i64 %tid, i64 %tid, i64 %got, i64 0)
+  %m2 = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 14, i64 2, i64 %olda, i64 0, i64 8, i64 0, i64 0)
+  %broken = icmp slt i64 %t, 0
+  br i1 %broken, label %back, label %good
+back:
+  %u = call i64 @coal.sys(i64 11, i64 %got, i64 %total, i64 0)
+  ret { ptr, ptr } { ptr @coal.why.thread, ptr null }
+good:
+  %x = insertvalue { ptr, ptr } { ptr null, ptr undef }, ptr %c, 1
+  ret { ptr, ptr } %x
+}
+
+; Waits until this many bytes were taken out.
+define internal void @coal.until(ptr %c, i64 %want) noinline nounwind {
+entry:
+  %hp = getelementptr inbounds i8, ptr %c, i64 64
+  %wp = getelementptr inbounds i8, ptr %c, i64 192
+  br label %look
+look:
+  %n = phi i64 [ 0, %entry ], [ %n2, %short ], [ 0, %slept ]
+  %h = load volatile i64, ptr %hp
+  %left = sub i64 %want, %h
+  %there = icmp sle i64 %left, 0
+  br i1 %there, label %done, label %wait
+wait:
+  %n2 = add i64 %n, 1
+  %early = icmp ult i64 %n, 400
+  br i1 %early, label %short, label %long
+short:
+  call void asm sideeffect "pause", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  br label %look
+long:
+  store volatile i64 %want, ptr %wp
+  call void asm sideeffect "mfence", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  %h2 = load volatile i64, ptr %hp
+  %left2 = sub i64 %want, %h2
+  %now = icmp sle i64 %left2, 0
+  br i1 %now, label %slept, label %sleep
+sleep:
+  %low = and i64 %h2, 4294967295
+  %r = call i64 @coal.futex(ptr %hp, i64 128, i64 %low)
+  br label %slept
+slept:
+  store volatile i64 0, ptr %wp
+  br label %look
+done:
+  call void asm sideeffect "", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  ret void
+}
+
+; Everything that was sent has been done.
+define internal void @coal.still(ptr %c) noinline nounwind {
+  %none = icmp eq ptr %c, null
+  br i1 %none, label %done, label %go
+go:
+  %t = load volatile i64, ptr %c
+  call void @coal.until(ptr %c, i64 %t)
+  br label %done
+done:
+  ret void
+}
+
+; The same, and answers the first failure since the last time.
+define internal ptr @coal.settled(ptr %c) noinline nounwind {
+  %none = icmp eq ptr %c, null
+  br i1 %none, label %fine, label %go
+go:
+  call void @coal.still(ptr %c)
+  %wp = getelementptr inbounds i8, ptr %c, i64 264
+  %why = load ptr, ptr %wp
+  %good = icmp eq ptr %why, null
+  br i1 %good, label %fine, label %bad
+bad:
+  store ptr null, ptr %wp
+  ; The worker may be gone before somebody reads it.
+  %to = call ptr @coal.whyroom(ptr @coal.brought)
+  %len = load i64, ptr %why
+  %long = icmp ugt i64 %len, 256
+  %much = select i1 %long, i64 256, i64 %len
+  %from = getelementptr inbounds i8, ptr %why, i64 8
+  %into = getelementptr inbounds i8, ptr %to, i64 8
+  call void @coal.move(ptr %into, ptr %from, i64 %much)
+  store i64 %much, ptr %to
+  ret ptr %to
+fine:
+  ret ptr null
+}
+
+; n more bytes are ready in the ring.
+define internal void @coal.post(ptr %c, i64 %n) noinline nounwind {
+  call void asm sideeffect "", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  %t = load volatile i64, ptr %c
+  %t2 = add i64 %t, %n
+  store volatile i64 %t2, ptr %c
+  call void asm sideeffect "mfence", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  %sp = getelementptr inbounds i8, ptr %c, i64 128
+  %asleep = load volatile i32, ptr %sp
+  %no = icmp eq i32 %asleep, 0
+  br i1 %no, label %done, label %wake
+wake:
+  %r = call i64 @coal.futex(ptr %c, i64 129, i64 1)
+  br label %done
+done:
+  ret void
+}
+
+; Finds room for a message, all in one piece. It never needs more than half of the ring.
+define internal { ptr, ptr } @coal.room(ptr %at, ptr %self, i64 %ring, i64 %need) noinline nounwind {
+entry:
+  %had = load ptr, ptr %at
+  %none = icmp eq ptr %had, null
+  br i1 %none, label %start, label %have
+start:
+  %h = call { ptr, ptr } @coal.hire(ptr %self, i64 %ring)
+  %why = extractvalue { ptr, ptr } %h, 0
+  %new = extractvalue { ptr, ptr } %h, 1
+  %good = icmp eq ptr %why, null
+  br i1 %good, label %hired, label %bad
+bad:
+  ret { ptr, ptr } %h
+hired:
+  store ptr %new, ptr %at
+  br label %have
+have:
+  %c = phi ptr [ %had, %entry ], [ %new, %hired ]
+  %t = load volatile i64, ptr %c
+  %mask = sub i64 %ring, 1
+  %pos = and i64 %t, %mask
+  %left = sub i64 %ring, %pos
+  %fits = icmp ule i64 %need, %left
+  %both = add i64 %left, %need
+  %want = select i1 %fits, i64 %need, i64 %both
+  %hp = getelementptr inbounds i8, ptr %c, i64 64
+  %head = load volatile i64, ptr %hp
+  %end = add i64 %t, %want
+  %used = sub i64 %end, %head
+  %ok = icmp ule i64 %used, %ring
+  br i1 %ok, label %free, label %full
+full:
+  %target = sub i64 %end, %ring
+  call void @coal.until(ptr %c, i64 %target)
+  br label %free
+free:
+  %first = getelementptr inbounds i8, ptr %c, i64 4096
+  br i1 %fits, label %here, label %skip
+skip:
+  %gap = getelementptr inbounds i8, ptr %first, i64 %pos
+  store i64 %left, ptr %gap
+  %gk = getelementptr inbounds i8, ptr %gap, i64 8
+  store i64 -1, ptr %gk
+  call void @coal.post(ptr %c, i64 %left)
+  %x1 = insertvalue { ptr, ptr } { ptr null, ptr undef }, ptr %first, 1
+  ret { ptr, ptr } %x1
+here:
+  %spot = getelementptr inbounds i8, ptr %first, i64 %pos
+  %x2 = insertvalue { ptr, ptr } { ptr null, ptr undef }, ptr %spot, 1
+  ret { ptr, ptr } %x2
+}
+
+; What the thread of a place does all day.
+define internal void @coal.work(ptr %c) noinline nounwind {
+entry:
+  %hp = getelementptr inbounds i8, ptr %c, i64 64
+  %sp = getelementptr inbounds i8, ptr %c, i64 128
+  %wp = getelementptr inbounds i8, ptr %c, i64 192
+  %selfp = getelementptr inbounds i8, ptr %c, i64 256
+  %self = load ptr, ptr %selfp
+  %whyp = getelementptr inbounds i8, ptr %c, i64 264
+  %ringp = getelementptr inbounds i8, ptr %c, i64 272
+  %ring = load i64, ptr %ringp
+  %mask = sub i64 %ring, 1
+  %first = getelementptr inbounds i8, ptr %c, i64 4096
+  br label %look
+look:
+  %n = phi i64 [ 0, %entry ], [ %n2, %short ], [ 0, %slept ], [ 0, %next ], [ 0, %look2 ]
+  %h = load volatile i64, ptr %hp
+  %t = load volatile i64, ptr %c
+  %some = icmp ne i64 %h, %t
+  br i1 %some, label %take, label %wait
+wait:
+  %n2 = add i64 %n, 1
+  %early = icmp ult i64 %n, 400
+  br i1 %early, label %short, label %long
+short:
+  call void asm sideeffect "pause", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  br label %look
+long:
+  store volatile i32 1, ptr %sp
+  call void asm sideeffect "mfence", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  %t2 = load volatile i64, ptr %c
+  %still = icmp eq i64 %h, %t2
+  br i1 %still, label %sleep, label %slept
+sleep:
+  %low = and i64 %t2, 4294967295
+  %r = call i64 @coal.futex(ptr %c, i64 128, i64 %low)
+  br label %slept
+slept:
+  store volatile i32 0, ptr %sp
+  br label %look
+take:
+  call void asm sideeffect "", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  %pos = and i64 %h, %mask
+  %msg = getelementptr inbounds i8, ptr %first, i64 %pos
+  %len = load i64, ptr %msg
+  %kp = getelementptr inbounds i8, ptr %msg, i64 8
+  %kind = load i64, ptr %kp
+  %skip = icmp eq i64 %kind, -1
+  br i1 %skip, label %next, label %real
+real:
+  %over = icmp eq i64 %kind, -2
+  br i1 %over, label %quit, label %do
+quit:
+  %q = call i64 @coal.sys(i64 60, i64 0, i64 0, i64 0)
+  unreachable
+do:
+  %why = call ptr @coal.turn(i64 %kind, ptr %self, ptr %msg)
+  %fine = icmp eq ptr %why, null
+  br i1 %fine, label %next, label %failed
+failed:
+  %was = load ptr, ptr %whyp
+  %new = icmp eq ptr %was, null
+  %keep = select i1 %new, ptr %why, ptr %was
+  store ptr %keep, ptr %whyp
+  br label %next
+next:
+  call void asm sideeffect "", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  %h2 = add i64 %h, %len
+  store volatile i64 %h2, ptr %hp
+  call void asm sideeffect "mfence", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  %want = load volatile i64, ptr %wp
+  %nobody = icmp eq i64 %want, 0
+  br i1 %nobody, label %look, label %check
+check:
+  %left = sub i64 %want, %h2
+  %there = icmp sle i64 %left, 0
+  br i1 %there, label %wake, label %look2
+wake:
+  %w = call i64 @coal.futex(ptr %hp, i64 129, i64 1)
+  br label %look2
+look2:
+  br label %look
+}
+
+; Lets a worker finish and go home.
+define internal void @coal.fire(ptr %at) noinline nounwind {
+entry:
+  %c = load ptr, ptr %at
+  %none = icmp eq ptr %c, null
+  br i1 %none, label %done, label %go
+go:
+  %ringp = getelementptr inbounds i8, ptr %c, i64 272
+  %ring = load i64, ptr %ringp
+  %got = call { ptr, ptr } @coal.room(ptr %at, ptr null, i64 %ring, i64 16)
+  %msg = extractvalue { ptr, ptr } %got, 1
+  store i64 16, ptr %msg
+  %kp = getelementptr inbounds i8, ptr %msg, i64 8
+  store i64 -2, ptr %kp
+  call void @coal.post(ptr %c, i64 16)
+  %tidp = getelementptr inbounds i8, ptr %c, i64 288
+  br label %look
+look:
+  %tid = load volatile i32, ptr %tidp
+  %over = icmp eq i32 %tid, 0
+  br i1 %over, label %gone, label %wait
+wait:
+  %tid64 = zext i32 %tid to i64
+  %r = call i64 @coal.futex(ptr %tidp, i64 0, i64 %tid64)
+  br label %look
+gone:
+  %totalp = getelementptr inbounds i8, ptr %c, i64 280
+  %total = load i64, ptr %totalp
+  %ca = ptrtoint ptr %c to i64
+  %u = call i64 @coal.sys(i64 11, i64 %ca, i64 %total, i64 0)
+  store ptr null, ptr %at
+  br label %done
+done:
+  ret void
+}
+"#
+
+/// How many cores this program may use.
+pub const CORES_RUNTIME: str = r#"
+define internal i64 @coal.cores() noinline nounwind {
+entry:
+  %set = alloca [128 x i64]
+  %at = ptrtoint ptr %set to i64
+  %got = call i64 @coal.sys(i64 204, i64 0, i64 1024, i64 %at)
+  %bad = icmp slt i64 %got, 8
+  br i1 %bad, label %one, label %count
+one:
+  ret i64 1
+count:
+  %words = lshr i64 %got, 3
+  br label %look
+look:
+  %i = phi i64 [ 0, %count ], [ %i2, %next ]
+  %sum = phi i64 [ 0, %count ], [ %n, %next ]
+  %end = icmp eq i64 %i, %words
+  br i1 %end, label %done, label %word
+word:
+  %p = getelementptr inbounds i64, ptr %set, i64 %i
+  %w = load i64, ptr %p
+  br label %bit
+bit:
+  %v = phi i64 [ %w, %word ], [ %v2, %more ]
+  %n = phi i64 [ %sum, %word ], [ %n2, %more ]
+  %zero = icmp eq i64 %v, 0
+  br i1 %zero, label %next, label %more
+more:
+  %less = sub i64 %v, 1
+  %v2 = and i64 %v, %less
+  %n2 = add i64 %n, 1
+  br label %bit
+next:
+  %i2 = add i64 %i, 1
+  br label %look
+done:
+  ret i64 %sum
+}
+"#
+
+/// Bytes of the ring of a worker: a power of two, so that places in it are quickly found.
+fn Cg.ring(g: Cg, b: u64) -> u64 {
+    let want = if g.ast.blueprints[b].queue == 4096 { 65536 } else { g.ast.blueprints[b].queue }
+    let n: u64 = 4096
+    while n < want { n *= 2 }
+    n
+}
+
+/// What a place with `$core` is handed must belong to it alone, with everything behind it.
+fn Cg.alone(g: Cg, f: Fx, b: u64, arg: u64, hands: bool, pos: u64) fails { Bad } {
+    let made = g.ast.blueprints[b].name.clone()
+    let name = g.ast.nodes[arg].text.clone()
+    if !hands { bad<()>(pos, "$made works at the same time as everybody else, so nobody may share $name with it, hand it over: => $name")? }
+    let todo: Vec<str> = [name.clone()]
+    while todo.len() > 0 {
+        let next = todo.pop() ?? ""
+        let .Some(i) = f.find(next) else { continue }
+        for u in f.scope[i].uses {
+            if !u.starts_with("=> ") { bad<()>(pos, "$name uses $u, and $made works at the same time as everybody else: $u has to be handed over to $name first, with => $u")? }
+            todo.push(u.clone())
+        }
+    }
+}
+
+/// `x ~> worker`: a function that puts the message into the ring. What is too big for that is done right here.
+fn Cg.hand(mut g: Cg, b: u64, d: u64, pos: u64) -> Called fails { Bad } {
+    let bp = g.ast.blueprints[b].name.clone()
+    let which = g.ast.blueprints[b].doors[d].name.clone()
+    let label = if which == "" { bp.clone() } else { "$bp.$which" }
+    let direct = g.door(b, d, false, pos)?
+    let func = "$label.hand"
+    if g.funcs.lookup(func) is .Some(c) { return c }
+    let tys: Vec<Ty> = []
+    for p in g.ast.blueprints[b].doors[d].inputs.clone() {
+        let ty = g.param_ty(p, .Some(b))?
+        if ty is .Record(_) && g.texty(ty) { bad<()>(p.pos, "the text in a ${g.show_ty(ty)[2..g.show_ty(ty).len()]} may change on the way to another core, a note travels along: note[40]")? }
+        tys.push(ty)
+    }
+    let kinds = "{ i64, i64"
+    for t in tys { kinds.push(", ${mem_ty(t)}") }
+    kinds.push(" }")
+    let params = "ptr %self"
+    let args = "ptr %self"
+    let f = Fx { name: func.clone() }
+    let past = f.let("getelementptr $kinds, ptr null, i64 1")
+    let fixed = f.let("ptrtoint ptr $past to i64")
+    let need = fixed.clone()
+    for k in 0..tys.len() {
+        params.push(", ${ir_ty(tys[k])} %in$k")
+        args.push(", ${ir_ty(tys[k])} %in$k")
+        if tys[k] is .Text {
+            params.push(", i64 %in$k.len")
+            args.push(", i64 %in$k.len")
+            need = f.let("add i64 $need, %in$k.len")
+        }
+    }
+    need = f.let("add i64 $need, 15")
+    need = f.let("and i64 $need, -16")
+    let ring = g.ring(b)
+    let small = f.let("icmp ule i64 $need, ${ring / 2}")
+    f.put("br i1 $small, label %ring, label %here")
+    f.start("here")
+    let at = f.let("getelementptr inbounds %$bp, ptr %self, i32 0, i32 ${g.core_at[b]}")
+    let there = f.let("load ptr, ptr $at")
+    f.put("call void @coal.still(ptr $there)")
+    if direct.fails {
+        let why = f.let("call ptr @${direct.func}($args)")
+        f.put("ret ptr $why")
+    } else {
+        f.put("call void @${direct.func}($args)")
+        f.put("ret ptr null")
+    }
+    f.start("ring")
+    let field = f.let("getelementptr inbounds %$bp, ptr %self, i32 0, i32 ${g.core_at[b]}")
+    let got = f.let("call { ptr, ptr } @coal.room(ptr $field, ptr %self, i64 $ring, i64 $need)")
+    let why = f.let("extractvalue { ptr, ptr } $got, 0")
+    let ok = f.let("icmp eq ptr $why, null")
+    f.put("br i1 $ok, label %put, label %broken")
+    f.start("broken")
+    f.put("ret ptr $why")
+    f.start("put")
+    let msg = f.let("extractvalue { ptr, ptr } $got, 1")
+    f.put("store i64 $need, ptr $msg")
+    let kind = f.let("getelementptr inbounds i8, ptr $msg, i64 8")
+    f.put("store i64 ${g.takes.len()}, ptr $kind")
+    let behind = f.let("getelementptr inbounds i8, ptr $msg, i64 $fixed")
+    for k in 0..tys.len() {
+        let spot = f.let("getelementptr inbounds $kinds, ptr $msg, i32 0, i32 ${k + 2}")
+        let v = Val { ty: tys[k], a: "%in$k", b: "%in$k.len" }
+        if tys[k] is .Text {
+            f.put("call void @coal.move(ptr $behind, ptr %in$k, i64 %in$k.len)")
+            v.a = behind.clone()
+            behind = f.let("getelementptr inbounds i8, ptr $behind, i64 %in$k.len")
+        }
+        f.store(v, spot)
+    }
+    let c = f.let("load ptr, ptr $field")
+    f.put("call void @coal.post(ptr $c, i64 $need)")
+    f.put("ret ptr null")
+    for to in ["coal.still", "coal.room", "coal.move", "coal.post"] { g.calls.push((func.clone(), to.clone())) }
+    g.calls.push((func.clone(), direct.func.clone()))
+    g.out.push("define internal ptr @$func($params) noinline ${g.attrs()} {\nentry:\n${f.entry}  br label %start\nstart:\n${f.body}}\n\n")
+    // And the other end, where it is taken out.
+    let take = "$label.take"
+    let t = Fx { name: take.clone() }
+    let in_args = "ptr %self"
+    for k in 0..tys.len() {
+        let spot = t.let("getelementptr inbounds $kinds, ptr %msg, i32 0, i32 ${k + 2}")
+        let v = t.load(tys[k], spot)
+        in_args.push(", ${ir_ty(tys[k])} ${v.a}")
+        if tys[k] is .Text { in_args.push(", i64 ${v.b}") }
+    }
+    if direct.fails {
+        let why2 = t.let("call ptr @${direct.func}($in_args)")
+        t.put("ret ptr $why2")
+    } else {
+        t.put("call void @${direct.func}($in_args)")
+        t.put("ret ptr null")
+    }
+    g.calls.push((take.clone(), direct.func.clone()))
+    g.calls.push(("coal.turn", take.clone()))
+    g.out.push("define internal ptr @$take(ptr %self, ptr %msg) ${g.attrs()} {\nentry:\n${t.entry}  br label %start\nstart:\n${t.body}}\n\n")
+    g.takes.push(take)
+    let c2 = Called { func: func.clone(), fails: true }
+    g.funcs.insert(func, c2.clone())
+    c2
+}
+
+/// Waits until the worker at `ptr` has nothing to do, so that somebody else can use the place.
+fn Cg.hold(mut g: Cg, mut f: Fx, b: u64, ptr: str) {
+    let at = f.let("getelementptr inbounds %${g.ast.blueprints[b].name}, ptr $ptr, i32 0, i32 ${g.core_at[b]}")
+    let c = f.let("load ptr, ptr $at")
+    f.put("call void @coal.still(ptr $c)")
+    g.calls.push((f.name.clone(), "coal.still"))
+}
+
+/// Sends every message to its door.
+fn Cg.turn(g: Cg) -> str {
+    let ways = ""
+    let blocks = ""
+    for i in 0..g.takes.len() {
+        ways.push("    i64 $i, label %t$i\n")
+        blocks.push("t$i:\n  %r$i = call ptr @${g.takes[i]}(ptr %self, ptr %msg)\n  ret ptr %r$i\n")
+    }
+    if g.takes.len() == 0 { return "define internal ptr @coal.turn(i64 %which, ptr %self, ptr %msg) noinline nounwind {\n  ret ptr null\n}\n" }
+    "define internal ptr @coal.turn(i64 %which, ptr %self, ptr %msg) noinline nounwind {\nentry:\n  switch i64 %which, label %none [\n$ways  ]\n${blocks}none:\n  ret ptr null\n}\n"
+}
+
+/// Functions a worker can get to that keep something big in a place that exists only once.
+fn Cg.crowded(g: Cg) -> Vec<str> {
+    let seen = g.below("coal.turn")
+    let out: Vec<str> = []
+    for f in g.big_in { if seen.contains(f) && !out.contains(f) { out.push(f.clone()) } }
+    out
+}
+
+/// A function and everything it can lead to.
+fn Cg.below(g: Cg, func: str) -> Map<str, bool> {
+    let seen: Map<str, bool> = Map.new()
+    let todo: Vec<str> = [func.clone()]
+    let below: Map<str, Vec<str>> = Map.new()
+    for c in g.calls {
+        let l: Vec<str> = below.lookup(c.0) ?? []
+        l.push(c.1.clone())
+        below.insert(c.0.clone(), l)
+    }
+    while todo.len() > 0 {
+        let next = todo.pop() ?? ""
+        if seen.contains(next) { continue }
+        seen.insert(next.clone(), true)
+        for c in below.lookup(next) ?? [] { todo.push(c.clone()) }
+    }
+    seen
+}
