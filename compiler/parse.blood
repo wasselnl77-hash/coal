@@ -17,6 +17,9 @@ pub const TO_ITEM: u64 = 1
 pub const TO_PIECE: u64 = 2
 pub const TO_REST: u64 = 3
 pub const TO_ROW: u64 = 4
+/// Any longer path: `list[2].sizes[i]`, and a piece of what it leads to.
+pub const TO_DEEP: u64 = 5
+pub const TO_DEEP_PIECE: u64 = 6
 
 pub struct Node {
     pub kind: Kind
@@ -35,6 +38,8 @@ pub struct Param {
     pub pos: u64
     /// What stands in the brackets of `list:List[100, f64]`.
     pub sizes: Vec<u64> = []
+    /// The second brackets of `names:note[20][8]` in a record.
+    pub many: Option<u64> = .None
     /// `text..`: a text with values inside may arrive piece by piece.
     pub pieces: bool = false
 }
@@ -82,6 +87,8 @@ pub struct Blueprint {
     /// Statements that run once, at creation.
     pub init: Vec<u64>
     pub init_stack: Option<u64>
+    /// For a kernel: how much of its memory may grow.
+    pub heap: u64 = 0
     pub still: bool = false
     pub doors: Vec<Door>
     /// Bytes that may wait here before they are sent off (`$queue`).
@@ -227,11 +234,12 @@ fn Parser.answer(mut p: Parser) -> Option<Param> fails { Bad } {
 
 /// `$stack:128 $heap:0 $queue:4096 $core`; answers the stack limit, the queue size, whether it wants a core and
 /// whether it promises that nothing grows.
-fn Parser.costs(mut p: Parser) -> (Option<u64>, Option<u64>, Option<u64>, bool) fails { Bad } {
+fn Parser.costs(mut p: Parser, kernel: bool = false) -> (Option<u64>, Option<u64>, Option<u64>, bool, u64) fails { Bad } {
     let stack: Option<u64> = .None
     let queue: Option<u64> = .None
     let core: Option<u64> = .None
     let still = false
+    let heap: u64 = 0
     while p.take("$$") {
         let pos = p.pos()
         let what = p.name("after $$: stack, heap, queue or core")?
@@ -246,12 +254,14 @@ fn Parser.costs(mut p: Parser) -> (Option<u64>, Option<u64>, Option<u64>, bool) 
             queue = .Some(n)
         }
         else if what == "heap" {
-            if n != 0 { fail Bad { pos, msg: "only $$heap:0 can be promised: nothing in here grows" } }
-            still = true
+            if n != 0 && !kernel { fail Bad { pos, msg: "only $$heap:0 can be promised: nothing in here grows. How much may grow is said by #Kernel(machine) $$heap:1000000 { }" } }
+            if n > 1099511627776 { fail Bad { pos, msg: "no computer has that much memory" } }
+            if n == 0 { still = true }
+            heap = n
         }
         else { fail Bad { pos, msg: "only stack, heap and queue can be limited, and $$core gives a place a core of its own" } }
     }
-    (stack, queue, core, still)
+    (stack, queue, core, still, heap)
 }
 
 pub fn type_bits(name: str) -> u64 {
@@ -498,36 +508,60 @@ fn Parser.target(mut p: Parser) -> u64 fails { Bad } {
     let extra = ""
     let num = TO_PLAIN
     let kids: Vec<u64> = []
-    if p.more("[") {
+    // What was read so far, as soon as it is more than `list[2].size.w` or `place.data[3]`.
+    let path: Option<u64> = .None
+    while num != TO_REST && num != TO_PIECE && num != TO_DEEP_PIECE {
+        if p.more(".") {
+            p.at += 1
+            let part = p.name("after the dot")?
+            if num == TO_ROW { path = .Some(p.path_of(pos, text, num, extra, kids)); num = TO_DEEP }
+            if path is .Some(left) { path = .Some(p.add(Node { kind: .Field, pos, extra: part, kids: [left] })) }
+            // Parts of parts: 5 -> window.size.w
+            else { extra = if extra == "" { part } else { "$extra.$part" } }
+            continue
+        }
+        if !p.more("[") { break }
         p.at += 1
-        num = TO_ITEM
-        kids.push(p.value(true)?)
-        if p.take("..") {
-            num = TO_REST
-            if !p.sym("]") {
-                num = TO_PIECE
-                kids.push(p.value(true)?)
+        let at = p.value(true)?
+        let piece = p.take("..")
+        let end: Option<u64> = if piece && !p.sym("]") { .Some(p.value(true)?) } else { .None }
+        p.need("]", "to close the bracket")?
+        if num == TO_PLAIN && extra == "" {
+            kids.push(at)
+            num = if !piece { TO_ITEM } else if end.is_some() { TO_PIECE } else { TO_REST }
+            if end is .Some(e) { kids.push(e) }
+        } else if num == TO_PLAIN && !piece {
+            kids.push(at)
+            num = TO_ROW
+        } else {
+            let left = path ?? p.path_of(pos, text, num, extra, kids)
+            if piece {
+                num = TO_DEEP_PIECE
+                path = .Some(left)
+                kids = [at]
+                if end is .Some(e) { kids.push(e) }
+            } else {
+                num = TO_DEEP
+                path = .Some(p.add(Node { kind: .Index, pos, kids: [left, at] }))
             }
         }
-        p.need("]", "to close the bracket")?
     }
-    if p.more(".") {
-        p.at += 1
-        extra = p.name("after the dot")?
-        // Parts of parts: 5 -> window.size.w
-        while p.more(".") {
-            p.at += 1
-            extra = "$extra.${p.name("after the dot")?}"
-        }
-        if p.more("[") {
-            if num != TO_PLAIN { return p.no("one pair of brackets is enough here")? }
-            p.at += 1
-            num = TO_ROW
-            kids.push(p.value(true)?)
-            p.need("]", "to close the bracket")?
-        }
+    if path is .Some(way) {
+        extra = ""
+        let rest: Vec<u64> = if num == TO_DEEP { [] } else { kids }
+        kids = [way]
+        for k in rest { kids.push(k) }
     }
     p.add(Node { kind: .To, pos, num, text, extra, kids })
+}
+
+/// The start of a target as something that can be read: `list[2].size`
+fn Parser.path_of(mut p: Parser, pos: u64, text: str, num: u64, extra: str, kids: Vec<u64>) -> u64 {
+    let left = p.add(Node { kind: .Name, pos, text: text.clone() })
+    if num == TO_ITEM { left = p.add(Node { kind: .Index, pos, kids: [left, kids[0]] }) }
+    if extra != "" { for part in extra.split(".") { left = p.add(Node { kind: .Field, pos, extra: part.clone(), kids: [left] }) } }
+    if num == TO_ROW { left = p.add(Node { kind: .Index, pos, kids: [left, kids[0]] }) }
+    left
 }
 
 /// `value -> calc -> calc ! instead`, used where a value is wanted.
@@ -840,9 +874,10 @@ fn Parser.blueprint(mut p: Parser) -> Blueprint fails { Bad } {
         b.queue = q
         return b
     }
-    let first_costs = p.costs()?
+    let first_costs = p.costs(b.name == "Kernel")?
     b.init_stack = first_costs.0
     b.still = first_costs.3
+    b.heap = first_costs.4
     if first_costs.1 is .Some(q) { b.queue = q }
     b.core = first_costs.2.is_some()
     p.need("{", "to open the blueprint")?
@@ -876,6 +911,13 @@ fn Parser.record(mut p: Parser, name: str, pos: u64) -> Record fails { Bad } {
     let parts: Vec<Param> = []
     while !p.sym(")") {
         let q = p.param("of a part")?
+        // names:note[20][8]
+        if q.sizes.len() > 0 && p.more("[") {
+            p.at += 1
+            let many = p.sizes()?
+            if many.len() != 1 { fail Bad { pos: q.pos, msg: "one number says how many ${q.name} there are" } }
+            q.many = .Some(many[0])
+        }
         for other in parts { if other.name == q.name { fail Bad { pos: q.pos, msg: "$name already has a part called ${q.name}" } } }
         parts.push(move q)
         if !p.take(",") { break }

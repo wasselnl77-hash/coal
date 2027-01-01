@@ -106,7 +106,7 @@ done:
 
 /// `+items:Thing[..]`: starts with nothing in it.
 fn Cg.create_growing(mut g: Cg, mut f: Fx, name: str, ty: Ty, depth: u64, pos: u64) fails { Bad } {
-    if !g.linux { bad<()>(pos, "a kernel has nobody to ask for more memory, so an array there has a fixed size: +$name:u8[100] = 0")? }
+    if !g.linux && g.heap == 0 { bad<()>(pos, "a kernel says how much of its memory may grow, like this: #Kernel(machine) $$heap:1000000 { }")? }
     if !sendable(ty) { bad<()>(pos, "$name cannot be made of ${g.show_ty(ty)}")? }
     let slot = g.ground(mut f, Kept { name: name.clone(), ty, count: 0, grows: true })?
     f.put("store $GROWN zeroinitializer, ptr $slot")

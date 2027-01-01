@@ -1,0 +1,154 @@
+// Arrays in records.
+Entry = (id:u32, name:u8[13], sizes:u64[4], on:bool[3])
+Spot = (x:i16, y:f64)
+Many = (title:note[10], spots:Spot[3], tags:note[8][2], words:text[2], more:Entry)
+Mixed = (a:u8, b:u16[3], c:u8[5], d:u32)
+
+first:Entry = (7, "boot", [1, 2, 3, 4], [true, false, true])
+table:Entry = [(1, "one", 0, 0), (2, "two", [9, 8, 7, 6], [false, true, false])]
+last_row = 3
+
+total <- e:Entry -> n:u64 {
+    +sum = 0
+    *s : e.sizes { sum + s -> sum }
+    sum -> n
+}
+made <- k:u64 -> e:Entry = (k -> u32, "made", [k, k + 1, k * 2, 0], [k > 1, true, false])
+pick <- (e:Entry, i:u64) -> n:u64 { e.sizes[i] -> n }
+
+#Shelf() {
+    +items:Entry[5] = 0
+    +one:Entry = (3, "here", 0, 0)
+    put <- (i:u64, e:Entry) { e -> items[i] }
+    size <- (i:u64, k:u64, n:u64) { n -> items[i].sizes[k] }
+    call <- (i:u64, t:text) { t -> items[i].name[0..] }
+    name <- i:u64 -> t:text { items[i].name[0..4] -> t }
+    at <- i:u64 -> e:Entry { items[i] -> e }
+    mine -> t:text { one.name[0..4] -> t }
+    twist <- { one.sizes[0] + 5 -> one.sizes[0] }
+    twisted -> n:u64 { one.sizes[0] -> n }
+}
+
+#Taker $core {
+    +sum:u64 = 0
+    +last:Entry = 0
+    <- e:Entry { sum + (e -> total) -> sum
+        e -> last }
+    all -> n:u64 { sum -> n }
+    at -> e:Entry { last -> e }
+}
+
+test "on another core" {
+    +taker = Taker()
+    *i : 100 { (i -> made) ~> taker }
+    <~ taker
+    must taker.all == 19900 and taker.at == (99 -> made)
+}
+
+test "a constant one" {
+    must first.id == 7 and first.sizes[2] == 3 and first.on[0] and not first.on[1]
+    must first.name[0..4] == "boot" and first.name[4] == 0 and first.name.length == 13
+    must table[1].sizes[0] == 9 and table[1].name[0] == 't' and not table[1].on[0] and table[0].sizes[3] == 0
+}
+
+test "changing items" {
+    +e:Entry = 0
+    must e.sizes[3] == 0 and e.name[12] == 0
+    5 -> e.sizes[3]
+    'x' -> e.name[12]
+    true -> e.on[last_row - 1]
+    "abc" -> e.name[2..]
+    "zz" -> e.name[0..2]
+    must e.name[0..5] == "zzabc" and e.name[12] == 'x' and e.on[2] and not e.on[1] and e.sizes[3] == 5
+    must e.id == 0 and e.sizes[0] == 0
+    [4, 3, 2, 1] -> e.sizes
+    must e.sizes[0] == 4 and (e -> total) == 10
+    "new" -> e.name
+    must e.name[0..3] == "new" and e.name[3] == 0 and e.name[12] == 0
+    0 -> e.sizes
+    must (e -> total) == 0
+    first.sizes -> e.sizes
+    must e.sizes == first.sizes
+}
+
+test "they are values" {
+    +a = 5 -> made
+    +b = a
+    1 -> b.sizes[0]
+    must a.sizes[0] == 5 and b.sizes[0] == 1 and a != b
+    5 -> b.sizes[0]
+    must a == b and not (a < b)
+    6 -> b.sizes[1]
+    must a == b
+    7 -> b.sizes[1]
+    must a < b and b > a and a <= b
+    must (5 -> made).sizes[1] == 6 and ((5 -> made) -> total) == 21
+    must ((a, 2) -> pick) == 10
+}
+
+test "records, notes and texts in them" {
+    +m:Many = 0
+    (3, 1.5) -> m.spots[1]
+    -7 -> m.spots[2].x
+    "tag" -> m.tags[1]
+    "word" -> m.words[0]
+    "title" -> m.title
+    first -> m.more
+    99 -> m.more.sizes[1]
+    "deep" -> m.more.name[9..13]
+    must m.spots[1].x == 3 and m.spots[1].y == 1.5 and m.spots[2].x == -7 and m.spots[0].y == 0.0
+    must m.tags[1] == "tag" and m.tags[0] == "" and m.words[0] == "word" and m.words[1] == ""
+    must m.more.sizes[1] == 99 and m.more.sizes[0] == 1 and m.more.name[9..13] == "deep" and first.sizes[1] == 2
+    +all:Many[2] = 0
+    m -> all[1]
+    must all[1] == m and all[0] != m and all[0] < m
+    +i = 2
+    8 -> all[1].spots[i].x
+    77 -> all[1].more.sizes[i]
+    "dd" -> all[1].more.name[i..i + 2]
+    must all[1].spots[2].x == 8 and m.spots[2].x == -7 and all[1].more.sizes[2] == 77
+    must all[1].more.name[0..4] == "bodd"
+    +n = 0
+    *s : all[1].spots { ? s.x > 0 { n + 1 -> n } }
+    *t : all[1].tags { n + t.length -> n }
+    must n == 5
+}
+
+test "in a place" {
+    +shelf = Shelf()
+    (2, first) -> shelf.put
+    (2, 1, 50) -> shelf.size
+    (2, "moon") -> shelf.call
+    must (2 -> shelf.name) == "moon" and shelf[2].sizes[1] == 50 and shelf[2].sizes[0] == 1
+    must shelf.mine == "here"
+    -> shelf.twist
+    -> shelf.twist
+    must shelf.twisted == 10
+    +sum = 0
+    *e : table { *s : e.sizes { sum + s -> sum } }
+    must sum == 30
+}
+
+test "small ones lie like in C" {
+    +m:Mixed = (1, [2, 3, 4], "hello", 5)
+    +all:Mixed[3] = (1, [2, 3, 4], "hello", 5)
+    must all[1].address - all[0].address == 20
+    must m.b.address - m.address == 2 and m.c.address - m.address == 8 and m.d.address - m.address == 16
+    must all[2] == m and all[2].c[4] == 'o' and all[2].b[2] == 4
+    9 -> all[2].b[2]
+    must all[2].b[2] == 9 and all[2].c[0] == 'h' and all[2] > m
+}
+
+test "too far stops" {
+    +e:Entry = 0
+    +list:u64[..]
+    4 -> list.length
+    *i : list.length { i * i -> list[i] }
+    *i : 4 { list[i] -> e.sizes[i] }
+    must e.sizes[3] == 9
+    +grown:Entry[..]
+    3 -> grown.length
+    e -> grown[2]
+    11 -> grown[2].sizes[0]
+    must grown[2].sizes[0] == 11 and grown[2].sizes[3] == 9 and grown[1].sizes[3] == 0
+}

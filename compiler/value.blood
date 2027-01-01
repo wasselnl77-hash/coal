@@ -56,6 +56,7 @@ fn Cg.fit(mut g: Cg, mut f: Fx, v: Val, want: Ty, pos: u64) -> Val fails { Bad }
     }
     if v.ty is .Float && want is .Int(_) | .Sig(_) { bad<()>(pos, "this is f64 but ${g.show_ty(want)} is needed, cut off what is behind the point with -> ${g.show_ty(want)}")? }
     if want is .Float && v.ty is .Int(_) | .Sig(_) { bad<()>(pos, "this is ${g.show_ty(v.ty)} but f64 is needed, turn it into one with -> f64")? }
+    if v.ty is .Text && want is .Row(k) && g.rows[k].ty == Ty.Int(8) { bad<()>(pos, "this text is not known yet, so it has to be copied in: -> name[0..]")? }
     bad(pos, "this is ${g.show_ty(v.ty)}, but ${g.show_ty(want)} is needed")?
 }
 
@@ -130,7 +131,7 @@ fn Cg.binary(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
     }
     let l = g.expr(mut f, left)?
     // `below > (x ? 0 ! 1)`: the numbers to choose from follow the other side where nothing else would work.
-    let r = if l.ty is .Sig(_) | .Float | .Record(_) { g.expr_for(mut f, right, l.ty)? } else { g.expr(mut f, right)? }
+    let r = if l.ty is .Sig(_) | .Float | .Record(_) | .Row(_) { g.expr_for(mut f, right, l.ty)? } else { g.expr(mut f, right)? }
     if l.ty is .Lit && r.ty is .Lit { return fold(op, l, r, pos)? }
     let compares = prec(op) == 3
     let equal = op == "==" || op == "!="
@@ -139,7 +140,7 @@ fn Cg.binary(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
         g.calls.push((f.name.clone(), "coal.same"))
         return Val { ty: .Bool, a: if op == "==" { out } else { f.let("xor i1 $out, true") } }
     }
-    if compares && ((l.ty is .Text && r.ty is .Text) || (l.ty is .Record(_) && l.ty == r.ty)) {
+    if compares && ((l.ty is .Text && r.ty is .Text) || (l.ty is .Record(_) | .Row(_) && l.ty == r.ty)) {
         let turned = op == ">" || op == "<="
         let out = if equal { g.alike(mut f, l, r) } else if turned { g.before(mut f, r, l) } else { g.before(mut f, l, r) }
         return Val { ty: .Bool, a: if op == "!=" || op == "<=" || op == ">=" { f.let("xor i1 $out, true") } else { out } }
@@ -383,10 +384,7 @@ fn Cg.expr(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
     let pos = g.ast.nodes[n].pos
     match g.ast.nodes[n].kind {
         .Num => lit(g.ast.nodes[n].num, false),
-        .Dec => {
-            if !g.linux { bad<()>(pos, "decimal numbers are only for Linux programs, a kernel leaves that part of the processor alone")? }
-            dec(g.ast.nodes[n].num)
-        },
+        .Dec => dec(g.ast.nodes[n].num),
         .Mix => g.mixed(mut f, n)?,
         .Bool => yes(g.ast.nodes[n].num == 1),
         .Text => {
@@ -534,23 +532,21 @@ fn Cg.field(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
             }
         }
     }
+    if name == "length" && g.lies(f, base) is .Some((_, .Row(k))) { return lit(g.rows[k].count, false) }
     if g.lies(f, n) is .Some((i, ty)) {
         // Only the part that is asked for is read.
         let at = g.spot(mut f, n)?
         let v = f.load(ty, at)
-        if ty is .Note(_) { v.local = f.scope[i].depth > 0 }
-        else if f.scope[i].loose {
-            v.fixed = false
-            v.local = f.scope[i].local
-        }
+        g.found_in(f, mut v, ty, .Some(i))
         return v
     }
-    if name == "address" && g.linux && g.lies(f, base) is .Some((_, ty)) && !(ty is .Text | .Note(_)) {
+    if name == "address" && g.linux && g.lies(f, base) is .Some((i, ty)) && !(ty is .Text | .Note(_)) && !(f.scope[i].role is .Value) {
         let at = g.spot(mut f, base)?
         return Val { ty: .Int(64), a: f.let("ptrtoint ptr $at to i64") }
     }
     let v = g.expr(mut f, base)?
     if v.ty is .Record(r) { return g.part(mut f, v, r, name, pos)? }
+    if v.ty is .Row(k) && name == "length" { return lit(g.rows[k].count, false) }
     if v.ty is .Text && name == "length" { return Val { ty: .Int(64), a: v.b.clone() } }
     if v.ty is .Text && name == "address" {
         if !g.linux { bad<()>(pos, "text has a length, but no address in a kernel")? }
@@ -558,7 +554,7 @@ fn Cg.field(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
     }
     if v.ty is .Float && name == "bits" { return Val { ty: .Int(64), a: f.let("bitcast double ${v.a} to i64") } }
     if v.ty is .Float && name == "root" { return Val { ty: .Float, a: f.let("call double @llvm.sqrt.f64(double ${v.a})") } }
-    if v.ty is .Int(64) && name == "unbits" && g.linux { return Val { ty: .Float, a: f.let("bitcast i64 ${v.a} to double") } }
+    if v.ty is .Int(64) && name == "unbits" { return Val { ty: .Float, a: f.let("bitcast i64 ${v.a} to double") } }
     if v.ty is .Clock && (name == "ms" || name == "unix") {
         if name == "unix" && !g.linux { bad<()>(pos, "without Linux nobody knows the date, read the clock chip")? }
         g.calls.push((f.name.clone(), "coal.$name"))
@@ -602,7 +598,11 @@ fn Cg.machine_field(mut g: Cg, mut f: Fx, ty: Ty, name: str, pos: u64) -> Val fa
             return Val { ty: .Int(64), a: f.let("call i64 @coal.enter()") }
         }
         if name == "size" { return Val { ty: .Int(64), a: "sub (i64 ptrtoint (ptr @__image_end to i64), i64 1048576)" } }
-        bad<()>(pos, "machine has size, clock, random, info, guest and enter, everything else is at an address: machine @ 0x3F8")?
+        if name == "cores" {
+            g.calls.push((f.name.clone(), "coal.cores"))
+            return Val { ty: .Int(64), a: f.let("call i64 @coal.cores()") }
+        }
+        bad<()>(pos, "machine has size, cores, clock, random, info, guest and enter, everything else is at an address: machine @ 0x3F8")?
     }
     if name == "count" { return Val { ty: .Int(64), a: f.let("load i64, ptr @coal.argc") } }
     if name == "cores" {
@@ -652,7 +652,20 @@ fn Cg.row(mut g: Cg, mut f: Fx, n: u64, pos: u64) -> (str, str, bool, bool, bool
         if !r.readable { bad<()>(pos, "${o.2} can only be written, its arrow is ->")? }
         return (f.let("inttoptr i64 ${r.base} to ptr"), "${r.count}", false, false, true)
     }
+    if g.lies(f, n) is .Some((i, .Row(k))) {
+        if g.rows[k].ty != Ty.Int(8) { bad<()>(pos, "only u8 items can be used as text")? }
+        return (g.spot(mut f, n)?, "${g.rows[k].count}", f.scope[i].depth > 0 || f.scope[i].role is .Value, false, false)
+    }
     let v = g.expr(mut f, n)?
+    g.as_row(mut f, v, pos)?
+}
+
+fn Cg.as_row(mut g: Cg, mut f: Fx, v: Val, pos: u64) -> (str, str, bool, bool, bool) fails { Bad } {
+    if v.ty is .Row(k) {
+        if g.rows[k].ty != Ty.Int(8) { bad<()>(pos, "only u8 items can be used as text")? }
+        let known = v.known()
+        return (g.spill(mut f, v), "${g.rows[k].count}", !known, known, false)
+    }
     if !(v.ty is .Text) { bad<()>(pos, "[ ] picks from text, arrays and rows of registers, not from ${g.show_ty(v.ty)}")? }
     (v.a.clone(), v.b.clone(), v.local, v.fixed, v.far)
 }
@@ -688,6 +701,12 @@ fn Cg.pick(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
         let i = g.within(mut f, v, "${t.count}", pos)?
         let at = f.let("getelementptr inbounds [${t.count} x ${mem_ty(t.ty)}], ptr ${t.name}, i64 0, i64 $i")
         return f.load(t.ty, at)
+    }
+    if g.lies(f, base) is .Some((i, .Row(k))) {
+        let at = g.spot(mut f, base)?
+        let v = g.expr(mut f, index)?
+        let which = g.within(mut f, v, "${g.rows[k].count}", pos)?
+        return g.row_load(mut f, at, k, which, .Some(i))
     }
     if g.ast.nodes[base].kind is .Field {
         let owner = g.ast.nodes[base].kids[0]
@@ -764,11 +783,32 @@ fn Cg.pick(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
             }
         }
     }
+    if g.ast.nodes[base].kind is .Field | .Index | .Apply | .Choose | .Or && g.reads_rows(f, base) {
+        let whole = g.expr(mut f, base)?
+        if whole.ty is .Row(k) {
+            let at = g.spill(mut f, whole)
+            let v = g.expr(mut f, index)?
+            let which = g.within(mut f, v, "${g.rows[k].count}", pos)?
+            return g.row_load(mut f, at, k, which, .None)
+        }
+        let (start, count, _, _, _) = g.as_row(mut f, whole, pos)?
+        let v = g.expr(mut f, index)?
+        let i = g.within(mut f, v, count, pos)?
+        let at = f.let("getelementptr inbounds i8, ptr $start, i64 $i")
+        return Val { ty: .Int(8), a: f.let("load i8, ptr $at") }
+    }
     let (start, count, _, _, _) = g.row(mut f, base, pos)?
     let v = g.expr(mut f, index)?
     let i = g.within(mut f, v, count, pos)?
     let at = f.let("getelementptr inbounds i8, ptr $start, i64 $i")
     Val { ty: .Int(8), a: f.let("load i8, ptr $at") }
+}
+
+/// Whether `n` is a value and not a row of registers, which `row` knows how to read.
+fn Cg.reads_rows(g: Cg, f: Fx, n: u64) -> bool {
+    if !(g.ast.nodes[n].kind is .Field) { return true }
+    let owner = g.ast.nodes[n].kids[0]
+    !(g.ast.nodes[owner].kind is .Name && f.find(g.ast.nodes[owner].text) is .Some(i) && f.scope[i].role is .Place && f.scope[i].ty is .Place(b) && g.has_register(b, g.ast.nodes[n].extra))
 }
 
 /// Address of one item of the array at `scope[array]`.
@@ -782,6 +822,7 @@ fn Cg.item(mut g: Cg, mut f: Fx, array: u64, index: u64, pos: u64) -> str fails 
 /// The value of `n`, which is going to be a `want`: numbers that are chosen between become that right away.
 fn Cg.expr_for(mut g: Cg, mut f: Fx, n: u64, want: Ty) -> Val fails { Bad } {
     if want is .Record(r) && g.ast.nodes[n].kind is .Tuple { return g.tuple(mut f, n, r)? }
+    if want is .Row(k) { if g.row_value(mut f, n, k)? is .Some(v) { return v } }
     f.hint = if want is .Int(_) | .Sig(_) | .Float | .Record(_) && g.ast.nodes[n].kind is .Choose { .Some(want) } else { .None }
     let v = g.expr(mut f, n)?
     f.hint = .None
@@ -888,7 +929,6 @@ fn Cg.cast(mut g: Cg, mut f: Fx, v: Val, want: Ty, pos: u64) -> Val fails { Bad 
         return g.fit(mut f, v, want, pos)?
     }
     if want is .Float {
-        if !g.linux { bad<()>(pos, "f64 is only for Linux programs, a kernel leaves that part of the processor alone")? }
         return match v.ty {
             .Float => v.clone(),
             .Lit => dec((if v.neg { 0.0 - v.num.to_f64() } else { v.num.to_f64() }).to_bits()),
@@ -965,6 +1005,7 @@ fn Cg.aim(mut g: Cg, mut f: Fx, to: u64) -> Dest fails { Bad } {
                 bad<()>(pos, "$text has no set that takes a number and a value, so nothing in it can be replaced")?
             }
             if how == TO_ITEM || how == TO_PIECE || how == TO_REST { bad<()>(pos, "$text is one place, not a group")? }
+            if how == TO_DEEP || how == TO_DEEP_PIECE { bad<()>(pos, "one pair of brackets is enough here, $text is a place")? }
             b = pb
             ptr = pp
         } else if f.scope[i].role is .Group && how == TO_ITEM {
@@ -979,6 +1020,7 @@ fn Cg.aim(mut g: Cg, mut f: Fx, to: u64) -> Dest fails { Bad } {
             if f.scope[i].ty is .Mach && how == TO_PLAIN && extra == "call" { return .Unix }
             if f.scope[i].ty is .Mach && how == TO_PLAIN && extra == "trap" { return .Trap }
             let parts = f.scope[i].ty is .Record(_) && (f.scope[i].role is .Var | .Value | .Answer || (f.scope[i].role is .Array && how == TO_ITEM))
+            if how == TO_DEEP || how == TO_DEEP_PIECE { return .Local(i) }
             if extra == "length" && f.scope[i].grows && how == TO_PLAIN { return .Local(i) }
             if extra != "" && !parts { bad<()>(pos, "$text has nothing called $extra to send to")? }
             return .Local(i)
@@ -1042,7 +1084,7 @@ fn Cg.apply(mut g: Cg, mut f: Fx, n: u64) -> Val fails { Bad } {
         .Trap => g.linux_call(mut f, value, pos, 16777216)?,
         .Reg(_, _, _, _) | .Row(_, _) => bad(pos, "a register gives nothing back, so nothing can be sent on")?,
         .Local(i) => {
-            if f.scope[i].role is .Array { return g.read_file(mut f, value, i, to)? }
+            if f.scope[i].role is .Array && g.ast.nodes[to].num < TO_ROW { return g.read_file(mut f, value, i, to)? }
             if f.scope[i].role is .Group && g.ast.nodes[value].kind is .Make { return g.join_group(mut f, value, i, pos)? }
             bad(pos, "$name gives nothing back")?
         },
@@ -1069,7 +1111,7 @@ fn Cg.linux_call(mut g: Cg, mut f: Fx, value: u64, pos: u64, class: u64 = 0) -> 
                 continue
             }
             // A record goes the same way, if it lies somewhere.
-            if g.lies(f, given[k]) is .Some((_, ty)) && ty is .Record(_) {
+            if g.lies(f, given[k]) is .Some((i, ty)) && ty is .Record(_) | .Row(_) && !(f.scope[i].role is .Value) {
                 let at = g.spot(mut f, given[k])?
                 a = f.let("ptrtoint ptr $at to i64")
                 how.push(",${regs[k]}")

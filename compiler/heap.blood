@@ -1,0 +1,901 @@
+/// Memory that grows in a kernel: `#Kernel(machine) $heap:1000000 { }`, and on top of it places with a core of their own.
+///
+/// So many bytes are cut off the end of the biggest free piece of memory before anybody else can look at it. Every growing
+/// array gets a stretch of addresses far above all real memory, and the pages it uses are put there one by one. So nothing
+/// ever has to move, like in a Linux program.
+namespace coal
+
+pub const HEAP_CALLS: [(str, str); 19] = [
+    ("kernel_main", "coal.heap.start"), ("coal.heap.start", "coal.map"),
+    ("coal.span", "coal.lock"), ("coal.unspan", "coal.lock"), ("coal.page", "memset"), ("coal.step", "coal.page"),
+    ("coal.pte", "coal.step"), ("coal.pages", "coal.pte"), ("coal.pages", "coal.page"), ("coal.pages", "coal.lock"), ("coal.pages", "coal.drop"),
+    ("coal.drop", "coal.lock"), ("coal.drop", "coal.seek"),
+    ("coal.grow", "coal.span"), ("coal.grow", "coal.pages"), ("coal.grow", "coal.drop"), ("coal.grow", "memset"),
+    ("coal.let_go", "coal.drop"), ("coal.let_go", "coal.unspan")]
+
+pub const LOCK_RUNTIME: str = r#"
+; Only one core at a time gets past this. Interrupts never run anybody's code, so nobody can be disturbed while having it.
+define internal void @coal.lock(ptr %l) noinline ATTRS {
+entry:
+  br label %look
+look:
+  %had = call i64 asm sideeffect "xchgq %rax, (%rdi)", "={ax},{di},0,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr %l, i64 1)
+  %free = icmp eq i64 %had, 0
+  br i1 %free, label %mine, label %wait
+wait:
+  call void asm sideeffect "pause", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  br label %look
+mine:
+  ret void
+}
+define internal void @coal.unlock(ptr %l) alwaysinline ATTRS {
+  call void asm sideeffect "", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  store volatile i64 0, ptr %l
+  ret void
+}
+"#
+
+pub const HEAP_RUNTIME: str = r#"
+@coal.why.full = private constant { i64, [29 x i8] } { i64 29, [29 x i8] c"there is not that much memory" }
+@coal.heap.lock = internal global i64 0
+; Fresh memory from here to there, pages that came back, and how long every stretch of addresses is.
+@coal.heap.next = internal global i64 0
+@coal.heap.end = internal global i64 0
+@coal.heap.back = internal global i64 0
+@coal.heap.size = internal global i64 0
+@coal.heap.spans = internal global i64 70368744177664
+@coal.heap.spare = internal global [512 x i64] zeroinitializer
+@coal.heap.spares = internal global i64 0
+
+; Cuts so many bytes off the end of the biggest free piece of memory.
+define internal void @coal.heap.start(i64 %want) noinline ATTRS {
+entry:
+  %cp = getelementptr inbounds i8, ptr @coal.info, i64 48
+  %count = load i64, ptr %cp
+  %list = getelementptr inbounds i8, ptr @coal.info, i64 64
+  %image = ptrtoint ptr @__image_end to i64
+  br label %look
+look:
+  %i = phi i64 [ 0, %entry ], [ %i2, %next ]
+  %best = phi i64 [ 0, %entry ], [ %best2, %next ]
+  %where = phi i64 [ 0, %entry ], [ %where2, %next ]
+  %over = icmp uge i64 %i, %count
+  br i1 %over, label %found, label %one
+one:
+  %o = shl i64 %i, 4
+  %bp = getelementptr inbounds i8, ptr %list, i64 %o
+  %base = load i64, ptr %bp
+  %sp = getelementptr inbounds i8, ptr %bp, i64 8
+  %size = load i64, ptr %sp
+  %end = add i64 %base, %size
+  %low = icmp ult i64 %base, %image
+  %from = select i1 %low, i64 %image, i64 %base
+  %none = icmp ule i64 %end, %from
+  %room = sub i64 %end, %from
+  %less = icmp ule i64 %room, %best
+  %no = or i1 %none, %less
+  br label %next
+next:
+  %best2 = select i1 %no, i64 %best, i64 %room
+  %where2 = select i1 %no, i64 %where, i64 %i
+  %i2 = add i64 %i, 1
+  br label %look
+found:
+  ; Somebody else may need memory, too, so a quarter stays.
+  %q = lshr i64 %best, 2
+  %most = sub i64 %best, %q
+  %much = icmp ugt i64 %want, %most
+  %take0 = select i1 %much, i64 %most, i64 %want
+  %take = and i64 %take0, -4096
+  %empty = icmp eq i64 %take, 0
+  br i1 %empty, label %out, label %cut
+cut:
+  %wo = shl i64 %where, 4
+  %wb = getelementptr inbounds i8, ptr %list, i64 %wo
+  %wbase = load i64, ptr %wb
+  %ws = getelementptr inbounds i8, ptr %wb, i64 8
+  %wsize = load i64, ptr %ws
+  %wend0 = add i64 %wbase, %wsize
+  %wend = and i64 %wend0, -4096
+  %start = sub i64 %wend, %take
+  %left = sub i64 %start, %wbase
+  store i64 %left, ptr %ws
+  store i64 %start, ptr @coal.heap.next
+  store i64 %wend, ptr @coal.heap.end
+  call void @coal.map(i64 %start, i64 %take, i64 0)
+  br label %grow
+grow:
+  %s = phi i64 [ 2097152, %cut ], [ %s2, %more ]
+  %ok = icmp uge i64 %s, %take
+  br i1 %ok, label %set, label %more
+more:
+  %s2 = shl i64 %s, 1
+  br label %grow
+set:
+  store i64 %s, ptr @coal.heap.size
+  br label %out
+out:
+  ret void
+}
+
+; An empty page, or 0. Whoever asks has the lock.
+define internal i64 @coal.page() noinline ATTRS {
+  %b = load i64, ptr @coal.heap.back
+  %none = icmp eq i64 %b, 0
+  br i1 %none, label %fresh, label %again
+again:
+  %bp = inttoptr i64 %b to ptr
+  %n = load i64, ptr %bp
+  store i64 %n, ptr @coal.heap.back
+  br label %clean
+fresh:
+  %f = load i64, ptr @coal.heap.next
+  %f2 = add i64 %f, 4096
+  %e = load i64, ptr @coal.heap.end
+  %over = icmp ugt i64 %f2, %e
+  br i1 %over, label %full, label %take
+full:
+  ret i64 0
+take:
+  store i64 %f2, ptr @coal.heap.next
+  br label %clean
+clean:
+  %p = phi i64 [ %b, %again ], [ %f, %take ]
+  %pp = inttoptr i64 %p to ptr
+  %m = call ptr @memset(ptr %pp, i32 0, i64 4096)
+  ret i64 %p
+}
+
+; A stretch of addresses, or 0.
+define internal i64 @coal.span() noinline ATTRS {
+  %size = load i64, ptr @coal.heap.size
+  %off = icmp eq i64 %size, 0
+  br i1 %off, label %no, label %go
+no:
+  ret i64 0
+go:
+  call void @coal.lock(ptr @coal.heap.lock)
+  %n = load i64, ptr @coal.heap.spares
+  %none = icmp eq i64 %n, 0
+  br i1 %none, label %fresh, label %again
+again:
+  %n2 = sub i64 %n, 1
+  store i64 %n2, ptr @coal.heap.spares
+  %sp = getelementptr inbounds [512 x i64], ptr @coal.heap.spare, i64 0, i64 %n2
+  %s = load i64, ptr %sp
+  br label %out
+fresh:
+  %f = load i64, ptr @coal.heap.spans
+  %f2 = add i64 %f, %size
+  %over = icmp ugt i64 %f2, 140737488355328
+  br i1 %over, label %out, label %take
+take:
+  store i64 %f2, ptr @coal.heap.spans
+  br label %out
+out:
+  %r = phi i64 [ %s, %again ], [ 0, %fresh ], [ %f, %take ]
+  call void @coal.unlock(ptr @coal.heap.lock)
+  ret i64 %r
+}
+
+; It keeps its tables, and whoever gets it next has them already.
+define internal void @coal.unspan(i64 %s) noinline ATTRS {
+  call void @coal.lock(ptr @coal.heap.lock)
+  %n = load i64, ptr @coal.heap.spares
+  %full = icmp uge i64 %n, 512
+  br i1 %full, label %out, label %keep
+keep:
+  %sp = getelementptr inbounds [512 x i64], ptr @coal.heap.spare, i64 0, i64 %n
+  store i64 %s, ptr %sp
+  %n2 = add i64 %n, 1
+  store i64 %n2, ptr @coal.heap.spares
+  br label %out
+out:
+  call void @coal.unlock(ptr @coal.heap.lock)
+  ret void
+}
+
+; From an entry to the table it names, which is made if it is missing. 0 if there is no memory for it.
+define internal i64 @coal.step(ptr %entry) noinline ATTRS {
+  %old = load volatile i64, ptr %entry
+  %empty = icmp eq i64 %old, 0
+  br i1 %empty, label %make, label %have
+have:
+  %a = and i64 %old, 4503599627366400
+  ret i64 %a
+make:
+  %p = call i64 @coal.page()
+  %none = icmp eq i64 %p, 0
+  br i1 %none, label %no, label %yes
+no:
+  ret i64 0
+yes:
+  %e = or i64 %p, 3
+  store volatile i64 %e, ptr %entry
+  ret i64 %p
+}
+
+; The entry of the page at this address.
+define internal ptr @coal.pte(i64 %v) noinline ATTRS {
+  %s4 = lshr i64 %v, 39
+  %i4 = and i64 %s4, 511
+  %e4 = getelementptr i64, ptr @__pt_start, i64 %i4
+  %l3 = call i64 @coal.step(ptr %e4)
+  %n3 = icmp eq i64 %l3, 0
+  br i1 %n3, label %no, label %three
+three:
+  %t3 = inttoptr i64 %l3 to ptr
+  %s3 = lshr i64 %v, 30
+  %i3 = and i64 %s3, 511
+  %e3 = getelementptr i64, ptr %t3, i64 %i3
+  %l2 = call i64 @coal.step(ptr %e3)
+  %n2 = icmp eq i64 %l2, 0
+  br i1 %n2, label %no, label %two
+two:
+  %t2 = inttoptr i64 %l2 to ptr
+  %s2 = lshr i64 %v, 21
+  %i2 = and i64 %s2, 511
+  %e2 = getelementptr i64, ptr %t2, i64 %i2
+  %l1 = call i64 @coal.step(ptr %e2)
+  %n1 = icmp eq i64 %l1, 0
+  br i1 %n1, label %no, label %one
+one:
+  %t1 = inttoptr i64 %l1 to ptr
+  %s1 = lshr i64 %v, 12
+  %i1 = and i64 %s1, 511
+  %e1 = getelementptr i64, ptr %t1, i64 %i1
+  ret ptr %e1
+no:
+  ret ptr null
+}
+
+; The same without making anything.
+define internal ptr @coal.seek(i64 %v) noinline ATTRS {
+entry:
+  %top = ptrtoint ptr @__pt_start to i64
+  br label %look
+look:
+  %t = phi i64 [ %top, %entry ], [ %below, %down ]
+  %shift = phi i64 [ 39, %entry ], [ %less, %down ]
+  %tp = inttoptr i64 %t to ptr
+  %s = lshr i64 %v, %shift
+  %i = and i64 %s, 511
+  %e = getelementptr i64, ptr %tp, i64 %i
+  %last = icmp eq i64 %shift, 12
+  br i1 %last, label %here, label %read
+read:
+  %old = load volatile i64, ptr %e
+  %below = and i64 %old, 4503599627366400
+  %less = sub i64 %shift, 9
+  %none = icmp eq i64 %old, 0
+  br i1 %none, label %no, label %down
+down:
+  br label %look
+here:
+  ret ptr %e
+no:
+  ret ptr null
+}
+
+; Gives the stretch at %base its pages number %first to %last. If there are not enough, it gets none of them.
+define internal i1 @coal.pages(i64 %base, i64 %first, i64 %last) noinline ATTRS {
+entry:
+  call void @coal.lock(ptr @coal.heap.lock)
+  br label %look
+look:
+  %p = phi i64 [ %first, %entry ], [ %p2, %put ]
+  %more = icmp ult i64 %p, %last
+  br i1 %more, label %one, label %all
+one:
+  %o = shl i64 %p, 12
+  %v = add i64 %base, %o
+  %e = call ptr @coal.pte(i64 %v)
+  %lost = icmp eq ptr %e, null
+  br i1 %lost, label %none, label %take
+take:
+  %m = call i64 @coal.page()
+  %out = icmp eq i64 %m, 0
+  br i1 %out, label %none, label %put
+put:
+  ; Readable, writable, and never a program
+  %x = or i64 %m, -9223372036854775805
+  store volatile i64 %x, ptr %e
+  call void asm sideeffect "invlpg (%rdi)", "{di},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 %v)
+  %p2 = add i64 %p, 1
+  br label %look
+all:
+  call void @coal.unlock(ptr @coal.heap.lock)
+  ret i1 true
+none:
+  call void @coal.unlock(ptr @coal.heap.lock)
+  call void @coal.drop(i64 %base, i64 %first, i64 %p)
+  ret i1 false
+}
+
+; Takes pages back, until there is none.
+define internal void @coal.drop(i64 %base, i64 %first, i64 %last) noinline ATTRS {
+entry:
+  call void @coal.lock(ptr @coal.heap.lock)
+  br label %look
+look:
+  %p = phi i64 [ %first, %entry ], [ %p2, %give ]
+  %more = icmp ult i64 %p, %last
+  br i1 %more, label %one, label %out
+one:
+  %o = shl i64 %p, 12
+  %v = add i64 %base, %o
+  %e = call ptr @coal.seek(i64 %v)
+  %lost = icmp eq ptr %e, null
+  br i1 %lost, label %out, label %read
+read:
+  %x = load volatile i64, ptr %e
+  %empty = icmp eq i64 %x, 0
+  br i1 %empty, label %out, label %give
+give:
+  store volatile i64 0, ptr %e
+  call void asm sideeffect "invlpg (%rdi)", "{di},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 %v)
+  %a = and i64 %x, 4503599627366400
+  %ap = inttoptr i64 %a to ptr
+  %b = load i64, ptr @coal.heap.back
+  store i64 %b, ptr %ap
+  store i64 %a, ptr @coal.heap.back
+  %p2 = add i64 %p, 1
+  br label %look
+out:
+  call void @coal.unlock(ptr @coal.heap.lock)
+  ret void
+}
+
+; Makes the array n items long. What is new is empty, what is cut off goes back.
+define internal ptr @coal.grow(ptr %a, i64 %n, i64 %size) noinline ATTRS {
+entry:
+  %cp = getelementptr inbounds { ptr, i64, i64 }, ptr %a, i32 0, i32 1
+  %rp = getelementptr inbounds { ptr, i64, i64 }, ptr %a, i32 0, i32 2
+  %had = load i64, ptr %rp
+  %none = icmp eq i64 %had, 0
+  br i1 %none, label %first, label %have
+first:
+  %s = call i64 @coal.span()
+  %no = icmp eq i64 %s, 0
+  br i1 %no, label %full, label %mine
+mine:
+  %sp = inttoptr i64 %s to ptr
+  store ptr %sp, ptr %a
+  %long = load i64, ptr @coal.heap.size
+  store i64 %long, ptr %rp
+  br label %have
+have:
+  %room = load i64, ptr %rp
+  %most = udiv i64 %room, %size
+  %over = icmp ugt i64 %n, %most
+  br i1 %over, label %full, label %fits
+full:
+  ret ptr @coal.why.full
+fits:
+  %was = load i64, ptr %cp
+  %base = load ptr, ptr %a
+  %ba = ptrtoint ptr %base to i64
+  %to = mul i64 %n, %size
+  %from = mul i64 %was, %size
+  %to1 = add i64 %to, 4095
+  %top = lshr i64 %to1, 12
+  %from1 = add i64 %from, 4095
+  %fromp = lshr i64 %from1, 12
+  %cut = icmp ult i64 %n, %was
+  br i1 %cut, label %shorter, label %longer
+longer:
+  ; Mostly there is still room in the last page.
+  %enough = icmp eq i64 %fromp, %top
+  br i1 %enough, label %done, label %more
+more:
+  %ok = call i1 @coal.pages(i64 %ba, i64 %fromp, i64 %top)
+  br i1 %ok, label %done, label %full
+shorter:
+  ; Behind the last item everything is always empty.
+  %edge = shl i64 %top, 12
+  %in = icmp ult i64 %from, %edge
+  %end = select i1 %in, i64 %from, i64 %edge
+  %much = sub i64 %end, %to
+  %wp = getelementptr inbounds i8, ptr %base, i64 %to
+  %w = call ptr @memset(ptr %wp, i32 0, i64 %much)
+  call void @coal.drop(i64 %ba, i64 %top, i64 %fromp)
+  br label %done
+done:
+  store i64 %n, ptr %cp
+  ret ptr null
+}
+
+define internal void @coal.let_go(ptr %a) noinline ATTRS {
+  %rp = getelementptr inbounds { ptr, i64, i64 }, ptr %a, i32 0, i32 2
+  %room = load i64, ptr %rp
+  %none = icmp eq i64 %room, 0
+  br i1 %none, label %done, label %go
+go:
+  %base = load ptr, ptr %a
+  %ba = ptrtoint ptr %base to i64
+  %pages = lshr i64 %room, 12
+  call void @coal.drop(i64 %ba, i64 0, i64 %pages)
+  call void @coal.unspan(i64 %ba)
+  store { ptr, i64, i64 } zeroinitializer, ptr %a
+  br label %done
+done:
+  ret void
+}
+"#
+
+pub const CORE_CALLS: [(str, str); 25] = [
+    ("kernel_main", "coal.look"), ("coal.look", "coal.map"),
+    ("coal.hire", "coal.span"), ("coal.hire", "coal.unspan"), ("coal.hire", "coal.pages"), ("coal.hire", "coal.drop"), ("coal.hire", "coal.lock"), ("coal.hire", "coal.gone"),
+    ("coal.fire", "coal.release"), ("coal.release", "coal.drop"), ("coal.release", "coal.unspan"), ("coal.release", "coal.gone"), ("coal.release", "coal.lock"),
+    ("coal.still", "coal.others"), ("coal.work", "coal.fresh"), ("coal.stop", "coal.hush"), ("coal.hush", "coal.quiet"), ("coal.trap", "coal.over"), ("coal.over", "coal.quiet"),
+    ("coal.fresh", "coal.forget"), ("coal.others", "coal.forget"), ("coal.look", "coal.adds"), ("coal.look", "coal.search"), ("coal.look", "coal.list"), ("coal.list", "coal.adds")]
+
+/// What workers need in a kernel instead of what Linux does for them. Every one has a real core for itself, which sleeps when
+/// there is nothing to do. The memory of a worker is a stretch of addresses, so its start can be told from any address in it.
+///   200 the core that waits for it     304 its core     312 whether somebody else used the place since it last looked
+pub const CORE_RUNTIME: str = r#"
+@coal.brought = internal global { i64, [256 x i8] } zeroinitializer
+@coal.why.thread = private constant { i64, [22 x i8] } { i64 22, [22 x i8] c"there is no core left " }
+@coal.core.ids = internal global [256 x i32] zeroinitializer
+@coal.core.busy = internal global [256 x i8] zeroinitializer
+@coal.core.count = internal global i64 0
+@coal.core.lock = internal global i64 0
+@coal.core.over = internal global i64 0
+@__core_stack = external global i8
+declare i32 @coal.me()
+declare void @coal.tell(i32, i32)
+declare i32 @coal.wake(i32, i64)
+declare void @coal.leave(ptr)
+
+define internal void @coal.adds(i32 %id, i32 %flags, i32 %me) noinline ATTRS {
+  %f = and i32 %flags, 1
+  %on = icmp ne i32 %f, 0
+  %other = icmp ne i32 %id, %me
+  %n = load i64, ptr @coal.core.count
+  %room = icmp ult i64 %n, 256
+  %x = and i1 %on, %other
+  %y = and i1 %x, %room
+  br i1 %y, label %yes, label %no
+yes:
+  %p = getelementptr inbounds [256 x i32], ptr @coal.core.ids, i64 0, i64 %n
+  store i32 %id, ptr %p
+  %n2 = add i64 %n, 1
+  store i64 %n2, ptr @coal.core.count
+  br label %no
+no:
+  ret void
+}
+
+; Where the tables of the computer start, if the loader did not say: the BIOS keeps that in one of two places.
+define internal i64 @coal.search(i64 %from, i64 %to) noinline ATTRS {
+entry:
+  br label %look
+look:
+  %p = phi i64 [ %from, %entry ], [ %p2, %next ]
+  %out = icmp uge i64 %p, %to
+  br i1 %out, label %none, label %read
+read:
+  %pp = inttoptr i64 %p to ptr
+  %v = load i64, ptr %pp
+  %is = icmp eq i64 %v, 2329016660419433298
+  br i1 %is, label %found, label %next
+next:
+  %p2 = add i64 %p, 16
+  br label %look
+found:
+  ret i64 %p
+none:
+  ret i64 0
+}
+
+; One line of the list of cores after the other
+define internal void @coal.list(i64 %t, i64 %len, i32 %me) noinline ATTRS {
+entry:
+  br label %look
+look:
+  %k = phi i64 [ 44, %entry ], [ %k2, %next ]
+  %k8 = add i64 %k, 8
+  %out = icmp ugt i64 %k8, %len
+  br i1 %out, label %done, label %read
+read:
+  %at = add i64 %t, %k
+  %p = inttoptr i64 %at to ptr
+  %kind = load i8, ptr %p
+  %lp = getelementptr inbounds i8, ptr %p, i64 1
+  %l = load i8, ptr %lp
+  %l64 = zext i8 %l to i64
+  %k2 = add i64 %k, %l64
+  %stuck = icmp eq i8 %l, 0
+  br i1 %stuck, label %done, label %which
+which:
+  %fp = getelementptr inbounds i8, ptr %p, i64 4
+  %four = load i32, ptr %fp, align 1
+  %old = icmp eq i8 %kind, 0
+  br i1 %old, label %small, label %maybe
+small:
+  %ip = getelementptr inbounds i8, ptr %p, i64 3
+  %id8 = load i8, ptr %ip
+  %id = zext i8 %id8 to i32
+  call void @coal.adds(i32 %id, i32 %four, i32 %me)
+  br label %next
+maybe:
+  %new = icmp eq i8 %kind, 9
+  br i1 %new, label %big, label %next
+big:
+  %gp = getelementptr inbounds i8, ptr %p, i64 8
+  %flags = load i32, ptr %gp, align 1
+  call void @coal.adds(i32 %four, i32 %flags, i32 %me)
+  br label %next
+next:
+  br label %look
+done:
+  ret void
+}
+
+; Finds out how many cores there are.
+define internal void @coal.look() noinline ATTRS {
+entry:
+  %me = call i32 @coal.me()
+  store i32 %me, ptr @coal.core.ids
+  store i8 1, ptr @coal.core.busy
+  store i64 1, ptr @coal.core.count
+  %rp = getelementptr inbounds i8, ptr @coal.info, i64 40
+  %told = load i64, ptr %rp
+  %none = icmp eq i64 %told, 0
+  br i1 %none, label %seek, label %root
+seek:
+  %a = call i64 @coal.search(i64 917504, i64 1048576)
+  %no = icmp eq i64 %a, 0
+  br i1 %no, label %seek2, label %root
+seek2:
+  %ep = inttoptr i64 1038 to ptr
+  %e16 = load i16, ptr %ep
+  %e64 = zext i16 %e16 to i64
+  %e = shl i64 %e64, 4
+  %e2 = add i64 %e, 1024
+  %b = call i64 @coal.search(i64 %e, i64 %e2)
+  %nob = icmp eq i64 %b, 0
+  br i1 %nob, label %done, label %root
+root:
+  %r = phi i64 [ %told, %entry ], [ %a, %seek ], [ %b, %seek2 ]
+  call void @coal.map(i64 %r, i64 64, i64 0)
+  %r1 = inttoptr i64 %r to ptr
+  %vp = getelementptr inbounds i8, ptr %r1, i64 15
+  %v = load i8, ptr %vp
+  %op = getelementptr inbounds i8, ptr %r1, i64 16
+  %old32 = load i32, ptr %op, align 1
+  %old = zext i32 %old32 to i64
+  %np = getelementptr inbounds i8, ptr %r1, i64 24
+  %newt = load i64, ptr %np, align 1
+  %late = icmp uge i8 %v, 2
+  %there = icmp ne i64 %newt, 0
+  %wide = and i1 %late, %there
+  %t = select i1 %wide, i64 %newt, i64 %old
+  %step = select i1 %wide, i64 8, i64 4
+  call void @coal.map(i64 %t, i64 64, i64 0)
+  %tp = inttoptr i64 %t to ptr
+  %tl = getelementptr inbounds i8, ptr %tp, i64 4
+  %len32 = load i32, ptr %tl, align 1
+  %len = zext i32 %len32 to i64
+  call void @coal.map(i64 %t, i64 %len, i64 0)
+  br label %look
+look:
+  %k = phi i64 [ 36, %root ], [ %k2, %next ]
+  %k2 = add i64 %k, %step
+  %over = icmp ugt i64 %k2, %len
+  br i1 %over, label %done, label %one
+one:
+  %at = getelementptr inbounds i8, ptr %tp, i64 %k
+  br i1 %wide, label %eight, label %four
+eight:
+  %x8 = load i64, ptr %at, align 1
+  br label %see
+four:
+  %x4 = load i32, ptr %at, align 1
+  %x4b = zext i32 %x4 to i64
+  br label %see
+see:
+  %x = phi i64 [ %x8, %eight ], [ %x4b, %four ]
+  call void @coal.map(i64 %x, i64 64, i64 0)
+  %xp = inttoptr i64 %x to ptr
+  %sign = load i32, ptr %xp, align 1
+  %cores = icmp eq i32 %sign, 1128878145
+  br i1 %cores, label %list, label %next
+list:
+  %xl = getelementptr inbounds i8, ptr %xp, i64 4
+  %ll32 = load i32, ptr %xl, align 1
+  %ll = zext i32 %ll32 to i64
+  call void @coal.map(i64 %x, i64 %ll, i64 0)
+  call void @coal.list(i64 %x, i64 %ll, i32 %me)
+  br label %done
+next:
+  br label %look
+done:
+  ret void
+}
+
+define internal i64 @coal.cores() alwaysinline ATTRS {
+  %n = load i64, ptr @coal.core.count
+  ret i64 %n
+}
+
+; Forgets what this core remembers about where pages are.
+define internal void @coal.forget() noinline ATTRS {
+  %x = call i64 asm sideeffect "movq %cr3, %rax; movq %rax, %cr3", "={ax},~{memory},~{dirflag},~{fpsr},~{flags}"()
+  ret void
+}
+; Somebody else goes on with the place of the worker, and the worker may have moved pages since.
+define internal void @coal.others(ptr %c) noinline ATTRS {
+  %p = getelementptr inbounds i8, ptr %c, i64 312
+  store volatile i64 1, ptr %p
+  call void @coal.forget()
+  ret void
+}
+; The same the other way around.
+define internal void @coal.fresh(ptr %c) noinline ATTRS {
+  %p = getelementptr inbounds i8, ptr %c, i64 312
+  %t = load volatile i64, ptr %p
+  %no = icmp eq i64 %t, 0
+  br i1 %no, label %done, label %go
+go:
+  store volatile i64 0, ptr %p
+  call void @coal.forget()
+  br label %done
+done:
+  ret void
+}
+
+; Sleeps while there still is %n at this place, or wakes whoever does.
+define internal i64 @coal.futex(ptr %at, i64 %what, i64 %n) noinline ATTRS {
+entry:
+  %a = ptrtoint ptr %at to i64
+  %ca = and i64 %a, -4096
+  %c = inttoptr i64 %ca to ptr
+  %off = and i64 %a, 4095
+  %own = icmp eq i64 %off, 0
+  %wp = getelementptr inbounds i8, ptr %c, i64 200
+  %w = and i64 %what, 1
+  %wait = icmp eq i64 %w, 0
+  br i1 %wait, label %rest, label %wakes
+rest:
+  br i1 %own, label %sleep, label %name
+name:
+  %me = call i32 @coal.me()
+  store volatile i32 %me, ptr %wp
+  call void asm sideeffect "mfence", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  br label %sleep
+sleep:
+  ; Between the look and the sleep nothing can wake us, so nothing gets lost.
+  call void asm sideeffect "cli", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  %v = load volatile i32, ptr %at
+  %n32 = trunc i64 %n to i32
+  %same = icmp eq i32 %v, %n32
+  br i1 %same, label %nap, label %up
+nap:
+  call void asm sideeffect "sti; hlt", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  ret i64 0
+up:
+  call void asm sideeffect "sti", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  ret i64 0
+wakes:
+  %ip = getelementptr inbounds i8, ptr %c, i64 304
+  %who = select i1 %own, ptr %ip, ptr %wp
+  %id = load volatile i32, ptr %who
+  call void @coal.tell(i32 %id, i32 16418)
+  ret i64 0
+}
+
+; Room for the reason of a failure. Every worker has its own.
+define internal ptr @coal.whyroom(ptr %normal) noinline ATTRS {
+  %slot = alloca i64
+  store volatile i64 0, ptr %slot
+  %sa = ptrtoint ptr %slot to i64
+  %main = icmp ult i64 %sa, 70368744177664
+  br i1 %main, label %plain, label %own
+plain:
+  ret ptr %normal
+own:
+  %size = load i64, ptr @coal.heap.size
+  %mask = sub i64 0, %size
+  %mine = and i64 %sa, %mask
+  %c = inttoptr i64 %mine to ptr
+  %np = getelementptr inbounds i8, ptr %c, i64 296
+  %n = load i64, ptr %np
+  %n2 = add i64 %n, 1
+  %k = urem i64 %n2, 12
+  store i64 %k, ptr %np
+  %off = mul i64 %n, 264
+  %rooms = getelementptr inbounds i8, ptr %c, i64 320
+  %room = getelementptr inbounds i8, ptr %rooms, i64 %off
+  ret ptr %room
+}
+
+; Core number %i has nothing to do any more, or %what is going on with it.
+define internal void @coal.gone(i64 %i, i8 %what) noinline ATTRS {
+  %p = getelementptr inbounds [256 x i8], ptr @coal.core.busy, i64 0, i64 %i
+  store volatile i8 %what, ptr %p
+  ret void
+}
+
+; Starts a core for a place.
+define internal { ptr, ptr } @coal.hire(ptr %self, i64 %ring) noinline ATTRS {
+entry:
+  call void @coal.lock(ptr @coal.core.lock)
+  %count = load i64, ptr @coal.core.count
+  br label %look
+look:
+  %i = phi i64 [ 1, %entry ], [ %i2, %next ], [ %i, %back ]
+  %over = icmp uge i64 %i, %count
+  br i1 %over, label %none, label %one
+one:
+  %bp = getelementptr inbounds [256 x i8], ptr @coal.core.busy, i64 0, i64 %i
+  %b = load volatile i8, ptr %bp
+  %free = icmp eq i8 %b, 0
+  br i1 %free, label %try, label %next
+next:
+  %i2 = add i64 %i, 1
+  br label %look
+none:
+  call void @coal.unlock(ptr @coal.core.lock)
+  ret { ptr, ptr } { ptr @coal.why.thread, ptr null }
+try:
+  %v = call i64 @coal.span()
+  %no = icmp eq i64 %v, 0
+  br i1 %no, label %none, label %room
+room:
+  %stack = ptrtoint ptr @__core_stack to i64
+  %stack0 = add i64 %ring, 8192
+  %total = add i64 %stack0, %stack
+  %long = load i64, ptr @coal.heap.size
+  %big = icmp ugt i64 %total, %long
+  br i1 %big, label %nothing, label %first
+first:
+  ; A page that is not there lies between the messages and the stack.
+  %r1 = add i64 %ring, 4096
+  %p1 = lshr i64 %r1, 12
+  %ok1 = call i1 @coal.pages(i64 %v, i64 0, i64 %p1)
+  br i1 %ok1, label %second, label %nothing
+second:
+  %p2 = add i64 %p1, 1
+  %p3 = lshr i64 %total, 12
+  %ok2 = call i1 @coal.pages(i64 %v, i64 %p2, i64 %p3)
+  br i1 %ok2, label %good, label %half
+half:
+  call void @coal.drop(i64 %v, i64 0, i64 %p1)
+  br label %nothing
+nothing:
+  call void @coal.unspan(i64 %v)
+  br label %none
+good:
+  %c = inttoptr i64 %v to ptr
+  %idp = getelementptr inbounds [256 x i32], ptr @coal.core.ids, i64 0, i64 %i
+  %id = load i32, ptr %idp
+  %selfp = getelementptr inbounds i8, ptr %c, i64 256
+  store ptr %self, ptr %selfp
+  %ringp = getelementptr inbounds i8, ptr %c, i64 272
+  store i64 %ring, ptr %ringp
+  %totalp = getelementptr inbounds i8, ptr %c, i64 280
+  store i64 %total, ptr %totalp
+  %tidp = getelementptr inbounds i8, ptr %c, i64 288
+  store volatile i32 1, ptr %tidp
+  %corep = getelementptr inbounds i8, ptr %c, i64 304
+  store volatile i32 %id, ptr %corep
+  %end = getelementptr inbounds i8, ptr %c, i64 %total
+  %fp = getelementptr inbounds i8, ptr %end, i64 -16
+  store ptr @coal.work, ptr %fp
+  %ap = getelementptr inbounds i8, ptr %end, i64 -8
+  store ptr %c, ptr %ap
+  %sp = ptrtoint ptr %fp to i64
+  call void @coal.gone(i64 %i, i8 1)
+  %up = call i32 @coal.wake(i32 %id, i64 %sp)
+  %runs = icmp ne i32 %up, 0
+  br i1 %runs, label %yes, label %back
+back:
+  ; This one does not answer, so it is never asked again.
+  call void @coal.gone(i64 %i, i8 2)
+  call void @coal.drop(i64 %v, i64 0, i64 %p1)
+  call void @coal.drop(i64 %v, i64 %p2, i64 %p3)
+  call void @coal.unspan(i64 %v)
+  br label %look
+yes:
+  call void @coal.unlock(ptr @coal.core.lock)
+  %x = insertvalue { ptr, ptr } { ptr null, ptr undef }, ptr %c, 1
+  ret { ptr, ptr } %x
+}
+
+; The worker went home, so its core and its memory are free again.
+define internal void @coal.release(ptr %c, i64 %total) noinline ATTRS {
+entry:
+  %corep = getelementptr inbounds i8, ptr %c, i64 304
+  %id = load volatile i32, ptr %corep
+  %ringp = getelementptr inbounds i8, ptr %c, i64 272
+  %ring = load i64, ptr %ringp
+  %v = ptrtoint ptr %c to i64
+  %r1 = add i64 %ring, 4096
+  %p1 = lshr i64 %r1, 12
+  %p2 = add i64 %p1, 1
+  %p3 = lshr i64 %total, 12
+  call void @coal.drop(i64 %v, i64 0, i64 %p1)
+  call void @coal.drop(i64 %v, i64 %p2, i64 %p3)
+  call void @coal.unspan(i64 %v)
+  call void @coal.lock(ptr @coal.core.lock)
+  %count = load i64, ptr @coal.core.count
+  br label %look
+look:
+  %i = phi i64 [ 1, %entry ], [ %i2, %next ]
+  %over = icmp uge i64 %i, %count
+  br i1 %over, label %done, label %one
+one:
+  %p = getelementptr inbounds [256 x i32], ptr @coal.core.ids, i64 0, i64 %i
+  %x = load i32, ptr %p
+  %is = icmp eq i32 %x, %id
+  br i1 %is, label %found, label %next
+next:
+  %i2 = add i64 %i, 1
+  br label %look
+found:
+  call void @coal.gone(i64 %i, i8 0)
+  br label %done
+done:
+  call void @coal.unlock(ptr @coal.core.lock)
+  ret void
+}
+
+define internal void @coal.quiet() noinline ATTRS {
+entry:
+  br label %on
+on:
+  call void asm sideeffect "cli; hlt", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  br label %on
+}
+
+; The kernel stops, so all cores do. Only the first one that stops says why.
+define internal void @coal.hush() noinline ATTRS {
+entry:
+  %had = call i64 asm sideeffect "xchgq %rax, (%rdi)", "={ax},{di},0,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr @coal.core.over, i64 1)
+  %again = icmp ne i64 %had, 0
+  br i1 %again, label %late, label %go
+late:
+  call void @coal.quiet()
+  unreachable
+go:
+  %me = call i32 @coal.me()
+  %count = load i64, ptr @coal.core.count
+  br label %look
+look:
+  %i = phi i64 [ 0, %go ], [ %i2, %next ]
+  %over = icmp uge i64 %i, %count
+  br i1 %over, label %done, label %one
+one:
+  %bp = getelementptr inbounds [256 x i8], ptr @coal.core.busy, i64 0, i64 %i
+  %b = load volatile i8, ptr %bp
+  %runs = icmp eq i8 %b, 1
+  %ip = getelementptr inbounds [256 x i32], ptr @coal.core.ids, i64 0, i64 %i
+  %id = load i32, ptr %ip
+  %other = icmp ne i32 %id, %me
+  %both = and i1 %runs, %other
+  br i1 %both, label %say, label %next
+say:
+  call void @coal.tell(i32 %id, i32 17408)
+  br label %next
+next:
+  %i2 = add i64 %i, 1
+  br label %look
+done:
+  ret void
+}
+
+; What another core says when it stops arrives like a fault.
+define internal void @coal.over(i64 %which) noinline ATTRS {
+  %told = icmp eq i64 %which, 2
+  %o = load volatile i64, ptr @coal.core.over
+  %is = icmp ne i64 %o, 0
+  %both = and i1 %told, %is
+  br i1 %both, label %halt, label %go
+halt:
+  call void @coal.quiet()
+  unreachable
+go:
+  ret void
+}
+"#

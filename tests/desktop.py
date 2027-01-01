@@ -30,7 +30,7 @@ class Desktop:
         self.asked = []; self.offer = 0xFF000000; self.theirs = b""; self.source = 0; self.kinds = {}; self.arrow = False; self.limits = {}
         self.what = {1: "wl_display"}; self.data = b""; self.fds = []; self.shows = 0; self.pool = None; self.title = self.app = None
         self.size = None; self.cursor = 0; self.damage = []; self.gone = False; self.serial = 100
-        self.ids = {}
+        self.ids = {}; self.wanted = 0
     def event(self, obj, op, body=b"", fd=None):
         msg = struct.pack("<II", obj, (len(body) + 8) << 16 | op) + body
         extra = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))] if fd is not None else []
@@ -40,8 +40,9 @@ class Desktop:
         return struct.pack("<I", len(b)) + b + b"\0" * (-len(b) % 4)
     def read(self, wait=0.3):
         """Answers everything the program says until it is quiet."""
-        self.sock.settimeout(wait)
+        self.sock.settimeout(wait); until = time.time() + 30
         while True:
+            assert time.time() < until, "a program that is never quiet"
             try: data, anc, _, _ = self.sock.recvmsg(65536, 1024)
             except (TimeoutError, socket.timeout): return
             except ConnectionResetError: data = b""
@@ -123,7 +124,7 @@ class Desktop:
         elif (kind, op) == ("device", 1): assert self.serial - 1 <= u(1) <= self.serial, "copying needs the last key or button"; self.selected = u(0)
         elif (kind, op) == ("offer", 1):
             assert obj == self.offer and self.text_at(b, 0)[0] == "text/plain;charset=utf-8"
-            f = self.fds.pop(0)
+            f = self.fds.pop(0); self.wanted += 1
             if self.theirs is not None: os.write(f, self.theirs); os.close(f)
         elif (kind, op) == ("offer", 2): self.what[obj] = "gone"
         elif (kind, op) == ("wl_pointer", 0): self.arrow = self.what[u(1)] == "wl_surface"

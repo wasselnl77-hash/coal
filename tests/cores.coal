@@ -1,0 +1,69 @@
+// Places with a core of their own in a kernel, and memory that moves between cores: tests/kernels.py
+<- dev { Serial }
+#Counter(from:u64) $core {
+    +found:u64 = 0
+    +kept:u64[..]
+    +half = 0.5
+    primes <- (a:u64, b:u64) {
+        *n : a..b {
+            +d = 2
+            +prime = n > 1
+            * d * d <= n and prime {
+                ? n % d == 0 { false -> prime }
+                d + 1 -> d
+            }
+            ? prime {
+                found + 1 -> found
+                kept.length + 1 -> kept.length
+                n -> kept[kept.length - 1]
+            }
+        }
+    }
+    note <- t:text { ? t == "bad" { fail "told \(t) by \(from)" } }
+    count -> n:u64 { found -> n }
+    last -> n:u64 { kept.length > 0 ? kept[kept.length - 1] ! 0 -> n }
+    drop <- { 0 -> kept.length ! { } }
+    half_of -> x:f64 { (found -> f64) * half -> x }
+}
+#Kernel(machine) $heap:8000000 {
+    +out = Serial(machine @ 0x3F8)
+    "cores \(machine.cores)\n" -> out
+    +alone:u64 = 0
+    *once : 1 {
+        +a = Counter(0)
+        (0, 200040) -> a.primes ! why { "\(why)\n" -> out }
+        a.count -> alone
+    }
+    +crew:Counter[3]
+    *i : 3 { Counter(i) -> crew ! { } }
+    *k : 20 { *i : 3 { ((k * 3 + i) * 3334, (k * 3 + i + 1) * 3334) ~> crew[i].primes ! why { "!\(why)\n" -> out } } }
+    <~ crew ! why { "failed \(why)\n" -> out }
+    +sum = 0
+    *w : crew { sum + w.count -> sum }
+    "one core \(alone) three \(sum)\n" -> out
+    "fine" ~> crew[0].note ! { }
+    "bad" ~> crew[1].note ! { }
+    <~ crew ! why { "failed \(why)\n" -> out }
+    "\(crew[0].half_of) \(crew[2].last)\n" -> out
+    // Pages that move from core to core
+    +wrong = 0
+    *round : 40 {
+        *w : crew { -> w.drop }
+        *i : 3 { (round, 3000 + round) ~> crew[i].primes ! { } }
+        <~ crew ! { }
+        *w : crew {
+            ? w.last < 2990 { wrong + 1 -> wrong }
+        }
+        +x:u64[..]
+        2000 -> x.length ! { }
+        *y : x { ? y != 0 { wrong + 1 -> wrong } }
+        *i : 2000 { 1 -> x[i] }
+    }
+    *round : 20 {
+        +w = Counter(round)
+        (0, 100) ~> w.primes ! { wrong + 1 -> wrong }
+        <~ w ! { }
+        ? w.count != 25 { wrong + 1 -> wrong }
+    }
+    "wrong \(wrong)\nthat is all\n" -> out
+}

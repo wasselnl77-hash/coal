@@ -1,0 +1,53 @@
+// Growing arrays, big records and decimal numbers in a kernel: tests/kernels.py
+<- dev { Serial }
+<- math { pi, sin }
+Entry = (id:u32, name:u8[12])
+Big = (a:note[200], b:u64[40], half:f64)
+turned <- r:Big -> s:Big = (r.a, r.b, 0 - r.half)
+#Bag {
+    +all:Entry[..]
+    <- e:Entry { all.length + 1 -> all.length
+        e -> all[all.length - 1] }
+    count -> n:u64 { all.length -> n }
+    at <- i:u64 -> e:Entry { all[i] -> e }
+}
+#Kernel(machine) $heap:2000000 {
+    +out = Serial(machine @ 0x3F8)
+    +list:u64[..]
+    100000 -> list.length ! why { "1 \(why)\n" -> out }
+    *i : list.length { i * i -> list[i] }
+    +sum = 0
+    *x : list { sum + x -> sum }
+    "\(sum) \(list.length)\n" -> out
+    10 -> list.length ! { }
+    200000 -> list.length ! why { "2 \(why)\n" -> out }
+    "\(list[9]) \(list[10]) \(list[199999])\n" -> out
+    300000 -> list.length ! why { "3 \(why)\n" -> out }
+    "\(list.length)\n" -> out
+    0 -> list.length ! { }
+    +bag = Bag()
+    *i : 5000 { (i -> u32, "entry") -> bag ! why { "4 \(why)\n" -> out } }
+    "\(bag.count) \((4999 -> bag.at).id)\n" -> out
+    +bad = 0
+    *round : 3000 {
+        +one:u8[..]
+        +two:u64[..]
+        5000 + round -> one.length ! { bad + 1 -> bad }
+        600 -> two.length ! { bad + 1 -> bad }
+        *x : one { ? x != 0 { bad + 1 -> bad } }
+        *x : two { ? x != 0 { bad + 1 -> bad } }
+        *i : one.length { 7 -> one[i] }
+        *i : two.length { 9 -> two[i] }
+    }
+    "bad \(bad)\n" -> out
+    +r:Big = ("hello", 0, 0.5)
+    +x:Big = (r -> turned)
+    7 -> x.b[39]
+    +y:Big = 0
+    x -> y
+    "\(y.a) \(y.b[39]) \(y.half) \(x == y) \(r == y)\n" -> out
+    +most = 0.0
+    *i : 1000 { most + 1.0 / ((i -> f64) + 1) -> most }
+    "\(pi:.4) \(pi / 6 -> sin:.6) \(2.0.root) \(most) \(-7.9 -> i64) \(1e300 -> i32)\n" -> out ! { "sin\n" -> out }
+    "that is all\n" -> out
+}

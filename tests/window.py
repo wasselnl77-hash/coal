@@ -1,5 +1,5 @@
 """Runs examples/window.coal on a pretend desktop and uses it with the mouse and the keys: python3 tests/window.py PROGRAM"""
-import sys
+import struct, sys, time
 from desktop import Desktop
 
 def must(ok, what):
@@ -39,6 +39,11 @@ d.move(33, 90); d.button(1); d.move(400, 90); d.button(0); d.key(46, CTRL); must
 d.click(50, 90); d.click(50, 90); d.key(46, CTRL); must(d.pasted() == "Grüße", "twice is a word")
 d.copied("ä" * 5000); d.key(30, CTRL); d.key(47, CTRL); d.key(30, CTRL); d.key(46, CTRL); must(d.pasted() == "ä" * 20, "as much as fits, no half letters")
 d.copied("no", ["image/png"]); d.key(47, CTRL); d.copied(None); d.key(47, CTRL); d.read(1.5); must(d.ping(), "somebody who never answers")
+
+# The key goes up while the program waits for that somebody: it was pressed once, so it asks once
+g = Desktop([sys.argv[1]]); g.read(0.5); g.enter(5, 5); g.click(60, 90); g.copied(None); g.wanted = 0; g.mods(CTRL)
+for down in (1, 0): g.serial += 1; g.event(g.ids["wl_keyboard"], 3, struct.pack("<IIII", g.serial, 1, 47, down)); time.sleep(0.3)
+g.mods(0); time.sleep(3); g.read(0.2); must(g.wanted == 1, f"a key that is up writes again, {g.wanted} times"); g.close()
 
 # Another size
 d.resize(1000, 700); must(d.size == (1000, 700) and d.at(960, 140) == 0xFFFFFF or d.at(967, 140) != 0, "a bigger window")

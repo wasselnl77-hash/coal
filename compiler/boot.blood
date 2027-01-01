@@ -77,6 +77,7 @@ start64:
     movw %ax, %fs
     movw %ax, %gs
     movl $__stack_top, %esp
+    ldmxcsr calm(%rip)
     movl %esi, %esi
     movl %ebp, %ebp
 
@@ -243,6 +244,7 @@ start64:
     movl $5, %ecx
     divq %rcx
     movl %eax, %r14d
+    movl %eax, beat(%rip)
     movl $0x320, %ecx
     movl $0x20020, %eax
     call apic
@@ -263,6 +265,186 @@ start64:
 5:  cli
     hlt
     jmp 5b
+
+/* Other cores. Each one sleeps until somebody writes its number and what it should do to the interrupt controller. */
+/* To core %ebx: %eax, and then on at %r11, so that it also works without a stack. Changes %rax, %rcx and %rdx. */
+told:
+    cmpb $0, far_style(%rip)
+    jne 2f
+    movl near_base(%rip), %edx
+1:  pause
+    testl $0x1000, 0x300(%rdx)
+    jnz 1b
+    movl %ebx, %ecx
+    shll $24, %ecx
+    movl %ecx, 0x310(%rdx)
+    movl %eax, 0x300(%rdx)
+    jmp *%r11
+2:  movl %ebx, %edx
+    movl $0x830, %ecx
+    mfence
+    wrmsr
+    jmp *%r11
+.globl coal.tell
+coal.tell:
+    pushq %rbx
+    movl %edi, %ebx
+    movl %esi, %eax
+    leaq 1f(%rip), %r11
+    jmp told
+1:  popq %rbx
+    ret
+/* The number of this core */
+.globl coal.me
+coal.me:
+    cmpb $0, far_style(%rip)
+    jne 1f
+    movl near_base(%rip), %eax
+    movl 0x20(%rax), %eax
+    shrl $24, %eax
+    ret
+1:  movl $0x802, %ecx
+    rdmsr
+    ret
+/* Waits %ecx milliseconds, or until the other core is there. */
+linger:
+    call cycles
+    movq coal.info + 32(%rip), %r8
+    imulq %rcx, %r8
+    addq %rax, %r8
+1:  pause
+    cmpl $0, other_here(%rip)
+    jne 2f
+    call cycles
+    cmpq %r8, %rax
+    jb 1b
+2:  ret
+/* Starts core %edi with the stack %rsi, where its first address and what that gets lie. Answers whether it runs. */
+.globl coal.wake
+coal.wake:
+    pushq %rbx
+    movl %edi, %ebx
+    movq %rsi, other_stack(%rip)
+    movl $0, other_here(%rip)
+    movl $other16, %esi
+    movl $0x8000, %edi
+    movl $(other16_end - other16), %ecx
+    cld
+    rep movsb
+    movl $0x4500, %eax
+    leaq 1f(%rip), %r11
+    jmp told
+    /* Old processors wanted 10 milliseconds here, those with 64 bits want next to nothing. */
+1:  movl $1, %ecx
+    call linger
+    movl $0x4608, %eax
+    leaq 2f(%rip), %r11
+    jmp told
+2:  movl $2, %ecx
+    call linger
+    cmpl $0, other_here(%rip)
+    jne 5f
+    movl $0x4608, %eax
+    leaq 3f(%rip), %r11
+    jmp told
+3:  movl $200, %ecx
+    call linger
+    cmpl $0, other_here(%rip)
+    jne 5f
+    /* Too late now: back to waiting */
+    movl $0x4500, %eax
+    leaq 5f(%rip), %r11
+    jmp told
+5:  movl other_here(%rip), %eax
+    popq %rbx
+    ret
+/* The core of worker %rdi has nothing to do any more. Its stack is gone as soon as it says so. */
+.globl coal.leave
+coal.leave:
+    cli
+    movl 200(%rdi), %ebx
+    movl $0, 288(%rdi)
+    movl $0x4022, %eax
+    leaq 1f(%rip), %r11
+    jmp told
+1:  hlt
+    jmp 1b
+/* Where another core starts: in 16 bits, at 0x8000, where this is copied to. */
+.code16
+other16:
+    cli
+    movw %cs, %ax
+    movw %ax, %ds
+    lgdtl other_gdt_ptr - other16
+    movl %cr0, %eax
+    orb $1, %al
+    movl %eax, %cr0
+    ljmpl $8, $other32
+.balign 4
+other_gdt: .quad 0, 0x00CF9A000000FFFF, 0x00CF92000000FFFF
+other_gdt_ptr: .word 23
+    .long 0x8000 + other_gdt - other16
+other16_end:
+.code32
+other32:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl $__pt_start, %eax
+    movl %eax, %cr3
+    movl $0x620, %eax
+    movl %eax, %cr4
+    movl $0xC0000080, %ecx
+    rdmsr
+    orl $0x901, %eax
+    wrmsr
+    movl %cr0, %eax
+    andl $0x9FFFFFFB, %eax
+    orl $0x80010023, %eax
+    movl %eax, %cr0
+    lgdt gdt_ptr
+    ljmp $8, $other64
+.code64
+other64:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    xorl %eax, %eax
+    movw %ax, %fs
+    movw %ax, %gs
+    movq other_stack(%rip), %rsp
+    ldmxcsr calm(%rip)
+    lidt idt_ptr(%rip)
+    movl $0x277, %ecx
+    movl $0x00070406, %eax
+    movl $0x00070401, %edx
+    wrmsr
+    movl $0x1B, %ecx
+    rdmsr
+    orl $0x800, %eax
+    cmpb $0, far_style(%rip)
+    je 1f
+    orl $0x400, %eax
+1:  wrmsr
+    movl $0xF0, %ecx
+    movl $0x12F, %eax
+    call apic
+    movl $0x3E0, %ecx
+    movl $3, %eax
+    call apic
+    movl $0x320, %ecx
+    movl $0x20021, %eax
+    call apic
+    movl $0x380, %ecx
+    movl beat(%rip), %eax
+    call apic
+    movl $1, other_here(%rip)
+    sti
+    popq %rax
+    popq %rdi
+    call *%rax
 
 cycles:
     rdtsc
@@ -402,6 +584,8 @@ from_guest:
 home:
     cld
     fxsaveq coal.guest + 256(%rip)
+    /* The program may round another way than we do. */
+    ldmxcsr calm(%rip)
     movw $16, %ax
     movw %ax, %ss
     movw %ax, %ds
@@ -456,6 +640,11 @@ tss: .skip 104
 coal.ticks: .quad 0
 back: .quad 0
 near_base: .long 0
+calm: .long 0x1F80
+beat: .long 0
+other_here: .long 0
+.balign 8
+other_stack: .quad 0
 far_style: .byte 0
 .balign 16
     .skip 1024
@@ -475,7 +664,7 @@ SECTIONS {
   .rodata : { *(.rodata .rodata.*) } :ro
   . = ALIGN(4096);
   .data : { *(.data .data.*) } :data
-  .bss : { . = ALIGN(4); __bss_start = .; *(.bss .bss.*) *(COMMON) . = ALIGN(4096); __pt_start = .; . += 0x3000; __pool = .; . += 0x8000; . += STACK; __stack_top = .; __image_end = .; } :data
+  .bss : { . = ALIGN(4); __bss_start = .; *(.bss .bss.*) *(COMMON) . = ALIGN(4096); __pt_start = .; . += 0x3000; __pool = .; . += 0x8000; . += STACK; __stack_top = .; __core_stack = ABSOLUTE(CORE_SIZE); __image_end = .; } :data
   /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note.GNU-stack) *(.stack_sizes) *(.llvm_addrsig) }
   ASSERT(SIZEOF(.text.boot) <= 4096 && SIZEOF(.gate) == 4096, "the boot code is too big")
 }

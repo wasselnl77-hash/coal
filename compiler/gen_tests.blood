@@ -280,8 +280,7 @@ test "values inside of a text" {
     assert program("+o = Out(linux @ 1)\n\"\\(o)\" -> o").contains("is a place")
     assert program("+o = Out(linux @ 1)\n\"\\(3:.2)\" -> o").contains("only an f64")
     assert program("+o = Out(linux @ 1)\n\"a\\(1\" -> o").contains("never ends")
-    assert kernel("+x = 1.5").contains("only for Linux")
-    assert kernel("+x:f64 = 1").contains("only for Linux")
+    assert kernel("+x:f64 = 1") == "accepted"
 }
 
 test "decimal numbers do not mix by themselves" {
@@ -373,7 +372,24 @@ test "arrays that grow" {
     assert refusal("${g.replace(" go <- $$heap:0 { -> more }\n", "")}#Main(linux) {\n +g = G()\n -> g.more\n +x = g.fine\n}\n") == "accepted"
     assert refusal("#Main(linux) $$heap:0 {\n +a:u8[..]\n 5 -> a.length\n}\n").contains("promises $$heap:0")
     assert refusal("#Main(linux) $$heap:8 { }\n").contains("only $$heap:0")
-    assert refusal("#Kernel(machine) {\n +a:u64[..]\n 5 -> a.length ! { }\n}\n") != "accepted"
+    assert refusal("#Kernel(machine) {\n +a:u64[..]\n 5 -> a.length ! { }\n}\n").contains("how much of its memory")
+    assert refusal("#Kernel(machine) $$heap:50000 {\n +a:u64[..]\n 5 -> a.length ! { }\n}\n") == "accepted"
+    assert refusal("#Kernel(machine) $$heap:50000 {\n +a:u64[..]\n 5 -> a.length\n}\n").contains("nobody is left")
+}
+
+fn with_entry(s: str) -> str { refusal("E = (id:u32, name:u8[4], n:u64[3], t:note[8][2])\n#Main(linux) {\n +e:E = 0\n $s\n}\n") }
+
+test "arrays in records" {
+    let r = "E = (id:u32, name:u8[4], n:u64[3], t:note[8][2])\n"
+    assert with_entry("5 -> e.n[2]\n \"ab\" -> e.name[0..2]\n \"x\" -> e.t[1]\n +l:E[3] = 0\n e -> l[1]\n 6 -> l[1].n[0]") == "accepted"
+    assert with_entry("5 -> e.n[3]").contains("too far")
+    assert with_entry("5 -> e.id[0]").contains("not an array")
+    assert with_entry("5 -> e.nope[0]").contains("has no nope")
+    assert with_entry("[1, 2] -> e.n").contains("2 items")
+    assert with_entry("\"abcde\" -> e.name").contains("only room for 4")
+    assert with_entry("+x = e.n").contains("cannot be kept")
+    assert refusal("${r}f <- e:E -> n:u64 { 1 -> e.n[0]\n 1 -> n }\n#Main(linux) { }\n").contains("cannot be changed")
+    assert refusal("R = (a:R[2], b:u8)\n#Main(linux) { }\n").contains("contains itself")
 }
 
 test "places with a core of their own" {
@@ -381,7 +397,8 @@ test "places with a core of their own" {
     assert refusal("$w#Main(linux) {\n +w = W(2)\n 3 ~> w\n <~ w\n}\n") == "accepted"
     assert refusal("$w#Main(linux) {\n +w = W(2)\n 3 ~> w\n}\n").contains("<~ w")
     assert refusal("#O {\n +n = 0\n <- v:u64 { v -> n }\n}\n#W(o) $$core { <- v:u64 { v -> o } }\n#Main(linux) {\n +o = O()\n +w = W(o)\n 3 ~> w\n <~ w\n}\n").contains("=>")
-    assert refusal("$w#Kernel(machine) {\n +w = W(2)\n 3 ~> w ! { }\n <~ w ! { }\n}\n") != "accepted"
+    assert refusal("$w#Kernel(machine) {\n +w = W(2)\n 3 ~> w ! { }\n <~ w ! { }\n}\n").contains("$$heap")
+    assert refusal("$w#Kernel(machine) $$heap:500000 {\n +w = W(2)\n 3 ~> w ! { }\n <~ w ! { }\n}\n") == "accepted"
 }
 
 /// What a program for a Mac is refused for, or "accepted".

@@ -1,0 +1,253 @@
+/// Arrays inside of records, like `name:u8[16]` in `Entry = (id:u32, name:u8[16])`.
+///
+/// In memory one looks like in C. Small items are moved around in words, because records are values and travel whole.
+namespace coal
+
+/// What an array in a record is made of, and how many there are.
+@derive(Copy)
+struct Rowed { ty: Ty, count: u64 }
+
+/// The type of `count` times `ty` in a row. The same one is always the same type.
+fn Cg.row_of(mut g: Cg, ty: Ty, count: u64) -> Ty {
+    for k in 0..g.rows.len() { if g.rows[k].ty == ty && g.rows[k].count == count { return .Row(k) } }
+    g.rows.push(Rowed { ty, count })
+    .Row(g.rows.len() - 1)
+}
+
+/// What the part `p` of a record is made of.
+fn Cg.part_written(mut g: Cg, p: Param) -> Ty fails { Bad } {
+    let one = p.clone()
+    let size: Option<u64> = p.many
+    if size.is_none() && p.ty != "note" && p.sizes.len() == 1 {
+        size = .Some(p.sizes[0])
+        one.sizes = []
+    }
+    let ty = g.written_ty(one, .None)?
+    if ty is .Note(n) && n > 1024 { bad<()>(p.pos, "a note in a record can have 1024 bytes at most, records are moved around whole")? }
+    if !sendable(ty) { bad<()>(p.pos, "a record is made of numbers, true or false, text and other records, not of ${g.show_ty(ty)}")? }
+    let .Some(s) = size else { return ty }
+    if g.ast.nodes[s].kind is .Grows | .Nothing { bad<()>(p.pos, "an array in a record has a fixed size: ${p.name}:${p.ty}[16]")? }
+    let count = g.known_number(s, .None)?
+    if count == 0 { bad<()>(p.pos, "${p.name} has no items, so it is not needed")? }
+    if count > 1024 { bad<()>(p.pos, "an array in a record can have 1024 items at most, records are moved around whole")? }
+    g.row_of(ty, count)
+}
+
+/// Items of one byte each, which are moved around in words.
+fn tiny(t: Ty) -> bool { t is .Int(8) | .Sig(8) | .Bool }
+
+fn row_type(r: Rowed) -> str {
+    if !tiny(r.ty) { return "[${r.count} x ${mem_ty(r.ty)}]" }
+    let parts: Vec<str> = []
+    if r.count >= 8 { parts.push("[${r.count / 8} x i64]") }
+    if r.count % 8 > 0 { parts.push("[${r.count % 8} x i8]") }
+    "<{ ${std.text.join(parts, ", ")} }>"
+}
+
+/// Items that are all known, as a constant.
+fn row_cells(r: Rowed, vals: Vec<Val>) -> str {
+    let zero = true
+    for v in vals { if !no_bits(v) { zero = false } }
+    if zero { return "zeroinitializer" }
+    if !tiny(r.ty) { return "[${std.text.join([cell(v) for v in vals], ", ")}]" }
+    let bytes: Vec<u64> = []
+    for v in vals {
+        bytes.push(if v.a == "true" { 1 } else if v.a == "false" { 0 } else if v.a.starts_with("-") { 256 - (std.num.parse_u64(v.a[1..v.a.len()]) catch { _ => 0 }) } else { std.num.parse_u64(v.a) catch { _ => 0 } })
+    }
+    let words: Vec<str> = []
+    let rest: Vec<str> = []
+    for k in 0..r.count / 8 {
+        let w: u64 = 0
+        for i in 0..8u64 { w = w | (bytes[k * 8 + i] & 255) << (i * 8) }
+        words.push("i64 $w")
+    }
+    for k in r.count / 8 * 8..r.count { rest.push("i8 ${bytes[k]}") }
+    let parts: Vec<str> = []
+    if words.len() > 0 { parts.push("[${words.len()} x i64] [${std.text.join(words, ", ")}]") }
+    if rest.len() > 0 { parts.push("[${rest.len()} x i8] [${std.text.join(rest, ", ")}]") }
+    "<{ ${std.text.join(parts, ", ")} }>"
+}
+
+/// Whether the value is known before the program runs, so it can stand in a constant.
+fn certain(x: Val) -> bool { !(x.a.starts_with("%") || x.b.starts_with("%") || (x.ty is .Note(_) && x.raw.is_none() && x.b != "0")) }
+
+/// `[1, 2, 3]`, `"NTFS"` or 0 where the array of a record is wanted.
+fn Cg.row_value(mut g: Cg, mut f: Fx, n: u64, k: u64) -> Option<Val> fails { Bad } {
+    let pos = g.ast.nodes[n].pos
+    let r = g.rows[k]
+    if g.ast.nodes[n].kind is .Num && g.ast.nodes[n].num == 0 { return .Some(g.nothing(.Row(k))) }
+    let vals: Vec<Val> = []
+    if g.ast.nodes[n].kind is .Text && r.ty == Ty.Int(8) {
+        let t = g.ast.nodes[n].text.clone()
+        if t.len() > r.count { bad<()>(pos, "this text has ${t.len()} bytes, but there is only room for ${r.count}")? }
+        for i in 0..r.count {
+            let c: u64 = if i < t.len() { t.byte(i).to_u64() } else { 0 }
+            vals.push(Val { ty: r.ty, a: "$c", num: c })
+        }
+        return .Some(Val { ty: .Row(k), a: row_cells(r, vals), fixed: true, far: true })
+    }
+    if !(g.ast.nodes[n].kind is .List) { return .None }
+    let kids = g.ast.nodes[n].kids.clone()
+    if kids.len() != r.count { bad<()>(pos, "here are ${kids.len()} items, but ${r.count} are needed. 0 makes all of them empty")? }
+    let out = Val { ty: .Row(k), a: "", fixed: true, far: true }
+    let known = true
+    for kid in kids {
+        let v = g.expr_for(mut f, kid, r.ty)?
+        let x = g.fit(mut f, v, r.ty, g.ast.nodes[kid].pos)?
+        if !certain(x) { known = false }
+        if g.texty(r.ty) {
+            if x.local { out.local = true }
+            if !x.fixed { out.fixed = false }
+            if !x.fixed && !x.far { out.far = false }
+        }
+        vals.push(x)
+    }
+    if known { out.a = row_cells(r, vals); return .Some(out) }
+    let slot = f.slot("%row.$k")
+    for i in 0..vals.len() {
+        let at = g.row_item(mut f, slot, k, "$i")
+        g.keep(mut f, vals[i], at)
+    }
+    out.a = f.let("load %row.$k, ptr $slot")
+    .Some(out)
+}
+
+/// The address of item `i` of a row at `at`.
+fn Cg.row_item(g: Cg, mut f: Fx, at: str, k: u64, i: str) -> str { f.let("getelementptr inbounds [${g.rows[k].count} x ${mem_ty(g.rows[k].ty)}], ptr $at, i64 0, i64 $i") }
+
+/// Gives a value that is on its way a place in memory, so its items can be picked.
+fn Cg.spill(mut g: Cg, mut f: Fx, v: Val) -> str {
+    if !v.a.starts_with("%") {
+        g.strings += 1
+        g.data.push("@.whole${g.strings} = private constant ${mem_ty(v.ty)} ${v.a}, align 8\n")
+        return "@.whole${g.strings}"
+    }
+    let slot = f.slot(mem_ty(v.ty))
+    f.store(v, slot)
+    slot
+}
+
+/// One item of a row at `at`. `from` is the local it lies in, if it lies in one.
+fn Cg.row_load(mut g: Cg, mut f: Fx, at: str, k: u64, i: str, from: Option<u64>) -> Val {
+    let ty = g.rows[k].ty
+    let spot = g.row_item(mut f, at, k, i)
+    let v = f.load(ty, spot)
+    g.found_in(f, mut v, ty, from)
+    v
+}
+
+/// How long something lives that was read from memory: from the local `from`, or from a copy made here.
+fn Cg.found_in(g: Cg, f: Fx, mut v: Val, ty: Ty, from: Option<u64>) {
+    if ty is .Note(_) { v.local = if from is .Some(i) { f.scope[i].depth > 0 || f.scope[i].role is .Value } else { true }; return }
+    if from is .Some(i) {
+        if f.scope[i].loose {
+            v.fixed = false
+            v.local = f.scope[i].local
+        } else if f.scope[i].role is .Value && g.texty(ty) {
+            v.fixed = f.scope[i].fixed
+            v.local = f.scope[i].local
+            v.far = f.scope[i].far
+        }
+    }
+}
+
+/// Whether the record `r` has an array somewhere in it.
+fn Cg.has_rows(g: Cg, ty: Ty) -> bool {
+    match ty {
+        .Row(_) => true,
+        .Record(r) => { for t in g.parts[r] { if g.has_rows(t) { return true } }; false },
+        _ => false,
+    }
+}
+
+/// Something that came in, or that a loop holds, gets a place in memory if it has arrays.
+fn Cg.settle_down(mut g: Cg, mut f: Fx, mut l: Local) {
+    if !g.has_rows(l.ty) { return }
+    l.spill = g.spill(mut f, Val { ty: l.ty, a: l.a.clone() })
+}
+
+/// What a path behind an arrow leads to, like `list[2].name[i]`: the local, its type and its address.
+fn Cg.path_to(mut g: Cg, mut f: Fx, path: u64, name: str, pos: u64) -> (u64, Ty, str) fails { Bad } {
+    let .Some((i, ty)) = g.lies(f, path) else { return bad(pos, "there is nothing like this in $name to send to")? }
+    g.can_change(f, i, pos)?
+    (i, ty, g.spot(mut f, path)?)
+}
+
+fn Cg.can_change(g: Cg, f: Fx, i: u64, pos: u64) fails { Bad } {
+    let name = f.scope[i].name.clone()
+    if f.scope[i].role is .Answer { bad<()>(pos, "an answer is sent at once, with all of its parts")? }
+    if !(f.scope[i].role is .Var | .Array) { bad<()>(pos, "$name came in from outside and cannot be changed")? }
+}
+
+/// `5 -> entry.sizes[2]`, `x -> list[3].parts[i].name` and `text -> entry.name[0..]`
+fn Cg.send_deep(mut g: Cg, mut f: Fx, value: u64, i: u64, to: u64) fails { Bad } {
+    let pos = g.ast.nodes[to].pos
+    let how = g.ast.nodes[to].num
+    let kids = g.ast.nodes[to].kids.clone()
+    let name = f.scope[i].name.clone()
+    if how == TO_DEEP_PIECE {
+        let (_, ty, at) = g.path_to(mut f, kids[0], name, pos)?
+        let .Row(k) = ty else { return bad(pos, "only an array of u8 takes a piece of text, this is ${g.show_ty(ty)}")? }
+        if g.rows[k].ty != Ty.Int(8) { bad<()>(pos, "text only fits into an array of u8")? }
+        return g.copy_piece(mut f, value, at, "${g.rows[k].count}", kids[1], if kids.len() > 2 { .Some(kids[2]) } else { .None }, pos)?
+    }
+    let ty: Ty = .Lit
+    if how == TO_DEEP {
+        let .Some((_, t)) = g.lies(f, kids[0]) else { return bad(pos, "there is nothing like this in $name to send to")? }
+        ty = t
+    } else {
+        let part = g.part_ty(f.scope[i].ty, g.ast.nodes[to].extra, pos)?
+        let .Row(k) = part else { return bad(pos, "$name.${g.ast.nodes[to].extra} is ${g.show_ty(part)}, not an array")? }
+        ty = g.rows[k].ty
+    }
+    g.can_change(f, i, pos)?
+    let v = g.expr_for(mut f, value, ty)?
+    let x = g.fit(mut f, v, ty, pos)?
+    if g.texty(ty) {
+        if f.scope[i].loose {
+            if x.local && (!f.scope[i].local || g.reach(f, value) > f.scope[i].depth) { bad<()>(pos, "this text is gone before $name is, create what it lies in where $name is created")? }
+        } else if !x.fixed { bad<()>(pos, "$name can only hold text that never changes, a note keeps a copy: note[40]")? }
+    }
+    let at = ""
+    if how == TO_DEEP { at = g.path_to(mut f, kids[0], name, pos)?.2 }
+    else {
+        let whole = f.scope[i].ty
+        let start = f.scope[i].a.clone()
+        let row = g.part_at(mut f, whole, start, g.ast.nodes[to].extra.clone())
+        if g.part_ty(whole, g.ast.nodes[to].extra, pos)? is .Row(k) {
+            let index = g.expr(mut f, kids[0])?
+            let n = g.within(mut f, index, "${g.rows[k].count}", pos)?
+            at = g.row_item(mut f, row, k, n)
+        }
+    }
+    g.keep(mut f, x, at)
+}
+
+/// Whether all items of two rows are the same, or whether the first row comes before the second, as an i1.
+fn Cg.rows_differ(mut g: Cg, mut f: Fx, l: Val, r: Val, k: u64, order: bool) -> str {
+    let a = g.spill(mut f, l)
+    let b = g.spill(mut f, r)
+    let ty = g.rows[k].ty
+    let n = g.rows[k].count
+    if ty is .Int(8) || (!order && ty is .Int(_) | .Sig(_) | .Bool) {
+        let bytes = match ty { .Int(w) | .Sig(w) => n * w / 8, _ => n }
+        let func = if order { "coal.before" } else { "coal.same" }
+        g.calls.push((f.name.clone(), func.clone()))
+        return f.let("call i1 @$func(ptr $a, i64 $bytes, ptr $b, i64 $bytes)")
+    }
+    // The first items that are not the same decide.
+    let slot = f.slot("i1")
+    f.put("store i1 ${if order { "false" } else { "true" }}, ptr $slot")
+    let (i, next, past) = f.count_to("0", "$n")
+    let x = g.row_load(mut f, a, k, i, .None)
+    let y = g.row_load(mut f, b, k, i, .None)
+    let same = g.alike(mut f, x, y)
+    let other = f.label("other")
+    f.put("br i1 $same, label %$next, label %$other")
+    f.start(other)
+    let out = if order { g.before(mut f, x, y) } else { "false" }
+    f.put("store i1 $out, ptr $slot")
+    f.jump(past)
+    f.start(past)
+    f.let("load i1, ptr $slot")
+}

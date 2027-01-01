@@ -2,7 +2,7 @@
 namespace coal
 
 @derive(Copy, Eq, Show)
-pub enum Ty { Lit, Int(u64), Sig(u64), Float, Bool, Text, Port, Memory, File, Clock, Random, Machine, Linux, Mach, Place(u64), Group(u64), Record(u64), Note(u64) }
+pub enum Ty { Lit, Int(u64), Sig(u64), Float, Bool, Text, Port, Memory, File, Clock, Random, Machine, Linux, Mach, Place(u64), Group(u64), Record(u64), Note(u64), Row(u64) }
 
 /// A computed value. `a` is its IR operand; a text also has its length in `b`.
 struct Val {
@@ -62,6 +62,8 @@ struct Local {
     used: str = ""
     /// An array without a fixed size, `a` is where it notes its address and length.
     grows: bool = false
+    /// For a record with arrays that came in: where a copy of it lies.
+    spill: str = ""
     /// Created here, so it also ends here.
     ends: bool = false
 }
@@ -181,6 +183,9 @@ pub struct Program {
     pub draws: bool = false
     /// For Apple's kernel instead of Linux.
     pub mac: bool = false
+    /// For a kernel: whether it looks for other cores, and how much memory may grow.
+    pub cored: bool = false
+    pub heap: u64 = 0
     /// It starts threads.
     pub crew: bool = false
     /// Functions that have to keep big things on the stack, because several threads can be in them.
@@ -200,6 +205,7 @@ fn ir_ty(t: Ty) -> str {
         .Memory | .Lit => "i64",
         .Text | .Note(_) | .Machine | .Place(_) | .Group(_) => "ptr",
         .Record(i) => "%record.$i",
+        .Row(i) => "%row.$i",
     }
 }
 
@@ -391,7 +397,7 @@ fn dec(bits: u64) -> Val {
     Val { ty: .Float, a, num: bits }
 }
 
-fn Val.known(v: Val) -> bool { v.ty is .Lit || (v.ty is .Float && v.a.starts_with("0x")) || (v.ty is .Record(_) && !v.a.starts_with("%")) }
+fn Val.known(v: Val) -> bool { v.ty is .Lit || (v.ty is .Float && v.a.starts_with("0x")) || (v.ty is .Record(_) | .Row(_) && !v.a.starts_with("%")) }
 
 /// What can be sent, answered and remembered.
 fn sendable(t: Ty) -> bool { t is .Int(_) | .Sig(_) | .Float | .Bool | .Text | .Record(_) | .Note(_) }

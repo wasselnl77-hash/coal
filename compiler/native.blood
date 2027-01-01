@@ -265,6 +265,9 @@ fn Unit.add_type(mut u: Unit, kind: Kind) -> u64 {
     u.types.len() - 1
 }
 
+/// The sizes of what is in type `t`.
+fn parts_in(u: Unit, t: u64) -> Vec<u64> { if u.types[t].kind is .Set(parts) { [u.types[k].size for k in parts] } else { [] } }
+
 fn Unit.ty(mut u: Unit, mut p: Scan) -> u64 fails { coal.Bad } {
     let c = p.peek()
     let from = p.i
@@ -283,7 +286,8 @@ fn Unit.ty(mut u: Unit, mut p: Scan) -> u64 fails { coal.Bad } {
         if u.type_names.lookup(text) is .Some(t) { p.i = end; return t }
         p.i += 1
         let kind: Kind = .Void
-        if c == '{' {
+        let packed = c == '<' && p.has('{')
+        if c == '{' || packed {
             let parts: Vec<u64> = []
             while p.peek() != '}' {
                 parts.push(u.ty(mut p)?)
@@ -298,6 +302,12 @@ fn Unit.ty(mut u: Unit, mut p: Scan) -> u64 fails { coal.Bad } {
         }
         p.i = end
         let t = u.add_type(kind)
+        if packed {
+            // Bytes that travel in words: nothing between them, and they may start anywhere.
+            u.types[t].align = 1
+            u.types[t].size = 0
+            for l in parts_in(u, t) { u.types[t].size += l }
+        }
         u.type_names.insert(text, t)
         return t
     }
@@ -383,8 +393,8 @@ fn Unit.initial(mut u: Unit, mut p: Scan, t: u64, mut g: Global, at: u64) fails 
         p.i += 1
         return
     }
-    if c == '[' || c == '{' {
-        p.i += 1
+    if c == '[' || c == '{' || c == '<' {
+        p.i += if c == '<' { 2 } else { 1 }
         let k: u64 = 0
         while p.peek() != ']' && p.peek() != '}' {
             let of = u.ty(mut p)?
@@ -393,7 +403,7 @@ fn Unit.initial(mut u: Unit, mut p: Scan, t: u64, mut g: Global, at: u64) fails 
             let _ = p.has(',')
             k += 1
         }
-        p.i += 1
+        p.i += if c == '<' { 2 } else { 1 }
         return
     }
     match u.fixed(mut p)? {
@@ -505,7 +515,7 @@ fn Unit.value(mut u: Unit, mut k: Work, mut p: Scan, t: u64) -> Known fails { co
         return v
     }
     let out = Known { ty: t }
-    if u.types[t].far && (c == '{' || c == '[') {
+    if u.types[t].far && (c == '{' || c == '[' || c == '<') {
         // A whole record written out: it lies ready in the program, and gets a copy on the stack.
         let g = Global { name: ".whole${u.globals.len()}", size: u.types[t].size, align: u.types[t].align, fixed: true, known: true }
         g.bytes = Vec.filled(g.size, 0u8)

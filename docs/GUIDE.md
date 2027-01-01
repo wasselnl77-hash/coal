@@ -350,6 +350,33 @@ true
 Sending or creating one makes a copy. `<` looks at the first part, then at the next one, so a list of them can be
 sorted. `+s:Size = 0` starts with nothing in it.
 
+A part can also be an array. In memory it lies like in C, so this is how tables on a disk or from another program are read:
+
+```coal
+<- io { Out }
+
+Entry = (id:u32, name:u8[8], sizes:u64[3])
+
+#Main(linux) {
+    +out = Out(linux @ 1)
+    +list:Entry[2] = 0
+    (7, "boot", [10, 20, 30]) -> list[0]
+    (8, "data", 0) -> list[1]
+
+    5 -> list[1].sizes[2]
+    "base" -> list[1].name[0..4]
+    *e : list {
+        +sum = 0
+        *s : e.sizes { sum + s -> sum }
+        "\(e.id) \(e.name[0..4]) \(sum)\n" -> out
+    }
+}
+```
+```text
+7 boot 60
+8 base 5
+```
+
 ## Things of any size, and many of one kind
 
 ```coal
@@ -712,7 +739,8 @@ starts empty, and `n -> all.length` makes it as long as you want. The library ha
 Ada is 36
 ```
 
-`many` also has `Pile` for a text without an end and `Shelf` for many texts. In a kernel, `data` has the same with a fixed size.
+`many` also has `Pile` for a text without an end and `Shelf` for many texts. All of it works in a kernel, too, once that
+says how much may grow. `data` has the same with a fixed size.
 
 ## Several cores
 
@@ -840,6 +868,44 @@ A device you write yourself is only its registers:
 ```text
 hello from the serial port
 ```
+
+Decimal numbers, records and everything else work like in a Linux program. Memory that grows and places with a core of their
+own need one more thing: how much memory they may take.
+
+```coal
+<- dev { Serial }
+<- many { Many }
+
+#Sum $core {
+    +all:u64 = 0
+    <- (from:u64, to:u64) { *i : from..to { all + i -> all } }
+    so_far -> n:u64 { all -> n }
+}
+
+#Kernel(machine) $heap:1000000 {
+    +serial = Serial(machine @ 0x3F8)
+
+    +list = Many[f64]()
+    *i : 1000 { (i -> f64) / 4 -> list ! { } }
+    "\(list.count) numbers, the last is \(list[999])\n" -> serial ! { }
+
+    +crew:Sum[3]
+    *i : 3 { Sum() -> crew ! { } }
+    *i : 30 { (i * 1000, (i + 1) * 1000) ~> crew[i % 3] ! { } }
+    <~ crew ! { }
+    +sum = 0
+    *s : crew { sum + s.so_far -> sum }
+    "\(sum)\n" -> serial
+    !!
+}
+```
+```text
+1000 numbers, the last is 249.75
+449985000
+```
+
+`machine.cores` says how many cores there are. Where none is free, the work is simply done right away, so this runs everywhere.
+`examples/cores.coal` paints a picture with all of them.
 
 The library has drivers for bigger ones: memory, disks, USB, network cards and FAT32. `examples/drivers.coal` looks at every disk of a
 computer with them. A disk that `coal image` didn't make can only be read, until you say `-> disk.trust`.

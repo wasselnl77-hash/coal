@@ -17,87 +17,6 @@ pub const CREW_CALLS: [(str, str); 18] = [
 /// 192 what someone waits for              256 the place   264 the first failure   272 size of the ring   280 of everything
 /// 288 the thread, 0 when it is over       296 next room for a reason, 12 of them from 320 on
 pub const CREW_RUNTIME: str = r#"
-@coal.brought = internal global { i64, [256 x i8] } zeroinitializer
-@coal.why.thread = private constant { i64, [36 x i8] } { i64 36, [36 x i8] c"the system has no thread left for it" }
-
-define internal i64 @coal.futex(ptr %at, i64 %what, i64 %n) noinline nounwind {
-  %a = ptrtoint ptr %at to i64
-  %r = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 202, i64 %a, i64 %what, i64 %n, i64 0, i64 0, i64 0)
-  ret i64 %r
-}
-
-; Room for the reason of a failure. Every thread has its own.
-define internal ptr @coal.whyroom(ptr %normal) noinline nounwind {
-  %slot = alloca i64
-  store i64 0, ptr %slot
-  %sa = ptrtoint ptr %slot to i64
-  %r = call i64 @coal.sys(i64 158, i64 4099, i64 %sa, i64 0)
-  %mine = load volatile i64, ptr %slot
-  %main = icmp eq i64 %mine, 0
-  br i1 %main, label %plain, label %own
-plain:
-  ret ptr %normal
-own:
-  %c = inttoptr i64 %mine to ptr
-  %np = getelementptr inbounds i8, ptr %c, i64 296
-  %n = load i64, ptr %np
-  %n2 = add i64 %n, 1
-  %k = urem i64 %n2, 12
-  store i64 %k, ptr %np
-  %off = mul i64 %n, 264
-  %rooms = getelementptr inbounds i8, ptr %c, i64 320
-  %room = getelementptr inbounds i8, ptr %rooms, i64 %off
-  ret ptr %room
-}
-
-; Starts the thread of a place.
-define internal { ptr, ptr } @coal.hire(ptr %self, i64 %ring) noinline nounwind {
-entry:
-  %all = alloca i64
-  %old = alloca i64
-  %stack0 = add i64 %ring, 8192
-  %total = add i64 %stack0, 8388608
-  %got = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 9, i64 0, i64 %total, i64 3, i64 16418, i64 -1, i64 0)
-  %bad = icmp ugt i64 %got, -4096
-  br i1 %bad, label %none, label %mine
-none:
-  ret { ptr, ptr } { ptr @coal.why.thread, ptr null }
-mine:
-  %c = inttoptr i64 %got to ptr
-  %guard0 = add i64 %got, %ring
-  %guard = add i64 %guard0, 4096
-  %g = call i64 @coal.sys(i64 10, i64 %guard, i64 4096, i64 0)
-  %selfp = getelementptr inbounds i8, ptr %c, i64 256
-  store ptr %self, ptr %selfp
-  %ringp = getelementptr inbounds i8, ptr %c, i64 272
-  store i64 %ring, ptr %ringp
-  %totalp = getelementptr inbounds i8, ptr %c, i64 280
-  store i64 %total, ptr %totalp
-  %end = getelementptr inbounds i8, ptr %c, i64 %total
-  %fp = getelementptr inbounds i8, ptr %end, i64 -16
-  store ptr @coal.work, ptr %fp
-  %ap = getelementptr inbounds i8, ptr %end, i64 -8
-  store ptr %c, ptr %ap
-  %tidp = getelementptr inbounds i8, ptr %c, i64 288
-  %tid = ptrtoint ptr %tidp to i64
-  %sp = ptrtoint ptr %fp to i64
-  ; Signals belong to whoever started the program.
-  store i64 -1, ptr %all
-  %alla = ptrtoint ptr %all to i64
-  %olda = ptrtoint ptr %old to i64
-  %m1 = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 14, i64 2, i64 %alla, i64 %olda, i64 8, i64 0, i64 0)
-  %t = call i64 asm sideeffect "syscall; testq %rax, %rax; jnz 1f; popq %rax; popq %rdi; callq *%rax; 1:", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 56, i64 4001536, i64 %sp, i64 %tid, i64 %tid, i64 %got, i64 0)
-  %m2 = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 14, i64 2, i64 %olda, i64 0, i64 8, i64 0, i64 0)
-  %broken = icmp slt i64 %t, 0
-  br i1 %broken, label %back, label %good
-back:
-  %u = call i64 @coal.sys(i64 11, i64 %got, i64 %total, i64 0)
-  ret { ptr, ptr } { ptr @coal.why.thread, ptr null }
-good:
-  %x = insertvalue { ptr, ptr } { ptr null, ptr undef }, ptr %c, 1
-  ret { ptr, ptr } %x
-}
-
 ; Waits until this many bytes were taken out.
 define internal void @coal.until(ptr %c, i64 %want) noinline nounwind {
 entry:
@@ -143,6 +62,7 @@ define internal void @coal.still(ptr %c) noinline nounwind {
 go:
   %t = load volatile i64, ptr %c
   call void @coal.until(ptr %c, i64 %t)
+  OTHERS
   br label %done
 done:
   ret void
@@ -287,6 +207,7 @@ slept:
   br label %look
 take:
   call void asm sideeffect "", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  FRESH
   %pos = and i64 %h, %mask
   %msg = getelementptr inbounds i8, ptr %first, i64 %pos
   %len = load i64, ptr %msg
@@ -298,7 +219,7 @@ real:
   %over = icmp eq i64 %kind, -2
   br i1 %over, label %quit, label %do
 quit:
-  %q = call i64 @coal.sys(i64 60, i64 0, i64 0, i64 0)
+  GO_HOME
   unreachable
 do:
   %why = call ptr @coal.turn(i64 %kind, ptr %self, ptr %msg)
@@ -358,11 +279,95 @@ gone:
   %totalp = getelementptr inbounds i8, ptr %c, i64 280
   %total = load i64, ptr %totalp
   %ca = ptrtoint ptr %c to i64
-  %u = call i64 @coal.sys(i64 11, i64 %ca, i64 %total, i64 0)
+  GIVE_BACK
   store ptr null, ptr %at
   br label %done
 done:
   ret void
+}
+"#
+
+/// What Linux does for them.
+pub const THREAD_RUNTIME: str = r#"
+@coal.brought = internal global { i64, [256 x i8] } zeroinitializer
+@coal.why.thread = private constant { i64, [36 x i8] } { i64 36, [36 x i8] c"the system has no thread left for it" }
+
+define internal i64 @coal.futex(ptr %at, i64 %what, i64 %n) noinline nounwind {
+  %a = ptrtoint ptr %at to i64
+  %r = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 202, i64 %a, i64 %what, i64 %n, i64 0, i64 0, i64 0)
+  ret i64 %r
+}
+
+; Room for the reason of a failure. Every thread has its own.
+define internal ptr @coal.whyroom(ptr %normal) noinline nounwind {
+  %slot = alloca i64
+  store i64 0, ptr %slot
+  %sa = ptrtoint ptr %slot to i64
+  %r = call i64 @coal.sys(i64 158, i64 4099, i64 %sa, i64 0)
+  %mine = load volatile i64, ptr %slot
+  %main = icmp eq i64 %mine, 0
+  br i1 %main, label %plain, label %own
+plain:
+  ret ptr %normal
+own:
+  %c = inttoptr i64 %mine to ptr
+  %np = getelementptr inbounds i8, ptr %c, i64 296
+  %n = load i64, ptr %np
+  %n2 = add i64 %n, 1
+  %k = urem i64 %n2, 12
+  store i64 %k, ptr %np
+  %off = mul i64 %n, 264
+  %rooms = getelementptr inbounds i8, ptr %c, i64 320
+  %room = getelementptr inbounds i8, ptr %rooms, i64 %off
+  ret ptr %room
+}
+
+; Starts the thread of a place.
+define internal { ptr, ptr } @coal.hire(ptr %self, i64 %ring) noinline nounwind {
+entry:
+  %all = alloca i64
+  %old = alloca i64
+  %stack0 = add i64 %ring, 8192
+  %total = add i64 %stack0, 8388608
+  %got = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 9, i64 0, i64 %total, i64 3, i64 16418, i64 -1, i64 0)
+  %bad = icmp ugt i64 %got, -4096
+  br i1 %bad, label %none, label %mine
+none:
+  ret { ptr, ptr } { ptr @coal.why.thread, ptr null }
+mine:
+  %c = inttoptr i64 %got to ptr
+  %guard0 = add i64 %got, %ring
+  %guard = add i64 %guard0, 4096
+  %g = call i64 @coal.sys(i64 10, i64 %guard, i64 4096, i64 0)
+  %selfp = getelementptr inbounds i8, ptr %c, i64 256
+  store ptr %self, ptr %selfp
+  %ringp = getelementptr inbounds i8, ptr %c, i64 272
+  store i64 %ring, ptr %ringp
+  %totalp = getelementptr inbounds i8, ptr %c, i64 280
+  store i64 %total, ptr %totalp
+  %end = getelementptr inbounds i8, ptr %c, i64 %total
+  %fp = getelementptr inbounds i8, ptr %end, i64 -16
+  store ptr @coal.work, ptr %fp
+  %ap = getelementptr inbounds i8, ptr %end, i64 -8
+  store ptr %c, ptr %ap
+  %tidp = getelementptr inbounds i8, ptr %c, i64 288
+  %tid = ptrtoint ptr %tidp to i64
+  %sp = ptrtoint ptr %fp to i64
+  ; Signals belong to whoever started the program.
+  store i64 -1, ptr %all
+  %alla = ptrtoint ptr %all to i64
+  %olda = ptrtoint ptr %old to i64
+  %m1 = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 14, i64 2, i64 %alla, i64 %olda, i64 8, i64 0, i64 0)
+  %t = call i64 asm sideeffect "syscall; testq %rax, %rax; jnz 1f; popq %rax; popq %rdi; callq *%rax; 1:", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 56, i64 4001536, i64 %sp, i64 %tid, i64 %tid, i64 %got, i64 0)
+  %m2 = call i64 asm sideeffect "syscall", "={ax},{ax},{di},{si},{dx},{r10},{r8},{r9},~{rcx},~{r11},~{memory},~{dirflag},~{fpsr},~{flags}"(i64 14, i64 2, i64 %olda, i64 0, i64 8, i64 0, i64 0)
+  %broken = icmp slt i64 %t, 0
+  br i1 %broken, label %back, label %good
+back:
+  %u = call i64 @coal.sys(i64 11, i64 %got, i64 %total, i64 0)
+  ret { ptr, ptr } { ptr @coal.why.thread, ptr null }
+good:
+  %x = insertvalue { ptr, ptr } { ptr null, ptr undef }, ptr %c, 1
+  ret { ptr, ptr } %x
 }
 "#
 
@@ -486,6 +491,12 @@ fn Cg.hand(mut g: Cg, b: u64, d: u64, pos: u64) -> Called fails { Bad } {
     let ok = f.let("icmp eq ptr $why, null")
     f.put("br i1 $ok, label %put, label %broken")
     f.start("broken")
+    if !g.linux {
+        // Without a free core the work is done right here, so a kernel also runs where there is only one.
+        let none = f.let("icmp eq ptr $why, @coal.why.thread")
+        f.put("br i1 $none, label %here, label %lost")
+        f.start("lost")
+    }
     f.put("ret ptr $why")
     f.start("put")
     let msg = f.let("extractvalue { ptr, ptr } $got, 1")

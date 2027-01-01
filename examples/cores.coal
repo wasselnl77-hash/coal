@@ -1,0 +1,52 @@
+// A kernel that paints with every core it has: coal run examples/cores.coal
+// Decimal numbers, lists that grow and arrays in records work here like in a Linux program.
+<- dev { Serial }
+
+width = 72
+height = 26
+shades = " .:-=+*#%@"
+
+Row = (y:u64, dots:u8[72])
+
+// Calculates rows of the picture on a core of its own and keeps them until somebody asks
+#Painter $core {
+    +rows:Row[..]
+    <- y:u64 {
+        +row:Row = (y, 0)
+        *x : width {
+            +cx = (x -> f64) / width * 3.2 - 2.3
+            +cy = (y -> f64) / height * 2.4 - 1.2
+            +a = 0.0
+            +b = 0.0
+            +n = 0
+            * n < 2000 and a * a + b * b < 4 {
+                +next = a * a - b * b + cx
+                2 * a * b + cy -> b
+                next -> a
+                n + 1 -> n
+            }
+            shades[n == 2000 ? 9 ! n % 9] -> row.dots[x]
+        }
+        rows.length + 1 -> rows.length
+        row -> rows[rows.length - 1]
+    }
+    count -> n:u64 { rows.length -> n }
+    at <- i:u64 -> r:Row { rows[i] -> r }
+}
+
+#Kernel(machine) $heap:2000000 {
+    +out = Serial(machine @ 0x3F8)
+    +crew:Painter[8]
+    // One core is this one. Without any other the painter works right here.
+    +many = machine.cores > 8 ? 8 ! machine.cores > 1 ? machine.cores - 1 ! 1
+    *i : many { Painter() -> crew ! { } }
+
+    +start = machine.clock.ms
+    *y : height { y ~> crew[y % many] ! why { "\(why)\n" -> out } }
+    <~ crew ! why { "\(why)\n" -> out }
+
+    +picture:Row[26] = 0
+    *p : crew { *row : p { row -> picture[row.y] } }
+    *row : picture { "\(row.dots[0..])\n" -> out }
+    "\(many) painters, \(machine.clock.ms - start) ms\n" -> out
+}

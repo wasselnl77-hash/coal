@@ -1186,7 +1186,20 @@ glyph <- code:u64 -> n:u64 {
             ? used > 0 { -> send }
             ? not has_message {
                 +now = linux.clock.ms
-                ? again != 0 and every != 0 and now >= again_at {
+                +due = again != 0 and every != 0 and now >= again_at
+                +rest = again != 0 and every != 0 and again_at < until ? again_at ! until
+                +left = due or now >= until ? 0 ! rest - now < 1000000 ? rest - now ! 1000000
+                // Asks Linux whether there is something to read
+                +asked:u64[17] = 0
+                fd | 1 << 32 -> asked[0]
+                *i : other_count { others[i] -> asked[1 + i] }
+                +n = (7, asked, other_count + 1, left) -> linux.call
+                // This comes first: maybe the key that would write again is up already
+                ? n > 0 and asked[0] >> 48 != 0 {
+                    -> receive
+                    next
+                }
+                ? due {
                     now + every -> again_at
                     +more:Event = modifiers
                     key -> more.what
@@ -1195,17 +1208,7 @@ glyph <- code:u64 -> n:u64 {
                     more -> e
                     leave
                 }
-                ? now >= until { leave }
-                +rest = again != 0 and every != 0 and again_at < until ? again_at ! until
-                +left = rest - now < 1000000 ? rest - now ! 1000000
-                // Asks Linux whether there is something to read
-                +asked:u64[17] = 0
-                fd | 1 << 32 -> asked[0]
-                *i : other_count { others[i] -> asked[1 + i] }
-                +n = (7, asked, other_count + 1, left) -> linux.call
-                ? n <= 0 { next }
-                ? asked[0] >> 48 == 0 { leave }
-                -> receive
+                ? n > 0 or now >= until { leave }
                 next
             }
             take -> e

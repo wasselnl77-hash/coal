@@ -26,19 +26,20 @@ python3 compiler/blobs.py --check || bad=1
 # Everything twice: with Clang, and with the machine code Coal makes itself
 for COAL_OWN in 0 1; do
     export COAL_OWN; with=$([ $COAL_OWN = 1 ] && echo "Coal's own machine code" || echo Clang)
-    for f in tests/language tests/records lib/settings lib/keymap lib/num lib/text lib/data lib/io lib/hash lib/seal lib/aes lib/mod lib/cert lib/web lib/os lib/run lib/wait lib/serve lib/float lib/json lib/math lib/time lib/many lib/pack lib/picture lib/sound tests/crew programs/calc examples/small-os/shell; do
+    for f in tests/language tests/records tests/rows lib/settings lib/keymap lib/num lib/text lib/data lib/io lib/hash lib/seal lib/aes lib/mod lib/cert lib/web lib/os lib/run lib/wait lib/serve lib/float lib/json lib/math lib/time lib/many lib/pack lib/picture lib/sound tests/crew programs/calc examples/small-os/shell; do
         if out=$(compiler/coal test $f.coal 2>&1); then echo "ok   $f: $(echo "$out" | grep -c '^ok') tests with $with"; else echo "FAIL $f with $with"; echo "$out" | grep -v '^ok'; bad=1; fi
     done
     expect "values with $with" "$(cat tests/values.txt)" "$(compiler/coal run tests/values.coal 2>/dev/null)"
     compiler/coal build examples/small-os/main.coal 2>/dev/null && python3 examples/small-os/test.py || bad=1
     compiler/coal image examples/small-os/main.coal 2>/dev/null && out=$(python3 examples/small-os/test.py "$PWD/examples/small-os/main.img") && echo "ok   the same from a bare disk" || { echo "FAIL disk image"; echo "$out"; bad=1; }
-    w=$(mktemp -d); compiler/coal build examples/window.coal -o "$w/window" 2>/dev/null && python3 tests/window.py "$w/window" || bad=1
-    compiler/coal build examples/desktop/panel.coal -o "$w/panel" 2>/dev/null && compiler/coal build tests/beside.coal -o "$w/beside" 2>/dev/null && python3 tests/panel.py "$w/panel" "$w/window" "$w/beside" || bad=1
-    compiler/coal build examples/desktop/picture.coal -o "$w/picture" 2>/dev/null && python3 tests/view.py "$w/picture" || { echo "FAIL a picture in a window"; bad=1; }
+    w=$(mktemp -d); compiler/coal build examples/window.coal -o "$w/window" 2>/dev/null && timeout 300 python3 tests/window.py "$w/window" || { echo "FAIL a window"; bad=1; }
+    compiler/coal build examples/desktop/panel.coal -o "$w/panel" 2>/dev/null && compiler/coal build tests/beside.coal -o "$w/beside" 2>/dev/null && timeout 300 python3 tests/panel.py "$w/panel" "$w/window" "$w/beside" || { echo "FAIL panels"; bad=1; }
+    compiler/coal build examples/desktop/picture.coal -o "$w/picture" 2>/dev/null && timeout 300 python3 tests/view.py "$w/picture" || { echo "FAIL a picture in a window"; bad=1; }
     compiler/coal build examples/sound.coal -o "$w/sound" 2>/dev/null && timeout 60 python3 tests/sound.py "$w/sound" || { echo "FAIL sound"; bad=1; }
     python3 tests/picture.py compiler/coal $RANDOM && echo "ok   pictures with $with" || { echo "FAIL pictures"; bad=1; }
     python3 tests/pack.py compiler/coal && echo "ok   packing with $with" || { echo "FAIL packing"; bad=1; }
     timeout 300 python3 tests/drivers.py compiler/coal || { echo "FAIL drivers"; bad=1; }
+    timeout 500 python3 tests/kernels.py compiler/coal || { echo "FAIL kernels"; bad=1; }
     compiler/coal build examples/server.coal -o "$w/server" 2>/dev/null && timeout 60 python3 tests/server.py "$w/server" || { echo "FAIL server"; bad=1; }; rm -r "$w"
     python3 tests/sharp.py compiler/coal 2>/dev/null && echo "ok   letters in other sizes with $with" || bad=1
     python3 tests/certs.py compiler/coal && echo "ok   certificates and signatures with $with" || bad=1

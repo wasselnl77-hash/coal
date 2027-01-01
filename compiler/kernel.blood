@@ -2,7 +2,7 @@
 /// processor refuses to do. Interrupts only wake the processor up, they never run anybody's code.
 namespace coal
 
-pub const KERNEL_CALLS: [(str, str); 7] = [("kernel_main", "coal.trap"), ("coal.trap", "coal.stop"), ("kernel_main", "coal.move"),
+pub const KERNEL_CALLS: [(str, str); 10] = [("kernel_main", "memset"), ("kernel_main", "memcpy"), ("coal.map", "coal.lock"), ("kernel_main", "coal.trap"), ("coal.trap", "coal.stop"), ("kernel_main", "coal.move"),
     ("kernel_main", "coal.reach"), ("kernel_main", "coal.knock"), ("coal.reach", "coal.map"), ("coal.map", "coal.stop")]
 
 /// Ticks per second of the kernel's clock.
@@ -15,6 +15,7 @@ pub const KERNEL_RUNTIME: str = r#"@__image_end = external global i8
 @__pt_start = external global i64
 @__pool = external global i8
 @coal.pool.used = internal global i64 0
+@coal.map.lock = internal global i64 0
 declare i64 @coal.enter()
 
 @coal.map.full = private constant [52 x i8] c"the processor stopped: too many far apart addresses\0A"
@@ -24,6 +25,7 @@ define void @coal.map(i64 %at, i64 %bytes, i64 %flags) noinline ATTRS {
 entry:
   %first = and i64 %at, -2097152
   %last = add i64 %at, %bytes
+  call void @coal.lock(ptr @coal.map.lock)
   br label %next
 next:
   %p = phi i64 [ %first, %entry ], [ %p2, %done ]
@@ -55,6 +57,7 @@ done:
   %p2 = add i64 %p, 2097152
   br label %next
 out:
+  call void @coal.unlock(ptr @coal.map.lock)
   ret void
 }
 
@@ -128,6 +131,7 @@ define internal i1 @coal.knock(i64 %lo, i64 %hi) noinline ATTRS {
 ; Says over the first serial port and in the top line of the screen what went wrong, then halts for good.
 define internal void @coal.stop(ptr %where, i64 %len) noinline cold ATTRS {
 entry:
+  HUSH
   br label %look
 look:
   %i = phi i64 [ 0, %entry ], [ %i2, %after ]
@@ -171,6 +175,7 @@ halt:
 @coal.trap.other = private constant [52 x i8] c"the processor stopped: it reported a fault         \0A"
 
 define void @coal.trap(i64 %which) noinline cold ATTRS {
+  OVER
   %memory = icmp eq i64 %which, 14
   %msg = select i1 %memory, ptr @coal.trap.memory, ptr @coal.trap.other
   call void @coal.stop(ptr %msg, i64 52)
@@ -238,6 +243,17 @@ define internal i64 @coal.random() noinline ATTRS {
   %s3 = lshr i64 %m2, 31
   %x3 = xor i64 %m2, %s3
   ret i64 %x3
+}
+
+; What moving whole records around turns into.
+define ptr @memset(ptr %to, i32 %byte, i64 %n) noinline ATTRS {
+  %b = trunc i32 %byte to i8
+  %r = call { ptr, i64 } asm sideeffect "rep stosb", "={di},={cx},{ax},0,1,~{memory},~{dirflag},~{fpsr},~{flags}"(i8 %b, ptr %to, i64 %n)
+  ret ptr %to
+}
+define ptr @memcpy(ptr %to, ptr %from, i64 %n) noinline ATTRS {
+  %r = call { ptr, ptr, i64 } asm sideeffect "rep movsb", "={di},={si},={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr %to, ptr %from, i64 %n)
+  ret ptr %to
 }
 
 ; Copies memory that may overlap.

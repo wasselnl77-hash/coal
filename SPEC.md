@@ -1,4 +1,4 @@
-# Coal 0.6
+# Coal 0.7
 
 What the language is, exactly. To learn it, read `docs/GUIDE.md`. Files end in `.coal`, the command is `coal`.
 
@@ -53,7 +53,7 @@ Comments start with `//`.
 - Whole numbers: `u8 u16 u32 u64` from 0 up, `i8 i16 i32 i64` also below zero. Without a type it is a `u64`, or an
   `i64` when it starts below zero. Written as `1_000`, `0xFF`, `0b101` or `'a'`.
 - `f64` is a decimal number like C's `double`, written `1.5`, `2e10` or `1.5e-3`. It has `+ - * /`, comparing, `x.root` and
-  `x.bits`, and `y.unbits` makes one from a `u64`. Dividing by zero gives infinity. Only Linux programs have it.
+  `x.bits`, and `y.unbits` makes one from a `u64`. Dividing by zero gives infinity.
 - Whole and decimal numbers don't mix: `n -> f64` and `x -> i64` turn one into the other. The way back cuts off what is
   behind the point and stops at the smallest and biggest number.
 - They wrap around like in C, on both kinds: 255 + 1 in a `u8` is 0. Numbers written in the code are checked, so
@@ -83,16 +83,22 @@ At the top of a file, `limit = 100`, `name = "coal"` and `primes:u8 = [2, 3, 5]`
 
 ## Records
 
-`Size = (w:u64, h:u64)` is one value with named parts: numbers, `bool`, `text`, notes up to 1024 bytes and other records,
-at least two of them, and never itself.
+`Size = (w:u64, h:u64)` is one value with named parts: numbers, `bool`, `text`, notes up to 1024 bytes, other records
+and arrays of all these with up to 1024 items. It has at least two parts, and never itself.
+
+`Entry = (id:u32, name:u8[12], sizes:u64[4], tags:note[8][2])` has three arrays. `[1, 2, 3, 4]` fills one, 0 empties it, and a text
+that is written in the code fills one of `u8` and leaves zeros behind it.
 
 - `(3, 4)` becomes one where a record is wanted: `+s:Size = (3, 4)`, `(3, 4) -> Size`, `(3, 4) -> area`, an answer, a list.
 - `s.w` reads a part, `5 -> s.w` changes one of a variable, `5 -> list[2].size.w` of an item in an array.
+- `e.sizes[i]`, `e.sizes.length`, `*s : e.sizes { }` and `e.name[0..4]` as text work like with other arrays, and so do
+  `5 -> e.sizes[i]`, `5 -> list[2].sizes[i]` and `text -> e.name[0..]`. Reaching past the end is noticed the same way.
 - It is a value: creating, sending and answering copy it. With `text` in it, the rules for text count for all of it.
 - `==` compares all parts, `<` the first one, and the next one when those are the same.
 - `+s:Size = 0` is empty: every part is 0, false or without letters.
 - In memory it looks like a C struct with the same parts. `text` is an address and a length, `note[n]` a length of 8
-  bytes and then its bytes, rounded up to 8.
+  bytes and then its bytes, rounded up to 8. An array is its items one after the other.
+- Records are moved around whole, so big ones cost time. What is big belongs in a place.
 
 ## Blueprints
 
@@ -172,7 +178,10 @@ with other arrays, and reaching past the end is noticed the same way.
 
 - It never moves, so what points into it stays right while it grows. Making it shorter gives the memory back.
 - Longer fails with `there is not that much memory` when there is none, so this can be caught.
-- It ends with its block or its place. Only Linux and Mac programs have them, a kernel has pages (`ram`).
+- It ends with its block or its place.
+- A kernel says how much of its memory may grow: `#Kernel(machine) $heap:1000000 { }`. That many bytes are cut off the end of
+  the biggest free piece of memory before `machine.info` shows it to anybody, but never more than three quarters of that piece.
+  Every growing array there takes a page of 4096 bytes at least, and one more for its table.
 
 ## Places with a core of their own
 
@@ -185,7 +194,12 @@ with other arrays, and reaching past the end is noticed the same way.
   `=>`, together with everything behind it. Anything that would be shared doesn't compile.
 - A record with `text` in it can't be sent, because the text would still belong to the sender. A `note` can.
 - `+crew:Worker[8]` is a group as always, `*w : crew { x ~> w }`, `<~ crew`. `linux.cores` says how many cores there are.
-- Only for Linux programs.
+- In a kernel, `machine.cores` says how many cores the computer has, and one of them is the kernel's own. Every worker gets
+  a whole one, which sleeps when there is nothing to do. It needs `$heap`: about 100 KB each with the usual queue.
+- When no core or memory is free there, `x ~> worker` does the work itself before it goes on. So the same kernel runs on one core,
+  but then failures arrive right there and not at `<~`.
+- When one core of a kernel stops with a message, all of them stop. `machine.enter` stays with the kernel's own core.
+- Not for Mac programs.
 
 ## Imports
 
@@ -232,13 +246,14 @@ Linux itself: files, arguments, the environment, time, random numbers and growin
 
 ## A kernel
 
-`#Kernel(machine)`. It starts in 64-bit mode on one core, with the first GB of memory reachable at its own addresses.
+`#Kernel(machine)`, or with memory that grows `#Kernel(machine) $heap:1000000`. It starts in 64-bit mode on one core, with the first GB of memory reachable at its own addresses.
 
 | | |
 |---|---|
 | `machine @ 0x3F8` | handed over as a `port` or as `memory`, whatever the blueprint asks for |
 | `machine.clock.ms` | milliseconds since the start |
 | `machine.random.next` | not for secrets |
+| `machine.cores` | how many cores there are |
 | `machine.size` | all memory the kernel occupies, stack and page tables included |
 
 | `machine.info` | address of what was found out before the start: screen, memory, processor speed, ACPI. A kernel that uses it starts in graphics mode, from a disk, with BIOS or UEFI |
@@ -269,8 +284,8 @@ All of them together can be 1 GB. A program that could need more than 7 MB of st
 
 ## What is not there
 
-- x86-64 only, and no protection between places except the one the compiler checks. Kernels and Mac programs have one core.
-- No recursion, no arrays in records, no decimal numbers in kernels.
+- x86-64 only, and no protection between places except the one the compiler checks. Mac programs have one core.
+- No recursion, and no arrays that grow in records.
 - Programs for a Mac were never started on one. They run on `tests/mac.c`, which loads them and answers like Apple's kernel does, as
   far as its source says. Macs with Apple's own processors would have to translate them, and nobody has tried.
 - `picture` reads PNG and nothing else. `sound` needs PulseAudio or PipeWire, and its files are WAV with 16 bits.
@@ -286,4 +301,4 @@ All of them together can be 1 GB. A program that could need more than 7 MB of st
   graphics cards.
 - UEFI only starts disk images of kernels that use `machine.info`, and only with Secure Boot switched off.
 - With Clang, Linux programs are built for the processor they are built on, and may not start on an older one. `--any` avoids that.
-- Everything was tested in QEMU. Nobody has started it on a real computer yet.
+- Kernels were only ever started in QEMU, and so were their other cores. Nobody has started one on a real computer yet.

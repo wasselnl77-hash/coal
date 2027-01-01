@@ -14,9 +14,10 @@ place has to be created before anything can be sent to it. So you can see what e
 }
 ```
 
-- No recursion, no heap, fixed sizes: the memory a program needs is known before it runs.
+- No recursion, and fixed sizes wherever you do not ask for a list that grows: the memory a program needs is known before it runs.
 - `$stack:128` is a promise, checked on the finished machine code.
 - Failures have to be noticed. A kernel that ignores one doesn't compile.
+- Kernels have lists that grow, decimal numbers and several cores, without a line of assembly.
 - Values go right into text: `"\(name) is \(age)\n" -> out`.
 - Records, lists of anything, and text that is either looked at or kept: `Score = (points:u64, name:note[12])`.
 - Windows with buttons, menus and text fields, sharp at every scale, bars and panels for a desktop: all drawn by a library
@@ -37,7 +38,7 @@ operating system as a disk image. Nothing else is needed for programs, and QEMU 
 tools is there (`clang-19 lld-19 llvm-19` on Ubuntu 24.04), `coal build` uses it, because its programs are faster.
 
 ```
-tar xf coal-0.6-linux-x86_64.tar.gz && cd coal-0.6
+tar xf coal-0.7-linux-x86_64.tar.gz && cd coal-0.7
 ./install.sh
 coal new mine
 coal run mine/main.coal
@@ -49,8 +50,8 @@ distrobox, write its name into `toolchain/box`.
 The operating system in a window:
 
 ```
-gunzip coal-os-0.6.img.gz
-qemu-system-x86_64 -drive format=raw,file=coal-os-0.6.img -m 32 -nic user,model=e1000
+gunzip coal-os-0.7.img.gz
+qemu-system-x86_64 -drive format=raw,file=coal-os-0.7.img -m 32 -nic user,model=e1000
 ```
 
 It was only ever started in QEMU. Try it on a real computer at your own risk, and only from a USB stick.
