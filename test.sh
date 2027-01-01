@@ -26,7 +26,7 @@ python3 compiler/blobs.py --check || bad=1
 # Everything twice: with Clang, and with the machine code Coal makes itself
 for COAL_OWN in 0 1; do
     export COAL_OWN; with=$([ $COAL_OWN = 1 ] && echo "Coal's own machine code" || echo Clang)
-    for f in tests/language tests/records tests/rows lib/settings lib/keymap lib/num lib/text lib/data lib/io lib/hash lib/seal lib/aes lib/mod lib/cert lib/web lib/os lib/run lib/wait lib/serve lib/float lib/json lib/math lib/time lib/many lib/pack lib/picture lib/sound tests/crew programs/calc examples/small-os/shell; do
+    for f in tests/language tests/records tests/rows tests/moves lib/settings lib/keymap lib/num lib/text lib/data lib/io lib/hash lib/seal lib/aes lib/mod lib/cert lib/web lib/os lib/run lib/wait lib/serve lib/float lib/json lib/math lib/time lib/many lib/pack lib/picture lib/sound tests/crew programs/calc examples/small-os/shell; do
         if out=$(compiler/coal test $f.coal 2>&1); then echo "ok   $f: $(echo "$out" | grep -c '^ok') tests with $with"; else echo "FAIL $f with $with"; echo "$out" | grep -v '^ok'; bad=1; fi
     done
     expect "values with $with" "$(cat tests/values.txt)" "$(compiler/coal run tests/values.coal 2>/dev/null)"
@@ -72,7 +72,7 @@ case "$(compiler/coal build "$t/tight.coal" 2>&1)" in *"limit is 4"*) echo "ok  
 [ -e "$t/tight.elf" ] && { echo "FAIL a refused kernel was written"; bad=1; }
 compiler/coal build examples/bundle.coal -o "$t/m" 2>/dev/null
 compiler/coal ir examples/bundle.coal > "$t/m.ll" && clang -O3 -march=native -Wno-override-module -c "$t/m.ll" -o "$t/raw.o" &&
-    llvm-objcopy --redefine-sym memcpy=coal_memcpy --redefine-sym memset=coal_memset --redefine-sym main=coal_main --redefine-sym _start=coal_start "$t/raw.o" "$t/m.o" &&
+    llvm-objcopy --redefine-sym memcpy=coal_memcpy --redefine-sym memmove=coal_memmove --redefine-sym memset=coal_memset --redefine-sym main=coal_main --redefine-sym _start=coal_start "$t/raw.o" "$t/m.o" &&
     clang -O1 compiler/memcpy_test.c "$t/m.o" -o "$t/mtest" && "$t/mtest" && echo "ok   memory copy" || { echo "FAIL memory copy"; bad=1; }
 [ -z "$(llvm-readelf -d "$t/m" | grep NEEDED)" ] && ! llvm-readelf -l "$t/m" | grep -q INTERP && echo "ok   no C library inside" || { echo "FAIL C library"; bad=1; }
 compiler/coal build examples/bundle.coal -o "$t/bundle" 2>/dev/null; "$t/bundle" > /dev/full; [ $? = 1 ] && echo "ok   full disk is noticed" || { echo "FAIL full disk"; bad=1; }

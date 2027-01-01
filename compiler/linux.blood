@@ -3,9 +3,9 @@
 namespace coal
 
 /// Who calls whom in here, for the stack proof.
-pub const LINUX_CALLS: [(str, str); 23] = [
+pub const LINUX_CALLS: [(str, str); 24] = [
     ("coal.env", "coal.vars"), ("coal.env", "coal.arg"), ("coal.env", "coal.same"),
-    ("main", "memset"), ("main", "memcpy"), ("main", "coal.move"), ("coal.move", "memcpy"),
+    ("main", "memset"), ("main", "memcpy"), ("main", "coal.move"), ("main", "memmove"), ("coal.move", "memmove"),
     ("coal.stop", "coal.write"), ("coal.die", "coal.write"), ("coal.report", "coal.write"),
     ("coal.write", "coal.reason"), ("coal.read", "coal.reason"), ("coal.open", "coal.reason"), ("coal.open", "memcpy"),
     ("coal.flush", "coal.write"), ("coal.queue", "coal.write"), ("coal.queue", "coal.full"), ("coal.queue", "memcpy"),
@@ -215,30 +215,123 @@ done:
 }
 
 
-; Like memcpy, but the two may overlap.
+; Like memcpy, but the two may overlap. The optimizer turns loops that move things along in an array into calls to this.
+define ptr @memmove(ptr %to, ptr %from, i64 %n) noinline nounwind "no-builtins" section ".text.memmove" {
+entry:
+  %c16 = icmp ult i64 %n, 16
+  br i1 %c16, label %small, label %big
+small:
+  %c8 = icmp uge i64 %n, 8
+  br i1 %c8, label %do8, label %lt8
+lt8:
+  %c4 = icmp uge i64 %n, 4
+  br i1 %c4, label %do4, label %lt4
+lt4:
+  %c2 = icmp uge i64 %n, 2
+  br i1 %c2, label %do2, label %lt2
+lt2:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %done, label %do1
+do1:
+  %one = load i8, ptr %from, align 1
+  store i8 %one, ptr %to, align 1
+  br label %done
+big:
+  %c32 = icmp ule i64 %n, 32
+  br i1 %c32, label %do16, label %gt32
+gt32:
+  %c64 = icmp ule i64 %n, 64
+  br i1 %c64, label %do32, label %many
+many:
+  ; Only when `to` begins inside of `from` the end has to go first.
+  %ti = ptrtoint ptr %to to i64
+  %fi = ptrtoint ptr %from to i64
+  %ahead = sub i64 %ti, %fi
+  %last = sub i64 %n, 64
+  %lsp = getelementptr inbounds i8, ptr %from, i64 %last
+  %ldp = getelementptr inbounds i8, ptr %to, i64 %last
+  %inside = icmp ult i64 %ahead, %n
+  br i1 %inside, label %down, label %up
+up:
+  %tv = load <64 x i8>, ptr %lsp, align 1
+  br label %uploop
+uploop:
+  %i = phi i64 [ 0, %up ], [ %i2, %uploop ]
+  %sp = getelementptr inbounds i8, ptr %from, i64 %i
+  %dp = getelementptr inbounds i8, ptr %to, i64 %i
+  %v = load <64 x i8>, ptr %sp, align 1
+  store <64 x i8> %v, ptr %dp, align 1
+  %i2 = add nuw i64 %i, 64
+  %more = icmp ult i64 %i2, %last
+  br i1 %more, label %uploop, label %uptail
+uptail:
+  store <64 x i8> %tv, ptr %ldp, align 1
+  br label %done
+down:
+  %hv = load <64 x i8>, ptr %from, align 1
+  br label %downloop
+downloop:
+  %k = phi i64 [ %last, %down ], [ %k2, %downloop ]
+  %ksp = getelementptr inbounds i8, ptr %from, i64 %k
+  %kdp = getelementptr inbounds i8, ptr %to, i64 %k
+  %kv = load <64 x i8>, ptr %ksp, align 1
+  store <64 x i8> %kv, ptr %kdp, align 1
+  %k2 = sub i64 %k, 64
+  %kmore = icmp sgt i64 %k2, 0
+  br i1 %kmore, label %downloop, label %downtail
+downtail:
+  store <64 x i8> %hv, ptr %to, align 1
+  br label %done
+do8:
+  %do8.o = sub i64 %n, 8
+  %do8.a = load i64, ptr %from, align 1
+  %do8.sp = getelementptr inbounds i8, ptr %from, i64 %do8.o
+  %do8.b = load i64, ptr %do8.sp, align 1
+  %do8.dp = getelementptr inbounds i8, ptr %to, i64 %do8.o
+  store i64 %do8.a, ptr %to, align 1
+  store i64 %do8.b, ptr %do8.dp, align 1
+  ret ptr %to
+do4:
+  %do4.o = sub i64 %n, 4
+  %do4.a = load i32, ptr %from, align 1
+  %do4.sp = getelementptr inbounds i8, ptr %from, i64 %do4.o
+  %do4.b = load i32, ptr %do4.sp, align 1
+  %do4.dp = getelementptr inbounds i8, ptr %to, i64 %do4.o
+  store i32 %do4.a, ptr %to, align 1
+  store i32 %do4.b, ptr %do4.dp, align 1
+  ret ptr %to
+do2:
+  %do2.o = sub i64 %n, 2
+  %do2.a = load i16, ptr %from, align 1
+  %do2.sp = getelementptr inbounds i8, ptr %from, i64 %do2.o
+  %do2.b = load i16, ptr %do2.sp, align 1
+  %do2.dp = getelementptr inbounds i8, ptr %to, i64 %do2.o
+  store i16 %do2.a, ptr %to, align 1
+  store i16 %do2.b, ptr %do2.dp, align 1
+  ret ptr %to
+do16:
+  %do16.o = sub i64 %n, 16
+  %do16.a = load <16 x i8>, ptr %from, align 1
+  %do16.sp = getelementptr inbounds i8, ptr %from, i64 %do16.o
+  %do16.b = load <16 x i8>, ptr %do16.sp, align 1
+  %do16.dp = getelementptr inbounds i8, ptr %to, i64 %do16.o
+  store <16 x i8> %do16.a, ptr %to, align 1
+  store <16 x i8> %do16.b, ptr %do16.dp, align 1
+  ret ptr %to
+do32:
+  %do32.o = sub i64 %n, 32
+  %do32.a = load <32 x i8>, ptr %from, align 1
+  %do32.sp = getelementptr inbounds i8, ptr %from, i64 %do32.o
+  %do32.b = load <32 x i8>, ptr %do32.sp, align 1
+  %do32.dp = getelementptr inbounds i8, ptr %to, i64 %do32.o
+  store <32 x i8> %do32.a, ptr %to, align 1
+  store <32 x i8> %do32.b, ptr %do32.dp, align 1
+  ret ptr %to
+done:
+  ret ptr %to
+}
 define internal void @coal.move(ptr %to, ptr %from, i64 %n) noinline nounwind {
-  %t = ptrtoint ptr %to to i64
-  %f = ptrtoint ptr %from to i64
-  %up = sub i64 %t, %f
-  %down = sub i64 %f, %t
-  %a = icmp uge i64 %up, %n
-  %b = icmp uge i64 %down, %n
-  %apart = and i1 %a, %b
-  br i1 %apart, label %copy, label %near
-copy:
-  call void @llvm.memcpy.p0.p0.i64(ptr %to, ptr %from, i64 %n, i1 false)
-  ret void
-near:
-  %before = icmp ult i64 %t, %f
-  br i1 %before, label %forward, label %backward
-forward:
-  %r1 = call { ptr, ptr, i64 } asm sideeffect "rep movsb", "={di},={si},={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr %to, ptr %from, i64 %n)
-  ret void
-backward:
-  %last = sub i64 %n, 1
-  %te = getelementptr i8, ptr %to, i64 %last
-  %fe = getelementptr i8, ptr %from, i64 %last
-  %r2 = call { ptr, ptr, i64 } asm sideeffect "std; rep movsb; cld", "={di},={si},={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr %te, ptr %fe, i64 %n)
+  %r = call ptr @memmove(ptr %to, ptr %from, i64 %n)
   ret void
 }
 

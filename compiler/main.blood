@@ -1,7 +1,7 @@
 /// The `coal` command.
 namespace coal
 
-pub const VERSION: str = "0.7"
+pub const VERSION: str = "0.7.1"
 
 const USAGE: str = r#"coal run FILE [ARGS...]     build it and run it; a kernel runs 3 seconds in QEMU, or say how many
 coal open FILE              boot a kernel in a window you can type in
@@ -192,6 +192,12 @@ fn build_linux(p: Program, out: str, any: bool)
     // Clang leaves loops alone when it tunes for some processors, although unrolling them is faster there, too.
     let _ = tool(["clang", "-O3", if any { "-march=x86-64" } else { "-march=native" }, "-falign-loops=64", "-mllvm", "-unroll-allow-partial", "-mllvm", "-unroll-runtime",
         "-fstack-size-section", "-Wno-override-module", "-c", "$dir/main.ll", "-o", "$dir/main.o"])?
+    let p = p.clone()
+    // Clang may turn a loop in any function into a call to one of these, so the proof expects them everywhere.
+    let copying = ["memcpy", "memmove", "memset"]
+    for name in read_frames(tool(["llvm-readobj", "--stack-sizes", "$dir/main.o"])?).keys_view() {
+        if name != "memcpy" && name != "memmove" && name != "memset" { for c in copying { p.calls.push((name.clone(), c.clone())) } }
+    }
     let frames = prove(p, "$dir/main.o")?
     fits(p, frames)?
     let _ = tool(["ld.lld", "-static", "--gc-sections", "-z", "noseparate-code", "--build-id=none",

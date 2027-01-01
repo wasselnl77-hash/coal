@@ -38,7 +38,7 @@ operating system as a disk image. Nothing else is needed for programs, and QEMU 
 tools is there (`clang-19 lld-19 llvm-19` on Ubuntu 24.04), `coal build` uses it, because its programs are faster.
 
 ```
-tar xf coal-0.7-linux-x86_64.tar.gz && cd coal-0.7
+tar xf coal-0.7.1-linux-x86_64.tar.gz && cd coal-0.7.1
 ./install.sh
 coal new mine
 coal run mine/main.coal
@@ -50,8 +50,8 @@ distrobox, write its name into `toolchain/box`.
 The operating system in a window:
 
 ```
-gunzip coal-os-0.7.img.gz
-qemu-system-x86_64 -drive format=raw,file=coal-os-0.7.img -m 32 -nic user,model=e1000
+gunzip coal-os-0.7.1.img.gz
+qemu-system-x86_64 -drive format=raw,file=coal-os-0.7.1.img -m 32 -nic user,model=e1000
 ```
 
 It was only ever started in QEMU. Try it on a real computer at your own risk, and only from a USB stick.

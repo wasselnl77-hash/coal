@@ -1,4 +1,4 @@
-# Coal 0.7
+# Coal 0.7.1
 
 What the language is, exactly. To learn it, read `docs/GUIDE.md`. Files end in `.coal`, the command is `coal`.
 

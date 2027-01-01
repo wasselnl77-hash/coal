@@ -1,0 +1,70 @@
+// Loops that move things along inside of one array. Clang makes a memmove out of them.
+
+#Line {
+    +a:u64[200] = 0
+    +b:u8[1000] = 0
+    fill <- seed:u64 {
+        *i : 200 { i * 7 + seed -> a[i] }
+        *i : 1000 { (i * 13 + seed -> u8) -> b[i] }
+    }
+    // Everything one to the left, as far as `n`
+    left <- n:u64 { *i : n { a[i + 1] -> a[i] } }
+    right <- n:u64 { *i : n { a[n - i - 1] -> a[n - i] } }
+    bytes_left <- (n:u64, by:u64) { *i : n { b[i + by] -> b[i] } }
+    bytes_right <- (n:u64, by:u64) { *i : n { b[n - i - 1] -> b[n - i - 1 + by] } }
+    at <- i:u64 -> v:u64 { a[i] -> v }
+    byte <- i:u64 -> v:u8 { b[i] -> v }
+}
+
+test "to the left" {
+    +l = Line()
+    *n : 150 {
+        n -> l.fill
+        n -> l.left
+        *i : 200 { must (i -> l.at) == (i < n ? i + 1 ! i) * 7 + n }
+    }
+}
+
+test "to the right" {
+    +l = Line()
+    *n : 150 {
+        n -> l.fill
+        n -> l.right
+        *i : 200 { must (i -> l.at) == (i > 0 and i <= n ? i - 1 ! i) * 7 + n }
+    }
+}
+
+test "bytes, near and far" {
+    +l = Line()
+    *by : 1..100 {
+        *k : 24 {
+            +n = k * k + k
+            by -> l.fill
+            (n, by) -> l.bytes_left
+            *i : 1000 { must (i -> l.byte) == ((i < n ? i + by ! i) * 13 + by -> u8) }
+            by -> l.fill
+            (n, by) -> l.bytes_right
+            *i : 1000 { must (i -> l.byte) == ((i >= by and i < n + by ? i - by ! i) * 13 + by -> u8) }
+        }
+    }
+}
+
+test "text inside of its own array" {
+    +b:u8[300] = 0
+    *by : 1..90 {
+        *i : 300 { (i * 11 + by -> u8) -> b[i] }
+        b[0..200] -> b[by..by + 200]
+        *i : 200 { must b[i + by] == (i * 11 + by -> u8) }
+        b[by..by + 200] -> b[0..200]
+        *i : 200 { must b[i] == (i * 11 + by -> u8) }
+    }
+}
+
+// A list in a loop of its own, right where the loop is
+test "by one, in place" {
+    +a:u64[60] = 0
+    +seed = linux.clock.ms
+    *i : 60 { i + seed -> a[i] }
+    *i : 59 { a[i + 1] -> a[i] }
+    *i : 60 { must a[i] == (i < 59 ? i + 1 ! 59) + seed }
+}
